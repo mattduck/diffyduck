@@ -665,6 +665,55 @@ func TestRealGit_ListFiles_Integration(t *testing.T) {
 	assert.False(t, got[filepath.Join(".docs-venv", "ignored.go")], "gitignored file should be excluded")
 }
 
+// TestRealGit_ListFiles_FromSubdirectory verifies the listing covers the whole
+// repo with repo-relative paths even when RealGit.Dir is a subdirectory.
+// Bare `git ls-files` restricts output to the cwd's subtree and prints
+// cwd-relative paths, which would silently hide everything outside it.
+func TestRealGit_ListFiles_FromSubdirectory(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not available")
+	}
+	tmpDir := t.TempDir()
+	runGit(t, tmpDir, "init")
+
+	subdir := filepath.Join(tmpDir, "apps", "studio")
+	if err := os.MkdirAll(subdir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, tmpDir, "top.go", "package main\n")
+	writeFile(t, tmpDir, filepath.Join("apps", "studio", "deep.go"), "package studio\n")
+	runGit(t, tmpDir, "add", "top.go", filepath.Join("apps", "studio", "deep.go"))
+	runGitWithEnv(t, tmpDir, []string{
+		"GIT_AUTHOR_NAME=Test",
+		"GIT_AUTHOR_EMAIL=test@test.com",
+		"GIT_COMMITTER_NAME=Test",
+		"GIT_COMMITTER_EMAIL=test@test.com",
+	}, "commit", "--no-verify", "-m", "initial")
+	writeFile(t, tmpDir, "untracked-top.go", "package main\n")
+	writeFile(t, tmpDir, filepath.Join("apps", "studio", "untracked-deep.go"), "package studio\n")
+
+	g := NewWithDir(subdir)
+
+	files, err := g.ListFiles()
+	require.NoError(t, err)
+	got := make(map[string]bool)
+	for _, f := range files {
+		got[f] = true
+	}
+	assert.True(t, got["top.go"], "tracked file outside the cwd subtree should be listed")
+	assert.True(t, got["untracked-top.go"], "untracked file outside the cwd subtree should be listed")
+	assert.True(t, got[filepath.Join("apps", "studio", "deep.go")], "paths should be repo-relative, not cwd-relative")
+
+	untracked, err := g.ListUntrackedFiles()
+	require.NoError(t, err)
+	gotUntracked := make(map[string]bool)
+	for _, f := range untracked {
+		gotUntracked[f] = true
+	}
+	assert.True(t, gotUntracked["untracked-top.go"], "untracked file outside the cwd subtree should be listed")
+	assert.True(t, gotUntracked[filepath.Join("apps", "studio", "untracked-deep.go")], "untracked paths should be repo-relative")
+}
+
 // =============================================================================
 // parseLogPathsOnly Tests (Name-Only Parsing)
 // =============================================================================

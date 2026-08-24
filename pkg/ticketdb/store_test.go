@@ -74,6 +74,20 @@ func runGit(t *testing.T, dir string, env []string, args ...string) {
 	}
 }
 
+// runGitOut is runGit but returns trimmed stdout, for the few assertions that
+// need to read git state back.
+func runGitOut(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("git", args...)
+	cmd.Dir = dir
+	cmd.Env = cleanGitEnv()
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("git %v failed: %v", args, err)
+	}
+	return strings.TrimSpace(string(out))
+}
+
 func TestStoreWriteAndReadComment(t *testing.T) {
 	dir := setupTestRepo(t)
 
@@ -1050,5 +1064,160 @@ func TestUpdateRetriesThroughHeldRefLock(t *testing.T) {
 		if !got[id] {
 			t.Errorf("comment %s missing after lock-contention retry", id)
 		}
+	}
+}
+
+// TestStoreWriteFromSubdirectoryPreservesComments reproduces the data-loss
+// bug where a write issued with the working directory inside a subdirectory
+// of the repo wiped every other comment from the data tree.
+//
+// `git ls-tree <tree>` applies the current working directory's prefix as an
+// implicit pathspec. Run from `<repo>/sub`, `ls-tree <root>:data` looks for a
+// `sub/` entry inside the data tree, finds nothing, and exits 0 with empty
+// output — so listDataEntriesFromTree() saw an empty data tree and reported
+// no error. The rebuilt tree then contained only the entry just written,
+// while the index blob (read via cat-file, which ignores the prefix) survived
+// intact — the exact signature of the observed incident.
+func TestStoreWriteFromSubdirectoryPreservesComments(t *testing.T) {
+	dir := setupTestRepo(t)
+	subdir := filepath.Join(dir, "apps", "studio")
+	if err := os.MkdirAll(subdir, 0755); err != nil {
+		t.Fatalf("failed to create subdir: %v", err)
+	}
+
+	// Seed the store from the repo root.
+	rootStore := NewStore(dir)
+	var seeded []string
+	for i := 0; i < 5; i++ {
+		id, err := rootStore.WriteComment(&Comment{
+			Text: fmt.Sprintf("seed %d", i),
+			File: fmt.Sprintf("src/file%d.go", i),
+			Line: i + 1,
+		})
+		if err != nil {
+			t.Fatalf("seeding comment %d: %v", i, err)
+		}
+		seeded = append(seeded, id)
+	}
+
+	// Now write from a subdirectory, as `tdb` does when invoked with the
+	// shell's cwd below the repo root (Store.dir is "" → the process cwd).
+	subStore := NewStore(subdir)
+	newID, err := subStore.WriteComment(&Comment{
+		Text: "written from subdir",
+		File: "apps/studio/thing.py",
+		Line: 7,
+	})
+	if err != nil {
+		t.Fatalf("WriteComment from subdir failed: %v", err)
+	}
+
+	// Every seeded comment must still be readable.
+	for i, id := range seeded {
+		if _, err := rootStore.ReadComment(id); err != nil {
+			t.Errorf("seeded comment %d (%s) lost after subdir write: %v", i, id, err)
+		}
+	}
+	if _, err := rootStore.ReadComment(newID); err != nil {
+		t.Errorf("newly written comment %s not readable: %v", newID, err)
+	}
+
+	// The data tree itself must hold all six entries, not just the new one.
+	treeSHA, err := rootStore.resolveRef()
+	if err != nil {
+		t.Fatalf("resolveRef: %v", err)
+	}
+	entries, err := rootStore.listDataEntriesFromTree(treeSHA)
+	if err != nil {
+		t.Fatalf("listDataEntriesFromTree: %v", err)
+	}
+	if len(entries) != len(seeded)+1 {
+		t.Errorf("data tree has %d entries, want %d — comments were clobbered", len(entries), len(seeded)+1)
+	}
+}
+
+// TestStoreListDataEntriesFromSubdirectory pins the underlying primitive:
+// listing the data tree must not depend on the caller's working directory.
+func TestStoreListDataEntriesFromSubdirectory(t *testing.T) {
+	dir := setupTestRepo(t)
+	subdir := filepath.Join(dir, "apps", "studio")
+	if err := os.MkdirAll(subdir, 0755); err != nil {
+		t.Fatalf("failed to create subdir: %v", err)
+	}
+
+	rootStore := NewStore(dir)
+	for i := 0; i < 3; i++ {
+		if _, err := rootStore.WriteComment(&Comment{
+			Text: fmt.Sprintf("seed %d", i),
+			File: fmt.Sprintf("src/file%d.go", i),
+			Line: i + 1,
+		}); err != nil {
+			t.Fatalf("seeding comment %d: %v", i, err)
+		}
+	}
+
+	treeSHA, err := rootStore.resolveRef()
+	if err != nil {
+		t.Fatalf("resolveRef: %v", err)
+	}
+
+	entries, err := NewStore(subdir).listDataEntriesFromTree(treeSHA)
+	if err != nil {
+		t.Fatalf("listDataEntriesFromTree from subdir: %v", err)
+	}
+	if len(entries) != 3 {
+		t.Errorf("listing from subdir returned %d entries, want 3", len(entries))
+	}
+}
+
+// TestStoreWritesReflog verifies every ref update leaves a reflog entry.
+// Refs outside refs/heads, refs/remotes, refs/notes and HEAD get no reflog by
+// default, which left the store with no audit trail and no recovery path once
+// git gc reaped a superseded tree. The entry count in the message is what makes
+// a clobbering write visible when reading the log back.
+func TestStoreWritesReflog(t *testing.T) {
+	dir := setupTestRepo(t)
+	store := NewStore(dir)
+
+	for i := 0; i < 3; i++ {
+		if _, err := store.WriteComment(&Comment{
+			Text: fmt.Sprintf("comment %d", i),
+			File: fmt.Sprintf("src/file%d.go", i),
+			Line: i + 1,
+		}); err != nil {
+			t.Fatalf("WriteComment %d: %v", i, err)
+		}
+	}
+
+	logPath := filepath.Join(dir, ".git", "logs", RefPath)
+	data, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatalf("reading reflog %s: %v", logPath, err)
+	}
+
+	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
+	if len(lines) != 3 {
+		t.Errorf("reflog has %d entries, want 3:\n%s", len(lines), data)
+	}
+	// The message carries the data-tree entry count, so the log shows the
+	// store growing 1 → 2 → 3 rather than just that "something changed".
+	for i, want := range []string{"(1 entries)", "(2 entries)", "(3 entries)"} {
+		if i >= len(lines) {
+			break
+		}
+		if !strings.Contains(lines[i], want) {
+			t.Errorf("reflog line %d = %q, want it to contain %q", i, lines[i], want)
+		}
+	}
+
+	// The previous state must be recoverable via the reflog, which is the
+	// whole point — @{1} should be the two-entry tree.
+	prev := runGitOut(t, dir, "rev-parse", RefPath+"@{1}")
+	entries, err := store.listDataEntriesFromTree(prev)
+	if err != nil {
+		t.Fatalf("listing data entries of %s: %v", prev, err)
+	}
+	if len(entries) != 2 {
+		t.Errorf("reflog @{1} tree has %d data entries, want 2", len(entries))
 	}
 }

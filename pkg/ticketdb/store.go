@@ -319,8 +319,16 @@ func (s *Store) readIndexFromTree(treeSHA string) (*Index, error) {
 // listDataEntriesFromTree returns the comment ID -> blob SHA map from a
 // specific tree SHA, paired with readIndexFromTree to give a consistent
 // snapshot independent of any concurrent ref updates.
+//
+// --full-tree is load-bearing, not cosmetic. Without it `git ls-tree` applies
+// the current working directory's path prefix as an implicit pathspec, so a
+// caller running from <repo>/apps/studio would ask for "apps/studio" inside
+// the data tree, get no match, and receive an empty listing with exit 0 —
+// indistinguishable from "the store is empty". update() would then rebuild
+// the tree from that empty map and drop every existing comment. --full-tree
+// pins the listing to the tree root regardless of the caller's cwd.
 func (s *Store) listDataEntriesFromTree(treeSHA string) (map[string]string, error) {
-	cmd := s.gitCmd("ls-tree", treeSHA+":data")
+	cmd := s.gitCmd("ls-tree", "--full-tree", treeSHA+":data")
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -375,6 +383,18 @@ func (s *Store) update(mutate func(*Index, map[string]string) error) error {
 			if err != nil {
 				return err
 			}
+			// Guard against a silently-empty snapshot. The index and the data
+			// tree are read from the same pinned tree, so an index listing
+			// comments while the data tree reads back empty means the read
+			// lied to us (a git invocation misbehaving, not a real state).
+			// Rebuilding from that map would write a tree containing only
+			// whatever mutate() adds and drop every existing comment, so fail
+			// the write instead — a returned error is recoverable, a clobbered
+			// ref is not.
+			if len(dataEntries) == 0 && len(idx.All()) > 0 {
+				return fmt.Errorf("refusing to write %s: index lists %d comment(s) but data tree %s:data read back empty (aborting to avoid clobbering the store)",
+					RefPath, len(idx.All()), oldSHA)
+			}
 		} else {
 			idx = NewIndex()
 		}
@@ -396,7 +416,7 @@ func (s *Store) update(mutate func(*Index, map[string]string) error) error {
 			return fmt.Errorf("building root tree: %w", err)
 		}
 
-		err = s.casUpdateRef(rootTreeSHA, oldSHA)
+		err = s.casUpdateRef(rootTreeSHA, oldSHA, len(dataEntries))
 		if err == nil {
 			return nil
 		}
@@ -480,8 +500,20 @@ func (s *Store) buildRootTree(indexSHA, dataSHA string) (string, error) {
 // Anything else — non-zero exit without one of those messages — is treated
 // as a real error so callers see it immediately instead of burning through
 // the retry budget.
-func (s *Store) casUpdateRef(newSHA, oldSHA string) error {
-	cmd := s.gitCmd("update-ref", RefPath, newSHA, oldSHA)
+func (s *Store) casUpdateRef(newSHA, oldSHA string, dataCount int) error {
+	// --create-reflog gives the store an audit trail. Refs outside
+	// refs/heads, refs/remotes, refs/notes and HEAD aren't logged by default,
+	// so before this every ref update was unrecoverable once git gc reaped the
+	// superseded tree. dataCount goes in the message because a sudden drop in
+	// entry count is the signature of a clobbering write, and it makes the
+	// culprit obvious when reading the log back.
+	//
+	// The ref points at a tree, not a commit, so `git reflog show` prints
+	// nothing (it walks commits). Read it with
+	// `cat .git/logs/refs/dfd/comments`, and recover a prior state with
+	// `git rev-parse refs/dfd/comments@{N}` — both work on tree-valued refs.
+	reason := fmt.Sprintf("ticketdb: write (%d entries)", dataCount)
+	cmd := s.gitCmd("update-ref", "--create-reflog", "-m", reason, RefPath, newSHA, oldSHA)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {

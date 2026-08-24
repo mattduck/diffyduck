@@ -820,8 +820,14 @@ func (g *RealGit) GetFileContentReader(ref, path string) (io.ReadCloser, func(ea
 }
 
 // ListUntrackedFiles returns a list of untracked files (excluding ignored files).
+//
+// Paths are repo-relative and cover the whole repo regardless of the caller's
+// working directory: `git ls-files` otherwise restricts output to the cwd's
+// subtree and prints cwd-relative paths, so a caller below the repo root would
+// silently see only part of the repo. `--full-name` fixes the paths and the
+// `:/` pathspec (repo root) lifts the restriction.
 func (g *RealGit) ListUntrackedFiles() ([]string, error) {
-	cmd := g.command("ls-files", "--others", "--exclude-standard")
+	cmd := g.command("ls-files", "--others", "--exclude-standard", "--full-name", "--", ":/")
 
 	out, err := cmd.Output()
 	if err != nil {
@@ -847,8 +853,12 @@ func (g *RealGit) ListUntrackedFiles() ([]string, error) {
 // via the standard ignore rules (.gitignore, .git/info/exclude, global excludes).
 // This is the set a repo-aware tool should scan; gitignored trees like virtualenvs
 // and node_modules are omitted.
+//
+// As with ListUntrackedFiles, `--full-name` and the `:/` pathspec keep the
+// listing whole-repo and repo-relative no matter which directory the caller
+// runs from.
 func (g *RealGit) ListFiles() ([]string, error) {
-	cmd := g.command("ls-files", "--cached", "--others", "--exclude-standard")
+	cmd := g.command("ls-files", "--cached", "--others", "--exclude-standard", "--full-name", "--", ":/")
 
 	out, err := cmd.Output()
 	if err != nil {
