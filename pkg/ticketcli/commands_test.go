@@ -227,3 +227,57 @@ func TestRunCommentAddAtCommitRejectsDirectory(t *testing.T) {
 		t.Fatalf("err = %v, want a not-a-file error", err)
 	}
 }
+
+// seedTagged writes a standalone db entry with the given prefix and ticket.
+func seedTagged(t *testing.T, dir, prefix, ticket string, created time.Time) {
+	t.Helper()
+	if _, err := ticketdb.NewStore(dir).WriteComment(&ticketdb.Comment{
+		Text: "entry", Prefix: prefix, Ticket: ticket, Created: created, Updated: created,
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The plain db listing and the merged/JSON listing must apply the same
+// filters, so --exit-code gives the same answer on both (RVW 804).
+func TestDBListingsHonourTicketAndExcludePrefix(t *testing.T) {
+	dir := setupCwdRepo(t)
+	seedTagged(t, dir, "RPT", "ABC-1", time.Now())
+
+	for _, tc := range []struct {
+		name string
+		o    ListOptions
+	}{
+		{"ticket", ListOptions{Ticket: "ABC-2"}},
+		{"exclude-prefix", ListOptions{ExcludePrefixes: []string{"RPT"}}},
+	} {
+		for _, json := range []bool{false, true} {
+			o := tc.o
+			o.Store, o.AllBranches, o.ExitCode, o.JSON = StoreDB, true, true, json
+			if err := runList(o); err != nil {
+				t.Errorf("%s json=%v: got %v, want a clean exit", tc.name, json, err)
+			}
+		}
+	}
+	// The entry itself is listed when no filter excludes it.
+	if err := runList(ListOptions{Store: StoreDB, AllBranches: true, ExitCode: true}); err != ErrExitCode {
+		t.Errorf("unfiltered: got %v, want ErrExitCode", err)
+	}
+}
+
+// An invalid --since is an error on every db listing path, not a silently
+// absent filter (RVW 097).
+func TestDBListingsRejectInvalidSince(t *testing.T) {
+	dir := setupCwdRepo(t)
+	seedTagged(t, dir, "", "", time.Now().Add(-1000*time.Hour))
+	for _, o := range []ListOptions{
+		{Store: StoreDB, AllBranches: true, Since: "1q"},
+		{Store: StoreDB, AllBranches: true, Since: "1q", JSON: true},
+		{Store: StoreDB, AllBranches: true, Since: "1q", Stats: true},
+	} {
+		err := runList(o)
+		if err == nil || !strings.Contains(err.Error(), "--since") {
+			t.Errorf("json=%v stats=%v: got %v, want an invalid --since error", o.JSON, o.Stats, err)
+		}
+	}
+}

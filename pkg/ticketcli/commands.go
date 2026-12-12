@@ -72,163 +72,32 @@ func runStateList(o ListOptions) error {
 	}
 
 	if o.ID == "" {
-		status := o.Status
-		if status == "" {
-			status = "unresolved"
+		filter, err := newTicketFilter(o, time.Now())
+		if err != nil {
+			return err
 		}
-		if status != "all" {
-			var filtered []*ticketdb.Comment
-			for _, c := range all {
-				if status == "resolved" && c.Resolved {
-					filtered = append(filtered, c)
-				} else if status == "unresolved" && !c.Resolved {
-					filtered = append(filtered, c)
-				}
+		branch := o.Branch
+		if branch == "." {
+			if cb, err := currentBranch(); err == nil && cb != "" {
+				branch = cb
+			} else {
+				return fmt.Errorf("could not determine current branch")
 			}
-			all = filtered
-		}
-
-		switch o.Kind {
-		case "comment":
-			var filtered []*ticketdb.Comment
-			for _, c := range all {
-				if !c.IsStandalone() {
-					filtered = append(filtered, c)
-				}
-			}
-			all = filtered
-		case "issue":
-			var filtered []*ticketdb.Comment
-			for _, c := range all {
-				if c.IsStandalone() {
-					filtered = append(filtered, c)
-				}
-			}
-			all = filtered
-		}
-
-		if o.Since != "" {
-			dur, err := parseSinceDuration(o.Since)
-			if err != nil {
-				return fmt.Errorf("invalid --since value: %w", err)
-			}
-			if dur > 0 {
-				cutoff := time.Now().Add(-dur)
-				var filtered []*ticketdb.Comment
-				for _, c := range all {
-					if c.Created.After(cutoff) {
-						filtered = append(filtered, c)
-					}
-				}
-				all = filtered
-			}
-		}
-
-		if o.Branch != "" {
-			branch := o.Branch
-			if branch == "." {
-				if cb, err := currentBranch(); err == nil && cb != "" {
-					branch = cb
-				} else {
-					return fmt.Errorf("could not determine current branch")
-				}
-			}
-			var filtered []*ticketdb.Comment
-			for _, c := range all {
-				if c.Branch == branch {
-					filtered = append(filtered, c)
-				}
-			}
-			all = filtered
-		} else if !o.AllBranches {
+		} else if branch == "" && !o.AllBranches {
 			cb, _ := currentBranch()
 			if cb != "" {
-				var filtered []*ticketdb.Comment
-				for _, c := range all {
-					if c.Branch == cb {
-						filtered = append(filtered, c)
-					}
-				}
-				all = filtered
+				branch = cb
 			} else {
 				fmt.Fprintln(os.Stderr, "warning: detached HEAD — showing comments from all branches")
 			}
 		}
-
-		if o.AuthorSet {
-			if o.Author == "" {
-				var filtered []*ticketdb.Comment
-				for _, c := range all {
-					if c.Author == "" {
-						filtered = append(filtered, c)
-					}
-				}
-				all = filtered
-			} else {
-				needle := strings.ToLower(o.Author)
-				var filtered []*ticketdb.Comment
-				for _, c := range all {
-					if strings.Contains(strings.ToLower(c.Author), needle) {
-						filtered = append(filtered, c)
-					}
-				}
-				all = filtered
+		var filtered []*ticketdb.Comment
+		for _, c := range all {
+			if filter.keep(c, branch) {
+				filtered = append(filtered, c)
 			}
 		}
-
-		if o.File != "" {
-			isPrefix := strings.HasSuffix(o.File, "/")
-			var filtered []*ticketdb.Comment
-			for _, c := range all {
-				if isPrefix && strings.HasPrefix(c.File, o.File) {
-					filtered = append(filtered, c)
-				} else if !isPrefix && c.File == o.File {
-					filtered = append(filtered, c)
-				}
-			}
-			all = filtered
-		}
-
-		if o.Grep != "" {
-			needle := strings.ToLower(o.Grep)
-			var filtered []*ticketdb.Comment
-			for _, c := range all {
-				if strings.Contains(strings.ToLower(c.Text), needle) {
-					filtered = append(filtered, c)
-				}
-			}
-			all = filtered
-		}
-
-		if len(o.Prefixes) > 0 {
-			var filtered []*ticketdb.Comment
-			for _, c := range all {
-				if prefixMatches(o.Prefixes, c.Prefix) {
-					filtered = append(filtered, c)
-				}
-			}
-			all = filtered
-		}
-
-		if o.Type != "" {
-			var filtered []*ticketdb.Comment
-			for _, c := range all {
-				if strings.EqualFold(o.Type, c.Type) {
-					filtered = append(filtered, c)
-				}
-			}
-			all = filtered
-		}
-
-		if o.Scope != "" {
-			var filtered []*ticketdb.Comment
-			for _, c := range all {
-				if strings.EqualFold(o.Scope, c.Scope) {
-					filtered = append(filtered, c)
-				}
-			}
-			all = filtered
-		}
+		all = filtered
 	}
 
 	if len(all) == 0 {

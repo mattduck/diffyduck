@@ -793,73 +793,14 @@ func gatherTickets(o ListOptions) ([]listRow, error) {
 		}
 	}
 
-	status := o.Status
-	if status == "" {
-		status = "unresolved"
-	}
-
-	now := time.Now()
-	var sinceFilter time.Duration
-	if o.Since != "" {
-		if d, err := parseSinceDuration(o.Since); err == nil {
-			sinceFilter = d
-		}
+	filter, err := newTicketFilter(o, time.Now())
+	if err != nil {
+		return nil, err
 	}
 
 	var rows []listRow
 	for _, c := range all {
-		if branch != "" && c.Branch != branch {
-			continue
-		}
-		if status == "resolved" && !c.Resolved {
-			continue
-		}
-		if status == "unresolved" && c.Resolved {
-			continue
-		}
-		switch o.Kind {
-		case "comment":
-			if c.IsStandalone() {
-				continue
-			}
-		case "issue":
-			if !c.IsStandalone() {
-				continue
-			}
-		}
-		if sinceFilter > 0 && !c.Created.After(now.Add(-sinceFilter)) {
-			continue
-		}
-		if o.AuthorSet {
-			if o.Author == "" {
-				if c.Author != "" {
-					continue
-				}
-			} else {
-				if !strings.Contains(strings.ToLower(c.Author), strings.ToLower(o.Author)) {
-					continue
-				}
-			}
-		}
-		if !fileMatches(o.File, c.File) {
-			continue
-		}
-		if !grepMatches(o.Grep, c.Text, c.Title) {
-			continue
-		}
-		if o.Scope != "" && !strings.EqualFold(o.Scope, c.Scope) {
-			continue
-		}
-		if o.Type != "" && !strings.EqualFold(o.Type, c.Type) {
-			continue
-		}
-		if o.Ticket != "" && !strings.EqualFold(o.Ticket, c.Ticket) {
-			continue
-		}
-		if len(o.Prefixes) > 0 && !prefixMatches(o.Prefixes, c.Prefix) {
-			continue
-		}
-		if len(o.ExcludePrefixes) > 0 && prefixMatches(o.ExcludePrefixes, c.Prefix) {
+		if !filter.keep(c, branch) {
 			continue
 		}
 
