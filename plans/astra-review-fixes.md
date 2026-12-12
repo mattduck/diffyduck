@@ -217,10 +217,18 @@ for its `RND` items. Use a local tag such as `astra-1103`.
   below and the commits' DECISION lines) and not re-raise them unless the stated
   reasoning is wrong.
 
-- r1 — security and git environment — open
+- r1 — security and git environment — done
 - r2 — ticket store integrity — open
 - r3 — rpt/tdb listing and gates — open
 - r4 — snapshot ref safety — open
 - r5 — TUI comment persistence — open
 - r6 — TUI reload and view-swap state — open
 - r7 — dfd git, log and forge — open
+
+### r1 handover
+
+- Commits: 690a1d1 (completion), 710119a (`pkg/gitenv` helper), b35b45c (sol review fixes). Review rvw-20261212-1543.
+- All five RVW items fixed (400, 685, 586, 5237, 978); none won't-fix. 400 also fixed tdb's completion script.
+- 685: on git 2.44 GIT_COMMON_DIR redirects objects, not refs; fixed as the same defect.
+- DECISION: new `pkg/gitenv` (`For`/`Strip`, `RepoVars` incl. GIT_QUARANTINE_PATH). `NewStore("")` keeps a user-set GIT_DIR, like pkg/git. The scanner always strips, since it always runs `git -C dir`.
+- Moved to r3 as new RND items: rpt's direct git calls don't use gitenv yet; completion inserts candidates unquoted (RVW 1797090437020, pre-existing).
