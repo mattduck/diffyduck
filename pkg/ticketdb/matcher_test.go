@@ -446,3 +446,36 @@ func foo() {
 		t.Error("expected exact match (context moved together)")
 	}
 }
+
+// A comment on a blank line is found by its anchor when the file is
+// unchanged.
+func TestFindCommentPositionBlankTargetLine(t *testing.T) {
+	fileLines := []string{"a", "b", "", "c", "d", "", "e"}
+	ctx := ExtractContextForLine(fileLines, 3)
+	c := &Comment{Line: 3, Anchor: ctx.ComputeAnchor(), Context: ctx}
+	got := FindCommentPosition(c, fileLines)
+	if !got.Found || got.Line != 3 || !got.Exact {
+		t.Errorf("got %+v, want exact match at line 3", got)
+	}
+
+	// With its context gone, a blank line is not matched by content: any
+	// blank line would do.
+	got = FindCommentPosition(c, []string{"x", "", "y"})
+	if got.Found {
+		t.Errorf("blank line matched by content: %+v", got)
+	}
+}
+
+// After a large deletion above it, the only surviving copy of the line is
+// still found, however far it is from the original line number.
+func TestFindCommentPositionFarFallbackMatch(t *testing.T) {
+	c := &Comment{
+		Line:    100,
+		Anchor:  "stale",
+		Context: LineContext{Above: []string{"old1", "old2"}, Line: "target", Below: []string{"old3"}},
+	}
+	got := FindCommentPosition(c, []string{"new1", "target", "new2"})
+	if !got.Found || got.Line != 2 || got.Exact {
+		t.Errorf("got %+v, want fuzzy match at line 2", got)
+	}
+}

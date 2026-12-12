@@ -1,10 +1,12 @@
 package ticketdb
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -875,12 +877,16 @@ func TestConcurrentWriteAndDeleteConsistent(t *testing.T) {
 		t.Fatalf("ReadIndex: %v", err)
 	}
 
-	// Seed comments must be gone from the index.
+	// Seed comments must be gone from the index, and their data blobs from
+	// the data tree: a blob left behind is an orphan still readable by ID.
 	for _, id := range seedIDs {
 		for _, got := range idx.All() {
 			if got == id {
 				t.Errorf("deleted comment %s still in index", id)
 			}
+		}
+		if _, err := store.ReadComment(id); err == nil {
+			t.Errorf("deleted comment %s still has a data blob", id)
 		}
 	}
 
@@ -1020,11 +1026,15 @@ func TestUpdateRetriesThroughHeldRefLock(t *testing.T) {
 		t.Fatalf("creating fake ref lock: %v", err)
 	}
 
-	// Release the lock shortly after the write begins. The write must be
-	// blocked (retrying) until then; with maxUpdateAttempts * jitter the retry
-	// budget comfortably outlasts this delay.
+	// Release the lock only once the write has hit it and retried, so the
+	// test can't pass without a CAS retry. If the write never retries, the
+	// lock stays held and the write fails.
+	retried := make(chan struct{})
+	var once sync.Once
+	casRetryHook = func() { once.Do(func() { close(retried) }) }
+	t.Cleanup(func() { casRetryHook = nil })
 	go func() {
-		time.Sleep(30 * time.Millisecond)
+		<-retried
 		_ = os.Remove(lockPath)
 	}()
 
@@ -1328,5 +1338,189 @@ func TestStoreReadCommentsBatchGitMissing(t *testing.T) {
 	t.Setenv("PATH", t.TempDir())
 	if _, err := store.ReadCommentsBatch([]string{"some-id"}); err == nil {
 		t.Fatal("expected an error when git can't run")
+	}
+}
+
+// Two new comments drawing the same millisecond ID must both survive: the
+// second write bumps its ID instead of overwriting the first.
+func TestWriteCommentSameMillisecondKeepsBoth(t *testing.T) {
+	dir := setupTestRepo(t)
+	store := NewStore(dir)
+	newID = func() string { return "1000" }
+	t.Cleanup(func() { newID = NewID })
+
+	const n = 6
+	var wg sync.WaitGroup
+	ids := make([]string, n)
+	errs := make([]error, n)
+	for i := range n {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			c := envTestComment()
+			c.Text = fmt.Sprintf("body-%d", i)
+			ids[i], errs[i] = store.WriteComment(c)
+		}(i)
+	}
+	wg.Wait()
+
+	seen := make(map[string]string)
+	for i := range n {
+		if errs[i] != nil {
+			t.Fatalf("write %d: %v", i, errs[i])
+		}
+		c, err := store.ReadComment(ids[i])
+		if err != nil {
+			t.Fatalf("read %s: %v", ids[i], err)
+		}
+		if want := fmt.Sprintf("body-%d", i); c.Text != want {
+			t.Errorf("comment %s has text %q, want %q (overwritten)", ids[i], c.Text, want)
+		}
+		if prev, dup := seen[ids[i]]; dup {
+			t.Errorf("writes %s and %d share ID %s", prev, i, ids[i])
+		}
+		seen[ids[i]] = fmt.Sprint(i)
+		if _, err := strconv.ParseInt(ids[i], 10, 64); err != nil {
+			t.Errorf("bumped ID %q is not numeric", ids[i])
+		}
+	}
+	idx, err := store.ReadIndex()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := len(idx.All()); got != n {
+		t.Errorf("index lists %d comments, want %d", got, n)
+	}
+}
+
+// Rewriting a comment under another file moves its ID; it must not stay
+// listed under the old file too, or even the full ID reads as ambiguous.
+func TestWriteCommentChangingFileMovesIndexEntry(t *testing.T) {
+	store := NewStore(setupTestRepo(t))
+	c := envTestComment()
+	c.File = "a.go"
+	id, err := store.WriteComment(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.File = "b.go"
+	if _, err := store.WriteComment(c); err != nil {
+		t.Fatal(err)
+	}
+	idx, err := store.ReadIndex()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := idx.Get("a.go"); len(got) != 0 {
+		t.Errorf("a.go still lists %v", got)
+	}
+	if got := idx.Get("b.go"); len(got) != 1 || got[0] != id {
+		t.Errorf("b.go lists %v, want [%s]", got, id)
+	}
+	if got := idx.All(); len(got) != 1 {
+		t.Errorf("All() = %v, want one ID", got)
+	}
+}
+
+func TestWriteCommentRejectsNewlineInFile(t *testing.T) {
+	store := NewStore(setupTestRepo(t))
+	c := envTestComment()
+	c.File = "a\nb.go"
+	if _, err := store.WriteComment(c); err == nil {
+		t.Fatal("WriteComment accepted a file path with a newline")
+	}
+}
+
+// A stale copy written with ReplaceComment must not undo a change made since
+// it was read, nor bring back a deleted comment.
+func TestReplaceCommentRejectsStaleVersion(t *testing.T) {
+	store := NewStore(setupTestRepo(t))
+	id, err := store.WriteComment(envTestComment())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	stale, sha, err := store.ReadCommentVersion(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.UpdateComment(id, func(c *Comment) error { c.SetResolved(true); return nil }); err != nil {
+		t.Fatal(err)
+	}
+	stale.Text = "edited"
+	if err := store.ReplaceComment(stale, sha); !errors.Is(err, ErrCommentChanged) {
+		t.Fatalf("ReplaceComment over a resolve: err = %v, want ErrCommentChanged", err)
+	}
+	if got, _ := store.ReadComment(id); !got.Resolved || got.Text != "test" {
+		t.Errorf("stored comment = resolved %v text %q, want the resolve kept", got.Resolved, got.Text)
+	}
+
+	cur, sha, err := store.ReadCommentVersion(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cur.Text = "edited"
+	if err := store.ReplaceComment(cur, sha); err != nil {
+		t.Fatalf("ReplaceComment of the current version: %v", err)
+	}
+
+	cur, sha, _ = store.ReadCommentVersion(id)
+	if err := store.DeleteComment(id); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ReplaceComment(cur, sha); !errors.Is(err, ErrCommentNotFound) {
+		t.Fatalf("ReplaceComment of a deleted comment: err = %v, want ErrCommentNotFound", err)
+	}
+	if _, err := store.ReadComment(id); err == nil {
+		t.Error("deleted comment came back")
+	}
+}
+
+// Clear must report a delete that git refused, since the comments remain.
+func TestStoreClearReportsFailure(t *testing.T) {
+	dir := setupTestRepo(t)
+	store := NewStore(dir)
+	if _, err := store.WriteComment(envTestComment()); err != nil {
+		t.Fatal(err)
+	}
+	lockPath := filepath.Join(dir, ".git", "refs", "dfd", "comments.lock")
+	if err := os.WriteFile(lockPath, nil, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Clear(); err == nil {
+		t.Fatal("Clear returned nil while the ref lock was held")
+	}
+	if err := os.Remove(lockPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Clear(); err != nil {
+		t.Fatalf("Clear: %v", err)
+	}
+	if err := store.Clear(); err != nil {
+		t.Fatalf("Clear of an empty store: %v", err)
+	}
+}
+
+// A git killed by a signal exits with empty stderr, like a missing ref, but
+// must not read as an empty store.
+func TestKilledGitIsNotAMissingRef(t *testing.T) {
+	dir := setupTestRepo(t)
+	store := NewStore(dir)
+	if _, err := store.WriteComment(envTestComment()); err != nil {
+		t.Fatal(err)
+	}
+
+	fakeBin := t.TempDir()
+	script := "#!/bin/sh\nkill -KILL $$\n"
+	if err := os.WriteFile(filepath.Join(fakeBin, "git"), []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", fakeBin)
+
+	if _, err := store.ReadIndex(); err == nil {
+		t.Error("ReadIndex returned no error when git was killed")
+	}
+	if _, err := store.AllComments(); err == nil {
+		t.Error("AllComments returned no error when git was killed")
 	}
 }

@@ -57,14 +57,35 @@ func (idx *Index) Files() []string {
 	return files
 }
 
-// All returns all comment IDs in the index.
+// All returns all comment IDs in the index, sorted and without duplicates.
+// An index written before WriteComment cleared an ID's old bucket can list an
+// ID under two files; it is still one comment.
 func (idx *Index) All() []string {
 	var all []string
 	for _, ids := range idx.entries {
 		all = append(all, ids...)
 	}
 	sort.Strings(all)
-	return all
+	return slices.Compact(all)
+}
+
+// Contains reports whether any file's bucket lists commentID.
+func (idx *Index) Contains(commentID string) bool {
+	for _, ids := range idx.entries {
+		if slices.Contains(ids, commentID) {
+			return true
+		}
+	}
+	return false
+}
+
+// RemoveID removes commentID from every file's bucket. A comment belongs to
+// one file, so a write that may change its file clears it everywhere before
+// adding it back under the new one.
+func (idx *Index) RemoveID(commentID string) {
+	for filePath := range idx.entries {
+		idx.Remove(filePath, commentID)
+	}
 }
 
 // Serialize converts the index to its storage format.

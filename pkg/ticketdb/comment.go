@@ -117,6 +117,21 @@ func (c *Comment) EffectiveStatus() string {
 	return StatusOpen
 }
 
+// SetResolved sets Resolved and keeps an explicit Status consistent with it,
+// so the JSON status can't contradict RESOLVED. Resolving clears a Status
+// other than closed, and unresolving clears a closed Status; EffectiveStatus
+// then derives the status from Resolved. A consistent Status is kept, so
+// unresolving an in-progress entry stays in progress.
+func (c *Comment) SetResolved(resolved bool) {
+	c.Resolved = resolved
+	switch {
+	case resolved && c.Status != "" && c.Status != StatusClosed:
+		c.Status = ""
+	case !resolved && c.Status == StatusClosed:
+		c.Status = ""
+	}
+}
+
 // LineContext stores the original line and its surrounding context for matching.
 type LineContext struct {
 	// Line is the actual content of the commented line.
@@ -367,6 +382,10 @@ func ParseComment(id string, data string) (*Comment, error) {
 	var contextBelow []string
 	var commentedLine string
 	var seenCommentedLine bool
+	// seenHunk is set at the "@@" line. Before it, a "+++" line is the patch
+	// header; after it, every "+" line is the commented line, so a target
+	// line that itself starts with "++" (serialised as "+++…") is kept.
+	var seenHunk bool
 
 	for _, line := range lines {
 		// Parse comment text (checked first so metadata-like lines inside
@@ -510,12 +529,16 @@ func ParseComment(id string, data string) (*Comment, error) {
 		}
 
 		// Parse diff context lines
+		if strings.HasPrefix(line, "@@ ") && !seenHunk {
+			seenHunk = true
+			continue
+		}
 		if strings.HasPrefix(line, " ") && !seenCommentedLine {
 			// Context line before the commented line
 			contextAbove = append(contextAbove, strings.TrimPrefix(line, " "))
 			continue
 		}
-		if strings.HasPrefix(line, "+") && !strings.HasPrefix(line, "+++") {
+		if strings.HasPrefix(line, "+") && !seenCommentedLine && (seenHunk || !strings.HasPrefix(line, "+++")) {
 			// The commented line itself
 			commentedLine = strings.TrimPrefix(line, "+")
 			seenCommentedLine = true

@@ -26,8 +26,13 @@ const ContextLines = 2
 // current file content.
 //
 // Returns MatchResult indicating if/where the comment was found.
+//
+// A blank target line is found only by its anchor: the line-content fallback
+// would match any blank line, so it is skipped for one. A comment with no
+// context at all has nothing to match.
 func FindCommentPosition(c *Comment, fileLines []string) MatchResult {
-	if c.Context.Line == "" {
+	blank := c.Context.Line == ""
+	if blank && len(c.Context.Above) == 0 && len(c.Context.Below) == 0 {
 		return MatchResult{Found: false}
 	}
 
@@ -50,6 +55,10 @@ func FindCommentPosition(c *Comment, fileLines []string) MatchResult {
 		}
 	}
 
+	if blank {
+		return MatchResult{Found: false}
+	}
+
 	// Fall back to line content match (context may have changed)
 	// First check original position
 	if c.Line > 0 && c.Line <= len(fileLines) {
@@ -59,13 +68,15 @@ func FindCommentPosition(c *Comment, fileLines []string) MatchResult {
 	}
 
 	// Search for line content match, preferring closest to original position
+	// bestDistance is unset until the first match: the original line can be
+	// further from a surviving match than the new file is long.
 	bestMatch := -1
-	bestDistance := len(fileLines) + 1
+	bestDistance := 0
 
 	for i := 1; i <= len(fileLines); i++ {
 		if fileLines[i-1] == c.Context.Line {
 			distance := abs(i - c.Line)
-			if distance < bestDistance {
+			if bestMatch == -1 || distance < bestDistance {
 				bestMatch = i
 				bestDistance = distance
 			}

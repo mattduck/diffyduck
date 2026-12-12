@@ -217,13 +217,26 @@ func TestIndexStandaloneRemove(t *testing.T) {
 func TestIndexFileWithColons(t *testing.T) {
 	// File paths shouldn't have colons normally, but test edge case
 	idx := NewIndex()
-	idx.Add("path/to/file.go", "123")
+	idx.Add("path/to:x/a:b.go", "123")
 
 	serialized := idx.Serialize()
 	parsed := ParseIndex(serialized)
 
-	ids := parsed.Get("path/to/file.go")
+	ids := parsed.Get("path/to:x/a:b.go")
 	if len(ids) != 1 || ids[0] != "123" {
 		t.Errorf("expected [123], got %v", ids)
+	}
+}
+
+// An index written before WriteComment moved IDs between buckets can list an
+// ID twice; it is still one comment, and RemoveID clears both.
+func TestIndexDuplicateIDAcrossFiles(t *testing.T) {
+	idx := ParseIndex("file:a.go:123\nfile:b.go:123\n")
+	if got := idx.All(); len(got) != 1 || got[0] != "123" {
+		t.Errorf("All() = %v, want [123]", got)
+	}
+	idx.RemoveID("123")
+	if got := idx.All(); len(got) != 0 {
+		t.Errorf("after RemoveID, All() = %v", got)
 	}
 }

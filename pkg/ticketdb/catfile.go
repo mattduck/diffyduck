@@ -179,15 +179,14 @@ func (s *Store) openRead() (treeSHA, commonDir string, cf *catFile, err error) {
 // common git dir (shared by its worktrees), from the same `git rev-parse`:
 // `--git-common-dir` prints the dir on the first line and `--verify --quiet`
 // the ref's SHA on the second. A missing ref exits non-zero with empty
-// stderr, exactly as in resolveRef. The write path keeps using resolveRef.
+// stderr, exactly as in resolveRef (see isMissingRef). The write path keeps using resolveRef.
 func (s *Store) resolveRefAndCommonDir() (treeSHA, commonDir string, err error) {
 	cmd := s.gitCmd("rev-parse", "--git-common-dir", "--verify", "--quiet", RefPath)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
-		var exitErr *exec.ExitError
-		if errors.As(err, &exitErr) && stderr.Len() == 0 {
+		if isMissingRef(err, stderr.Len()) {
 			return "", "", nil
 		}
 		return "", "", fmt.Errorf("resolving %s: %s: %w", RefPath, strings.TrimSpace(stderr.String()), err)

@@ -194,7 +194,7 @@ func (m *Model) toggleResolveComment() bool {
 		return false
 	}
 
-	c.Resolved = !c.Resolved
+	c.SetResolved(!c.Resolved)
 	c.Updated = time.Now()
 
 	// Re-persist to git store

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"os/exec"
+	"strconv"
 	"strings"
 	"time"
 
@@ -16,6 +17,23 @@ import (
 // the ref's current value didn't match the oldSHA we passed. Only this error
 // triggers a retry in update(); any other error is fatal.
 var errCASConflict = errors.New("comments ref: CAS conflict")
+
+// ErrCommentNotFound is returned by UpdateComment and ReplaceComment when the
+// store has no comment with the given ID.
+var ErrCommentNotFound = errors.New("comment not found")
+
+// ErrCommentChanged is returned by ReplaceComment when the stored comment is
+// no longer the version the caller read: it was resolved, edited or
+// rewritten by another writer in the meantime.
+var ErrCommentChanged = errors.New("comment changed since it was read")
+
+// newID draws the ID for a comment written without one. A variable so tests
+// can force two writes onto the same millisecond.
+var newID = NewID
+
+// casRetryHook, when set, is called each time update() retries after a CAS
+// conflict. A test seam: it lets a test prove a retry happened.
+var casRetryHook func()
 
 // Store handles reading and writing comments to git refs.
 //
@@ -106,14 +124,24 @@ func (s *Store) ReadCommentsBatch(ids []string) ([]*Comment, error) {
 }
 
 // WriteComment writes a comment to the git ref.
-// If the comment ID already exists, it is overwritten.
+// If the comment ID already exists, it is overwritten, and the ID is moved to
+// the comment's current file in the index.
 // Returns the comment ID.
+//
+// A comment with no ID gets a new one from NewID. IDs are milliseconds, so
+// two writers can draw the same one; the new ID is checked against the store
+// under the CAS, and bumped by one until it is free, so a new comment never
+// overwrites another.
 //
 // Concurrent-safe: the read-modify-write happens under CAS on update-ref,
 // so racing writers retry instead of stomping each other.
 func (s *Store) WriteComment(c *Comment) (string, error) {
-	if c.ID == "" {
-		c.ID = NewID()
+	if err := validateFile(c.File); err != nil {
+		return "", err
+	}
+	fresh := c.ID == ""
+	if fresh {
+		c.ID = newID()
 	}
 
 	if c.Anchor == "" {
@@ -122,35 +150,151 @@ func (s *Store) WriteComment(c *Comment) (string, error) {
 
 	// Write the comment blob outside the CAS loop. Blobs are content-addressed,
 	// so even if update() retries, the same blob SHA pops out — no work wasted,
-	// and the inner loop stays minimal.
-	commentSHA, err := s.writeBlob(c.Serialize())
-	if err != nil {
-		return "", fmt.Errorf("writing comment blob: %w", err)
+	// and the inner loop stays minimal. The blob records the ID, so a bumped
+	// ID needs its own blob; those are written inside the loop and kept.
+	baseID := c.ID
+	blobs := make(map[string]string)
+	blobFor := func(id string) (string, error) {
+		if sha, ok := blobs[id]; ok {
+			return sha, nil
+		}
+		c.ID = id
+		sha, err := s.writeBlob(c.Serialize())
+		if err != nil {
+			return "", fmt.Errorf("writing comment blob: %w", err)
+		}
+		blobs[id] = sha
+		return sha, nil
+	}
+	if _, err := blobFor(baseID); err != nil {
+		return "", err
 	}
 
-	err = s.update(func(idx *Index, dataEntries map[string]string) error {
-		idx.Add(c.File, c.ID)
-		dataEntries[c.ID] = commentSHA
+	var written string
+	err := s.update(func(idx *Index, dataEntries map[string]string) error {
+		id := baseID
+		if fresh {
+			for {
+				if _, taken := dataEntries[id]; !taken && !idx.Contains(id) {
+					break
+				}
+				id = nextID(id)
+			}
+		}
+		sha, err := blobFor(id)
+		if err != nil {
+			return err
+		}
+		idx.RemoveID(id)
+		idx.Add(c.File, id)
+		dataEntries[id] = sha
+		written = id
 		return nil
 	})
 	if err != nil {
+		c.ID = baseID
 		return "", err
 	}
-	return c.ID, nil
+	c.ID = written
+	return written, nil
 }
 
-// DeleteComment removes a comment from the git ref.
-func (s *Store) DeleteComment(id string) error {
+// nextID returns the ID after id: one more millisecond for a numeric ID, so
+// bumped IDs stay numeric and sortable.
+func nextID(id string) string {
+	if n, err := strconv.ParseInt(id, 10, 64); err == nil {
+		return strconv.FormatInt(n+1, 10)
+	}
+	return id + "-1"
+}
+
+// validateFile rejects a file path the storage formats can't hold. The index
+// and the comment blob are line-based, so a newline in the path would split
+// its record and the comment would drop out of the index.
+func validateFile(file string) error {
+	if strings.ContainsAny(file, "\n\r") {
+		return fmt.Errorf("file path %q contains a newline, which the comment store can't record", file)
+	}
+	return nil
+}
+
+// ReadCommentVersion reads a comment and the SHA of its blob, both from the
+// same resolved tree. Pass the SHA to ReplaceComment to write the comment back
+// only if nobody else has changed it in between.
+func (s *Store) ReadCommentVersion(id string) (*Comment, string, error) {
+	treeSHA, err := s.resolveRef()
+	if err != nil {
+		return nil, "", err
+	}
+	if treeSHA == "" {
+		return nil, "", fmt.Errorf("comment %s: %w", id, ErrCommentNotFound)
+	}
+	entries, err := s.listDataEntriesFromTree(treeSHA)
+	if err != nil {
+		return nil, "", err
+	}
+	sha, ok := entries[id]
+	if !ok {
+		return nil, "", fmt.Errorf("comment %s: %w", id, ErrCommentNotFound)
+	}
+	data, err := s.readBlob(sha)
+	if err != nil {
+		return nil, "", fmt.Errorf("reading comment %s: %w", id, err)
+	}
+	c, err := ParseComment(id, data)
+	if err != nil {
+		return nil, "", err
+	}
+	return c, sha, nil
+}
+
+// ReplaceComment writes c over the stored comment with the same ID, but only
+// while that comment's blob is still baseSHA (from ReadCommentVersion). It
+// returns ErrCommentChanged if another writer changed the comment since, and
+// ErrCommentNotFound if it was deleted, so a stale copy (an editor buffer, say)
+// can't undo a resolve or bring a deleted comment back.
+func (s *Store) ReplaceComment(c *Comment, baseSHA string) error {
+	if c.ID == "" {
+		return fmt.Errorf("ReplaceComment: comment has no ID")
+	}
+	if err := validateFile(c.File); err != nil {
+		return err
+	}
+	if c.Anchor == "" {
+		c.Anchor = c.Context.ComputeAnchor()
+	}
+	sha, err := s.writeBlob(c.Serialize())
+	if err != nil {
+		return fmt.Errorf("writing comment blob: %w", err)
+	}
 	return s.update(func(idx *Index, dataEntries map[string]string) error {
-		sha, ok := dataEntries[id]
+		cur, ok := dataEntries[c.ID]
 		if !ok {
-			return fmt.Errorf("comment %s not found", id)
+			return fmt.Errorf("comment %s: %w", c.ID, ErrCommentNotFound)
 		}
-		// Recover the comment's file path so idx.Remove knows which bucket
-		// to clear. The blob lookup is by content-addressed SHA, so it
-		// returns the same content regardless of any concurrent ref churn
-		// — no snapshot pinning involved.
-		data, err := s.readBlob(sha)
+		if cur != baseSHA {
+			return fmt.Errorf("comment %s: %w", c.ID, ErrCommentChanged)
+		}
+		idx.RemoveID(c.ID)
+		idx.Add(c.File, c.ID)
+		dataEntries[c.ID] = sha
+		return nil
+	})
+}
+
+// UpdateComment reads the comment with the given ID, applies fn to it and
+// writes the result, all inside one CAS cycle, so a change made by another
+// writer between the read and the write is never overwritten: on a conflict
+// the cycle re-reads and fn runs again on the newer comment. fn must
+// therefore be idempotent. Returns the comment as written.
+func (s *Store) UpdateComment(id string, fn func(*Comment) error) (*Comment, error) {
+	var out *Comment
+	err := s.update(func(idx *Index, dataEntries map[string]string) error {
+		cur, ok := dataEntries[id]
+		if !ok {
+			return fmt.Errorf("comment %s: %w", id, ErrCommentNotFound)
+		}
+		data, err := s.readBlob(cur)
 		if err != nil {
 			return fmt.Errorf("reading comment %s: %w", id, err)
 		}
@@ -158,7 +302,41 @@ func (s *Store) DeleteComment(id string) error {
 		if err != nil {
 			return fmt.Errorf("parsing comment %s: %w", id, err)
 		}
-		idx.Remove(c.File, id)
+		if err := fn(c); err != nil {
+			return err
+		}
+		if err := validateFile(c.File); err != nil {
+			return err
+		}
+		if c.Anchor == "" {
+			c.Anchor = c.Context.ComputeAnchor()
+		}
+		sha, err := s.writeBlob(c.Serialize())
+		if err != nil {
+			return fmt.Errorf("writing comment blob: %w", err)
+		}
+		idx.RemoveID(id)
+		idx.Add(c.File, id)
+		dataEntries[id] = sha
+		out = c
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// DeleteComment removes a comment from the git ref.
+func (s *Store) DeleteComment(id string) error {
+	return s.update(func(idx *Index, dataEntries map[string]string) error {
+		if _, ok := dataEntries[id]; !ok {
+			return fmt.Errorf("comment %s not found", id)
+		}
+		// Clear every bucket, not just the comment's current file: an
+		// index written before WriteComment moved IDs between buckets can
+		// still list it under an old one.
+		idx.RemoveID(id)
 		delete(dataEntries, id)
 		return nil
 	})
@@ -222,8 +400,8 @@ func (s *Store) readBlob(ref string) (string, error) {
 // they'd build a fresh tree and clobber every existing comment.
 //
 // Implementation: `git rev-parse --verify --quiet` prints the SHA on success
-// and exits non-zero with empty stderr when the ref is missing. Any non-zero
-// exit with non-empty stderr is a real error (e.g. broken repo).
+// and exits 1 with empty stderr when the ref is missing (see isMissingRef).
+// Anything else is a real error (e.g. broken repo).
 func (s *Store) resolveRef() (string, error) {
 	cmd := s.gitCmd("rev-parse", "--verify", "--quiet", RefPath)
 	var stdout, stderr bytes.Buffer
@@ -231,17 +409,23 @@ func (s *Store) resolveRef() (string, error) {
 	cmd.Stderr = &stderr
 	err := cmd.Run()
 	if err != nil {
-		var exitErr *exec.ExitError
-		if errors.As(err, &exitErr) && stderr.Len() == 0 {
-			// --quiet swallows the "not a valid object" message; git
-			// exiting non-zero with empty stderr means the ref simply
-			// doesn't exist. A git that couldn't start at all isn't an
-			// ExitError, and is reported below.
+		if isMissingRef(err, stderr.Len()) {
 			return "", nil
 		}
 		return "", fmt.Errorf("resolving %s: %s: %w", RefPath, strings.TrimSpace(stderr.String()), err)
 	}
 	return strings.TrimSpace(stdout.String()), nil
+}
+
+// isMissingRef reports whether a failed `git rev-parse --verify --quiet`
+// means only that the ref doesn't exist. --quiet swallows the "not a valid
+// object" message, so a missing ref is exit status 1 with empty stderr. A git
+// killed by a signal also exits with empty stderr, but with no status (-1),
+// and a git that couldn't start isn't an ExitError at all; both are errors,
+// or a populated store would read back as empty.
+func isMissingRef(err error, stderrLen int) bool {
+	var exitErr *exec.ExitError
+	return errors.As(err, &exitErr) && exitErr.ExitCode() == 1 && stderrLen == 0
 }
 
 // readIndexFromTree reads the index blob from a specific tree SHA, so the
@@ -365,6 +549,9 @@ func (s *Store) update(mutate func(*Index, map[string]string) error) error {
 			return err
 		}
 		lastErr = err
+		if casRetryHook != nil {
+			casRetryHook()
+		}
 
 		// Jitter so synchronized retries don't deadlock-march in lockstep.
 		// Tiny by design — git's ref lock is held briefly and we want to
@@ -520,9 +707,15 @@ func (s *Store) CurrentBranch() (string, error) {
 	return strings.TrimSpace(string(out)), nil
 }
 
-// Clear removes all comments by deleting the ref.
+// Clear removes all comments by deleting the ref. Deleting a ref that
+// doesn't exist succeeds, so any failure (a held ref lock, a read-only ref
+// directory) means the comments are still there and is returned.
 func (s *Store) Clear() error {
-	// Ignore error if ref doesn't exist.
-	_ = s.gitCmd("update-ref", "-d", RefPath).Run()
+	cmd := s.gitCmd("update-ref", "-d", RefPath)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("deleting %s: %s: %w", RefPath, strings.TrimSpace(stderr.String()), err)
+	}
 	return nil
 }

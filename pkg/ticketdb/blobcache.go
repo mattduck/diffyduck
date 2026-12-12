@@ -38,6 +38,11 @@ const commentCacheFile = "diffyduck/comment-cache"
 // against its SHA before use, so a damaged entry is a miss rather than wrong
 // data.
 //
+// A hit ignores `git replace`: a cached blob is returned even if a replace ref
+// now substitutes another object for its SHA, which cat-file would honour.
+// Nothing replaces comment blobs in practice, so this is accepted rather than
+// checked on every read.
+//
 // The file is "diffyduck-comment-cache <version>\n" followed by one record
 // per blob, "<sha> <day last used> <size>\n<bytes>\n". Writes replace it via a
 // temporary file and a rename, so a concurrent reader never sees a partial

@@ -1,6 +1,7 @@
 package ticketcli
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -920,6 +921,69 @@ func normalizeFilePath(g *git.RealGit, path string) (relPath, repoRoot string, e
 	return rel, topLevel, nil
 }
 
+// normalizeFilePathAtCommit is normalizeFilePath for a file read at a commit
+// rather than from the working tree. The path itself is never resolved
+// against the checkout: the file may no longer exist, or may now be a symlink
+// whose target is another file. Only the working directory (for a relative
+// path) is resolved, or, when an absolute path reaches the repository through
+// a symlinked directory (e.g. /tmp on macOS), its deepest existing ancestor
+// directory.
+func normalizeFilePathAtCommit(g *git.RealGit, path string) (relPath, repoRoot string, err error) {
+	topLevel, err := g.TopLevel()
+	if err != nil {
+		return "", "", fmt.Errorf("cannot determine repo root: %w", err)
+	}
+
+	absPath := path
+	if !filepath.IsAbs(absPath) {
+		cwd, err := os.Getwd()
+		if err != nil {
+			return "", "", err
+		}
+		if resolved, err := filepath.EvalSymlinks(cwd); err == nil {
+			cwd = resolved
+		}
+		absPath = filepath.Join(cwd, absPath)
+	}
+	absPath = filepath.Clean(absPath)
+
+	rel, ok := relInside(topLevel, absPath)
+	if !ok {
+		dir := resolveExistingAncestor(filepath.Dir(absPath))
+		rel, ok = relInside(topLevel, filepath.Join(dir, filepath.Base(absPath)))
+	}
+	if !ok {
+		return "", "", fmt.Errorf("file %s is outside the repository", path)
+	}
+	return rel, topLevel, nil
+}
+
+// relInside returns path relative to root, and false if it isn't inside root.
+func relInside(root, path string) (string, bool) {
+	rel, err := filepath.Rel(root, path)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", false
+	}
+	return rel, true
+}
+
+// resolveExistingAncestor resolves symlinks in the longest prefix of dir that
+// exists, and joins the rest back on unchanged.
+func resolveExistingAncestor(dir string) string {
+	var rest []string
+	for {
+		if resolved, err := filepath.EvalSymlinks(dir); err == nil {
+			return filepath.Join(append([]string{resolved}, rest...)...)
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return filepath.Join(append([]string{dir}, rest...)...)
+		}
+		rest = append([]string{filepath.Base(dir)}, rest...)
+		dir = parent
+	}
+}
+
 // isLineInDiff checks whether the given new-side line number appears as a
 // changed (added) line in the diff for the given file.
 func isLineInDiff(diffOutput string, filePath string, lineNum int) bool {
@@ -1035,8 +1099,14 @@ func runCommentAddFile(opts Options) error {
 
 	g := git.New()
 
-	// Normalize file path to repo-relative
-	relPath, repoRoot, err := normalizeFilePath(g, filePath)
+	// Normalize file path to repo-relative. With --commit the file is read at
+	// that commit, so the path must not be resolved against the checkout,
+	// where it may since have been deleted or replaced by a symlink.
+	normalize := normalizeFilePath
+	if opts.AddCommit != "" {
+		normalize = normalizeFilePathAtCommit
+	}
+	relPath, repoRoot, err := normalize(g, filePath)
 	if err != nil {
 		return err
 	}
@@ -1157,8 +1227,31 @@ func readCommentText(message string) (string, error) {
 	return text, nil
 }
 
+// runEditor opens path in the user's $VISUAL or $EDITOR and waits for it to
+// exit. A variable so tests can stand in for the editor.
+var runEditor = func(path string) error {
+	editor := editorCmd()
+	if editor == "" {
+		return fmt.Errorf("$VISUAL or $EDITOR must be set")
+	}
+	cmd := exec.Command("sh", "-c", editor+` "$@"`, "--", path)
+	cmd.Stdin = os.Stdin
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("editor exited with error: %w", err)
+	}
+	return nil
+}
+
 // runCommentEdit opens a comment in $EDITOR for editing, or toggles
 // the resolved state when --resolved is provided.
+//
+// The edit is written back only if the stored comment is still the version
+// the editor opened: a resolve, edit or delete made elsewhere while the
+// editor was open is not overwritten. The rejected buffer is left on disk
+// and its path reported. An empty buffer, or one saved unchanged, leaves the
+// comment as it was.
 func runCommentEdit(id string, resolved *bool) error {
 	store := ticketdb.NewStore("")
 
@@ -1168,17 +1261,16 @@ func runCommentEdit(id string, resolved *bool) error {
 		return err
 	}
 
-	// Read the existing comment
-	original, err := store.ReadComment(fullID)
-	if err != nil {
-		return fmt.Errorf("comment %s not found: %w", fullID, err)
-	}
-
-	// --resolved flag: toggle resolved state without opening editor
+	// --resolved flag: toggle resolved state without opening editor. The
+	// read and the write happen in one CAS cycle, so a concurrent edit isn't
+	// lost.
 	if resolved != nil {
-		original.Resolved = *resolved
-		original.Updated = time.Now()
-		if _, err := store.WriteComment(original); err != nil {
+		_, err := store.UpdateComment(fullID, func(c *ticketdb.Comment) error {
+			c.SetResolved(*resolved)
+			c.Updated = time.Now()
+			return nil
+		})
+		if err != nil {
 			return fmt.Errorf("saving comment: %w", err)
 		}
 		state := "unresolved"
@@ -1189,9 +1281,10 @@ func runCommentEdit(id string, resolved *bool) error {
 		return nil
 	}
 
-	editor := editorCmd()
-	if editor == "" {
-		return fmt.Errorf("$VISUAL or $EDITOR must be set")
+	// Read the existing comment and the version it came from.
+	original, baseSHA, err := store.ReadCommentVersion(fullID)
+	if err != nil {
+		return fmt.Errorf("comment %s not found: %w", fullID, err)
 	}
 
 	// Serialize to temp file
@@ -1201,7 +1294,12 @@ func runCommentEdit(id string, resolved *bool) error {
 		return fmt.Errorf("create temp file: %w", err)
 	}
 	tmpPath := tmpFile.Name()
-	defer os.Remove(tmpPath)
+	keepTmp := false
+	defer func() {
+		if !keepTmp {
+			os.Remove(tmpPath)
+		}
+	}()
 
 	if _, err := tmpFile.WriteString(serialized); err != nil {
 		tmpFile.Close()
@@ -1209,19 +1307,21 @@ func runCommentEdit(id string, resolved *bool) error {
 	}
 	tmpFile.Close()
 
-	// Open in editor
-	cmd := exec.Command("sh", "-c", editor+` "$@"`, "--", tmpPath)
-	cmd.Stdin = os.Stdin
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
-	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("editor exited with error: %w", err)
+	if err := runEditor(tmpPath); err != nil {
+		return err
 	}
 
 	// Read back edited content
 	edited, err := os.ReadFile(tmpPath)
 	if err != nil {
 		return fmt.Errorf("read edited file: %w", err)
+	}
+	if strings.TrimSpace(string(edited)) == "" {
+		return fmt.Errorf("edit aborted: the buffer is empty, comment %s unchanged", id)
+	}
+	if string(edited) == serialized {
+		fmt.Printf("Comment %s unchanged\n", id)
+		return nil
 	}
 
 	// Parse and validate
@@ -1233,9 +1333,13 @@ func runCommentEdit(id string, resolved *bool) error {
 		return fmt.Errorf("invalid edit: LINE metadata must be positive when FILE is set")
 	}
 
-	// Update timestamp and write back
+	// Update timestamp and write back, unless the comment changed meanwhile.
 	parsed.Updated = time.Now()
-	if _, err := store.WriteComment(parsed); err != nil {
+	if err := store.ReplaceComment(parsed, baseSHA); err != nil {
+		if errors.Is(err, ticketdb.ErrCommentChanged) || errors.Is(err, ticketdb.ErrCommentNotFound) {
+			keepTmp = true
+			return fmt.Errorf("comment %s was changed or deleted while the editor was open, so the edit was not saved; it is in %s", id, tmpPath)
+		}
 		return fmt.Errorf("saving comment: %w", err)
 	}
 

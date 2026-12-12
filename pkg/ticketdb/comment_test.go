@@ -917,3 +917,46 @@ func TestShortSuffixesMatchesPairwise(t *testing.T) {
 		}
 	}
 }
+
+// A target line starting with "++" serialises as "+++…", which must not be
+// taken for the patch header on the way back.
+func TestCommentRoundTripTargetLineStartingWithPlusPlus(t *testing.T) {
+	c := &Comment{
+		ID:      "1",
+		Text:    "note",
+		File:    "a.go",
+		Line:    3,
+		Context: LineContext{Above: []string{"x := 0", "@@ y"}, Line: "++i", Below: []string{"+++ z", "w"}},
+	}
+	got, err := ParseComment("1", c.Serialize())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got.Context, c.Context) {
+		t.Errorf("context = %#v, want %#v", got.Context, c.Context)
+	}
+}
+
+func TestSetResolvedReconcilesStatus(t *testing.T) {
+	tests := []struct {
+		status   string
+		resolved bool
+		want     string
+	}{
+		{StatusInProgress, true, StatusClosed},
+		{StatusOpen, true, StatusClosed},
+		{StatusClosed, true, StatusClosed},
+		{"", true, StatusClosed},
+		{StatusClosed, false, StatusOpen},
+		{StatusInProgress, false, StatusInProgress},
+		{"", false, StatusOpen},
+	}
+	for _, tt := range tests {
+		c := &Comment{Status: tt.status, Resolved: !tt.resolved}
+		c.SetResolved(tt.resolved)
+		if c.Resolved != tt.resolved || c.EffectiveStatus() != tt.want {
+			t.Errorf("status %q, SetResolved(%v): resolved %v status %q, want %q",
+				tt.status, tt.resolved, c.Resolved, c.EffectiveStatus(), tt.want)
+		}
+	}
+}
