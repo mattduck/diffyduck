@@ -391,6 +391,14 @@ type Model struct {
 	// Status message (echo area)
 	statusMessage     string    // message to display in status bar
 	statusMessageTime time.Time // when the message was set (for auto-clear)
+	// statusError is the last message set as an error. The status bar shows
+	// statusMessage in the error style while the two are equal, so code that
+	// replaces statusMessage need not reset it.
+	statusError string
+
+	// backgroundCheck, when set, runs once at startup as a tea.Cmd (see
+	// WithBackgroundCheck).
+	backgroundCheck func() (string, error)
 
 	// Pagination state (log mode only)
 	loadedCommitCount  int      // number of commits currently loaded
@@ -732,6 +740,17 @@ func WithPR(pr PRInfo) Option {
 	}
 }
 
+// WithBackgroundCheck sets a check run once at startup, off the UI thread,
+// such as asking the forge whether a pull request loaded from the local cache
+// has changed. A non-empty message goes to the status bar; an error goes
+// there as an error. Neither blocks or fails the load, and a result that
+// arrives after a reload (R) is dropped.
+func WithBackgroundCheck(fn func() (string, error)) Option {
+	return func(m *Model) {
+		m.backgroundCheck = fn
+	}
+}
+
 // WithPersistedSnapshots sets the initial snapshots loaded from persistence.
 // This is used with continue mode to resume from a previous session.
 func WithPersistedSnapshots(snapshots []string) Option {
@@ -985,7 +1004,25 @@ func (m Model) Init() tea.Cmd {
 		cmds = append(cmds, m.createSnapshot())
 	}
 
+	if cmd := m.runBackgroundCheck(); cmd != nil {
+		cmds = append(cmds, cmd)
+	}
+
 	return tea.Batch(cmds...)
+}
+
+// runBackgroundCheck returns a command running the startup background check,
+// or nil when there is none.
+func (m Model) runBackgroundCheck() tea.Cmd {
+	if m.backgroundCheck == nil {
+		return nil
+	}
+	check := m.backgroundCheck
+	gen := m.reloadGen
+	return func() tea.Msg {
+		text, err := check()
+		return BackgroundCheckMsg{Text: text, Err: err, Gen: gen}
+	}
 }
 
 // createSnapshot returns a command that creates a snapshot of the working tree.

@@ -12,15 +12,21 @@ import (
 	"github.com/mattduck/diffyduck/pkg/git"
 )
 
-// prResolver looks up a pull request spec and fetches its commits.
+// prResolver looks up a pull request spec and makes its commits available
+// locally.
 type prResolver func(forge.Spec) (*forge.Resolved, error)
 
 // prFetchTimeout bounds one gh lookup plus fetch.
 const prFetchTimeout = 2 * time.Minute
 
-// newPRResolver returns a resolver backed by gh and the repo in cwd. When
-// progress is non-nil it prints a line before each lookup (not during the
-// TUI, where it would corrupt the screen).
+// prCheckTimeout bounds the background check for a newer version of a PR
+// loaded from the cache.
+const prCheckTimeout = 30 * time.Second
+
+// newPRResolver returns a resolver backed by gh and the repo in cwd that
+// always looks the PR up and fetches it (first load, and R). When progress
+// is non-nil it prints a line before each lookup (not during the TUI, where
+// it would corrupt the screen).
 func newPRResolver(g *git.RealGit, f forge.Forge, progress io.Writer) prResolver {
 	return func(spec forge.Spec) (*forge.Resolved, error) {
 		if progress != nil {
@@ -29,6 +35,24 @@ func newPRResolver(g *git.RealGit, f forge.Forge, progress io.Writer) prResolver
 		ctx, cancel := context.WithTimeout(context.Background(), prFetchTimeout)
 		defer cancel()
 		return forge.Resolve(ctx, g, f, spec)
+	}
+}
+
+// newCachedPRResolver returns a resolver that loads a PR from the local
+// cache (forge.Load) with no network call when it can, and otherwise falls
+// back to fetch. Each cache hit is passed to onHit, so it can be checked
+// for a newer version once the TUI is up.
+func newCachedPRResolver(g *git.RealGit, fetch prResolver, onHit func(forge.Spec, *forge.Resolved)) prResolver {
+	return func(spec forge.Spec) (*forge.Resolved, error) {
+		res, ok, err := forge.Load(g, spec)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			onHit(spec, res)
+			return res, nil
+		}
+		return fetch(spec)
 	}
 }
 
@@ -67,13 +91,16 @@ func hasPRRefs(refs []string) bool {
 }
 
 // expandPRRefs rewrites pull request specs (pr:N, bare pr:, PR URLs) in refs
-// into ordinary refs, resolving (and fetching) each distinct spec once:
+// into commit SHAs, resolving each distinct spec once:
 //
-//   - a lone spec becomes the PR's commits: <merge-base>..<head ref> for log,
-//     <merge-base> <head ref> for diff (git diff A..B is git diff A B, and two
-//     refs keep the content fetcher off the working tree), and the head ref
+//   - a lone spec becomes the PR's commits: <merge-base>..<head> for log,
+//     <merge-base> <head> for diff (git diff A..B is git diff A B, and two
+//     refs keep the content fetcher off the working tree), and the head
 //     for show;
-//   - a spec inside a range or next to another ref becomes the head ref.
+//   - a spec inside a range or next to another ref becomes the head.
+//
+// The head is the SHA the PR's local ref held when it was resolved, not the
+// ref name, so a fetch from another worktree cannot change an open view.
 //
 // It returns the new refs and the distinct PRs whose commits are shown, in
 // order: a PR named only on the excluded (left) side of a ".." range, as in
@@ -121,11 +148,11 @@ func expandPRRefs(cmd string, refs []string, resolve prResolver) ([]string, []*f
 		if ok {
 			switch cmd {
 			case "log":
-				return []string{r.MergeBase + ".." + r.LocalRef}, prs, nil
+				return []string{r.MergeBase + ".." + r.HeadOID}, prs, nil
 			case "diff":
-				return []string{r.MergeBase, r.LocalRef}, prs, nil
+				return []string{r.MergeBase, r.HeadOID}, prs, nil
 			default: // show
-				return []string{r.LocalRef}, prs, nil
+				return []string{r.HeadOID}, prs, nil
 			}
 		}
 	}
@@ -145,7 +172,7 @@ func expandPRRefs(cmd string, refs []string, resolve prResolver) ([]string, []*f
 				return nil, nil, err
 			}
 			if ok {
-				sides[j] = r.LocalRef
+				sides[j] = r.HeadOID
 			}
 		}
 		out[i] = strings.Join(sides, op)
@@ -164,8 +191,19 @@ func firstOr(refs []string) string {
 // command line when the view is reloaded (R).
 type prSession struct {
 	orig    []string    // refs as the user wrote them
-	resolve prResolver  // used on reload; prints nothing
+	resolve prResolver  // used on reload: always refetches, prints nothing
 	current *tui.PRInfo // the single PR being viewed; nil if none or several
+	// cached are the PRs the first load took from the local cache; the
+	// TUI checks them for a newer version in the background.
+	cached []cachedPR
+	check  func(forge.Spec, *forge.Resolved) (string, error)
+}
+
+// cachedPR is a PR loaded from the cache: the spec as written and what was
+// loaded for it.
+type cachedPR struct {
+	spec forge.Spec
+	res  *forge.Resolved
 }
 
 // apply expands the PR specs in s.orig into args.refs, re-derives the mode,
@@ -212,8 +250,33 @@ func (s *prSession) options(filterBranch string) []tui.Option {
 	return opts
 }
 
-// startPRSession resolves any PR specs in args.refs. It returns nil when there
-// are none.
+// checkOptions returns the TUI option that checks, in the background, whether
+// any PR the first load took from the cache has changed on the forge. It is
+// added at startup only: R refetches, so a reloaded view is current.
+func (s *prSession) checkOptions() []tui.Option {
+	if s == nil || len(s.cached) == 0 || s.check == nil {
+		return nil
+	}
+	cached := append([]cachedPR(nil), s.cached...)
+	check := s.check
+	return []tui.Option{tui.WithBackgroundCheck(func() (string, error) {
+		var msgs []string
+		for _, c := range cached {
+			msg, err := check(c.spec, c.res)
+			if err != nil {
+				return "", fmt.Errorf("checking PR #%d for updates: %w", c.res.PR.Number, err)
+			}
+			if msg != "" {
+				msgs = append(msgs, msg)
+			}
+		}
+		return strings.Join(msgs, "; "), nil
+	})}
+}
+
+// startPRSession resolves any PR specs in args.refs, from the local cache
+// where possible (see newCachedPRResolver). It returns nil when there are
+// none.
 func startPRSession(args *parsedArgs, g *git.RealGit, f forge.Forge, progress io.Writer) (*prSession, error) {
 	if args.cmd != "diff" && args.cmd != "show" && args.cmd != "log" {
 		return nil, nil
@@ -229,8 +292,16 @@ func startPRSession(args *parsedArgs, g *git.RealGit, f forge.Forge, progress io
 	s := &prSession{
 		orig:    append([]string(nil), args.refs...),
 		resolve: newPRResolver(g, f, nil),
+		check: func(spec forge.Spec, res *forge.Resolved) (string, error) {
+			ctx, cancel := context.WithTimeout(context.Background(), prCheckTimeout)
+			defer cancel()
+			return forge.Check(ctx, g, f, spec, res)
+		},
 	}
-	if err := s.apply(args, newPRResolver(g, f, progress)); err != nil {
+	first := newCachedPRResolver(g, newPRResolver(g, f, progress), func(spec forge.Spec, res *forge.Resolved) {
+		s.cached = append(s.cached, cachedPR{spec: spec, res: res})
+	})
+	if err := s.apply(args, first); err != nil {
 		return nil, err
 	}
 	return s, nil

@@ -5,7 +5,8 @@ diff in the current repo, including merged PRs whose branch is deleted, and
 comments made there are tagged with the PR rather than whatever branch happens to
 be checked out.
 
-Status: v1 implemented (branch matt/pr-refs). Follow-ups below are not started.
+Status: v1 and round 2 (2.1–2.6) implemented (branch matt/pr-refs, PR #3).
+Follow-ups below are not started.
 
 ---
 
@@ -142,6 +143,96 @@ None outstanding.
 
 ---
 
+## Round 2
+
+Agreed after v1 review. Same branch/PR.
+
+### 2.1 Load PRs from a local cache; R refetches
+
+v1 runs `gh pr view` + `git fetch` before the TUI draws, on every start, which
+adds seconds of lag. Instead:
+
+- **First load of a PR blocks** as today (gh lookup + fetch), then records it.
+- **Later loads use the recorded state immediately**, with no network before
+  the TUI draws.
+- **On load, check for a newer version in the background**: one `gh pr view`
+  comparing head and base OIDs with the recorded ones. No fetch. If either
+  changed, put a message in the status bar such as "PR #N has new commits —
+  press R to load". The status bar message auto-clears like any other; accepted
+  for now (see Follow-ups).
+- **If the background check fails** (offline, gh not authenticated), show it
+  as an error message in the status bar. It never blocks or fails the load.
+- **R always refetches** (gh lookup + fetch), updates the record, and reloads
+  the view.
+- **Cache miss = first load**: no record, or its commits are no longer
+  present (gc, a future cleanup). Block and fetch as today.
+
+What is recorded:
+
+- **Commits** stay in per-PR refs: `refs/dfd/remotes/<remote>/pull/N/head` as
+  now, plus a sibling `…/pull/N/base` holding the base OID. They have to be
+  commit refs: a ref to a tree or blob does not keep commits from gc.
+- **PR details** go in **one ref for all PRs**: `refs/dfd/prs` → a single JSON
+  blob holding, per PR, repo identity, number, head/base OIDs and head branch
+  name, plus a branch → PR map for bare `pr` / `pr:` (so the current-branch form
+  also loads without a gh call; its background check also confirms the branch
+  still maps to that PR). Nothing else for now (no fetched-at time, no PR body;
+  see Follow-ups).
+- Reads are one `git cat-file`. Writes (first load and R only; the background
+  check never writes) are read-modify-write with compare-and-swap on
+  `update-ref` and a bounded retry, following `pkg/ticketdb/store.go`
+  (`casUpdateRef`, `--create-reflog`). A read error must fail the write, never
+  be treated as empty (the lesson of ba7f6a2).
+- Lost or corrupt details are a cache miss, not data loss: they are rebuilt
+  from GitHub on the next load.
+
+Alternatives not taken: a JSON file in `.git` (outside the refs/dfd/ state
+everything else uses); one details ref per PR (independent writes, but the
+branch → PR map needs escaped ref names because a branch `feat` and `feat/x`
+clash, and the data is a rebuildable cache so the smaller blast radius buys
+little); a tree with an index like the comment store (unneeded for a small
+cache).
+
+### 2.2 Pin each view to SHAs
+
+Expand PR specs to the commit SHAs read from the refs at load time, not to the
+ref names. A fetch from another worktree then can't change an open view; new
+commits appear on R. Closes review finding 1797055810407.
+
+### 2.3 `pr` as a ref on its own
+
+- Bare `pr` is shorthand for the current branch's PR, like bare `pr:` (kept as
+  an alias). Only the exact word `pr` counts; `prfoo` is an ordinary ref.
+- If `pr` also resolves as a git ref (branch, tag, …), error and say to use
+  `pr:` or `refs/heads/pr`. Neither side silently wins.
+- Update help text, completion and README.
+
+### 2.4 `dfd diff A..B` / `A...B` as one argument
+
+A single range argument to `diff` is currently passed whole as ref1 with an
+empty ref2, so file contents are read from the working tree. Split it: `A..B`
+→ ref1 `A`, ref2 `B`; `A...B` → ref1 `merge-base(A, B)`, ref2 `B` (git's
+meaning). Not PR-specific: `dfd diff main..feature` has the same bug. Closes
+review finding 1797055853080.
+
+### 2.5 A comment's COMMIT is the commit holding the line
+
+`internal/tui/comment_persist.go` sets `CommitSHA` from `m.commits[0]`, so in a
+multi-commit log every comment records the first commit. Use the commit of the
+comment's file (`commitForFile(key.fileIndex)`). Affects all `dfd log`
+comments, not just PRs. Closes review finding 1797055853945.
+
+### 2.6 Drop stale log pages after R (if easy)
+
+`MoreCommitsLoadedMsg` carries no generation, so a page requested before R can
+append old commits to the reloaded view. Tag it with the reload generation and
+drop mismatches. More likely now that R is how PR updates arrive. Closes review
+finding 1797055855853. Skip and note it if it turns out not to be small.
+
+Still out of scope: shallow clones finding no merge base (1797055855566).
+
+---
+
 ## Follow-ups (not v1)
 
 - tdb `--pr N` filter, with read-time matching: map the PR to its
@@ -157,3 +248,6 @@ None outstanding.
   `plans/inline-comments.org`); the hard part is mapping lines to positions in
   the PR's diff.
 - Other providers (GitLab, Gerrit) behind the same `pkg/forge` interface.
+- A persistent "stale" indicator somewhere in the UI saying that R would load
+  newer PR content (round 2's status bar message auto-clears).
+- Load the PR body and other PR details, for deeper GitHub integration.

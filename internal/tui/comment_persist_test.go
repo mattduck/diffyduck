@@ -851,3 +851,26 @@ func TestPersistCommentEditKeepsPRProvenance(t *testing.T) {
 		t.Errorf("edit lost PR provenance: %+v", stored)
 	}
 }
+
+func TestPersistCommentRecordsCommitHoldingLine(t *testing.T) {
+	dir := setupTestRepo(t)
+	store := ticketdb.NewStore(dir)
+	file := func(path string) sidebyside.FilePair {
+		return sidebyside.FilePair{OldPath: "a/" + path, NewPath: "b/" + path, FoldLevel: sidebyside.FoldHunks,
+			Pairs: []sidebyside.LinePair{{Old: sidebyside.Line{Num: 1, Content: "a", Type: sidebyside.Context}, New: sidebyside.Line{Num: 1, Content: "a", Type: sidebyside.Context}}}}
+	}
+	commits := []sidebyside.CommitSet{
+		{Info: sidebyside.CommitInfo{SHA: "first"}, Files: []sidebyside.FilePair{file("x.go")}, FilesLoaded: true},
+		{Info: sidebyside.CommitInfo{SHA: "second"}, Files: []sidebyside.FilePair{file("y.go"), file("z.go")}, FilesLoaded: true},
+	}
+	m := NewWithCommits(commits, WithCommentStore(store), WithGit(&git.MockGit{}))
+	for i, want := range []string{"first", "second", "second"} {
+		c := m.persistComment(commentKey{fileIndex: i, newLineNum: 1}, "note")
+		if c == nil {
+			t.Fatalf("file %d: persistComment returned nil", i)
+		}
+		if c.CommitSHA != want {
+			t.Errorf("file %d: CommitSHA = %q, want %q", i, c.CommitSHA, want)
+		}
+	}
+}

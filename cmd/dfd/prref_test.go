@@ -4,6 +4,8 @@ import (
 	"errors"
 	"testing"
 
+	tea "github.com/charmbracelet/bubbletea"
+	"github.com/mattduck/diffyduck/internal/tui"
 	"github.com/mattduck/diffyduck/pkg/content"
 	"github.com/mattduck/diffyduck/pkg/forge"
 	"github.com/stretchr/testify/assert"
@@ -65,13 +67,15 @@ func TestHasPRRefs(t *testing.T) {
 	assert.False(t, hasPRRefs([]string{"main", "HEAD~2..HEAD"}))
 	assert.True(t, hasPRRefs([]string{"pr:1"}))
 	assert.True(t, hasPRRefs([]string{"pr:"}))
+	assert.True(t, hasPRRefs([]string{"pr"}))
+	assert.False(t, hasPRRefs([]string{"prfoo", "main..pr2"}))
 	assert.True(t, hasPRRefs([]string{"main..pr:1"}))
 	assert.True(t, hasPRRefs([]string{"main", "https://github.com/o/r/pull/3"}))
 	assert.True(t, hasPRRefs([]string{"pr:bad"}), "malformed specs are caught so they error")
 }
 
 func TestExpandPRRefs(t *testing.T) {
-	head := "refs/dfd/remotes/origin/pull/12/head"
+	head := "head12" // the resolved SHA, not the ref name
 	cases := []struct {
 		cmd  string
 		refs []string
@@ -86,7 +90,10 @@ func TestExpandPRRefs(t *testing.T) {
 		{"diff", []string{"main", "pr:12"}, []string{"main", head}},
 		{"diff", []string{"pr:12", "pr:12"}, []string{head, head}},
 		{"log", []string{"main..feature"}, []string{"main..feature"}},
-		{"log", []string{"pr:"}, []string{"mb09..refs/dfd/remotes/origin/pull/09/head"}},
+		{"log", []string{"pr:"}, []string{"mb09..head09"}},
+		{"log", []string{"pr"}, []string{"mb09..head09"}},
+		{"diff", []string{"main..pr"}, []string{"main..head09"}},
+		{"log", []string{"prfoo"}, []string{"prfoo"}},
 	}
 	for _, c := range cases {
 		f := &fakeResolver{}
@@ -107,12 +114,12 @@ func TestExpandPRRefsExcludedSideNotTagged(t *testing.T) {
 	f := &fakeResolver{}
 	got, prs, err := expandPRRefs("log", []string{"pr:12..main"}, f.resolve)
 	require.NoError(t, err)
-	assert.Equal(t, []string{"refs/dfd/remotes/origin/pull/12/head..main"}, got)
+	assert.Equal(t, []string{"head12..main"}, got)
 	assert.Empty(t, prs, "a PR only on the excluded side is not the one being viewed")
 
 	got, prs, err = expandPRRefs("log", []string{"pr:12..pr:13"}, f.resolve)
 	require.NoError(t, err)
-	assert.Equal(t, []string{"refs/dfd/remotes/origin/pull/12/head..refs/dfd/remotes/origin/pull/13/head"}, got)
+	assert.Equal(t, []string{"head12..head13"}, got)
 	require.Len(t, prs, 1)
 	assert.Equal(t, 13, prs[0].PR.Number)
 }
@@ -130,14 +137,14 @@ func TestExpandPRRefsURLWithDotsInQuery(t *testing.T) {
 	f := &fakeResolver{}
 	got, _, err := expandPRRefs("log", []string{"https://github.com/o/r/pull/12?label=a..b"}, f.resolve)
 	require.NoError(t, err)
-	assert.Equal(t, []string{"mb12..refs/dfd/remotes/origin/pull/12/head"}, got)
+	assert.Equal(t, []string{"mb12..head12"}, got)
 }
 
 func TestExpandPRRefsTwoPRs(t *testing.T) {
 	f := &fakeResolver{}
 	got, prs, err := expandPRRefs("diff", []string{"pr:12", "pr:13"}, f.resolve)
 	require.NoError(t, err)
-	assert.Equal(t, []string{"refs/dfd/remotes/origin/pull/12/head", "refs/dfd/remotes/origin/pull/13/head"}, got)
+	assert.Equal(t, []string{"head12", "head13"}, got)
 	assert.Len(t, prs, 2)
 }
 
@@ -161,7 +168,7 @@ func TestPRSessionApplyAndReload(t *testing.T) {
 	require.NoError(t, s.apply(&args, f.resolve))
 	assert.Equal(t, content.ModeDiffRefs, args.mode)
 	assert.Equal(t, "mb12", args.ref1)
-	assert.Equal(t, "refs/dfd/remotes/origin/pull/12/head", args.ref2)
+	assert.Equal(t, "head12", args.ref2)
 	require.NotNil(t, s.current)
 	assert.Equal(t, "github.com/o/r", s.current.Repo)
 	assert.Equal(t, 12, s.current.Number)
@@ -190,5 +197,105 @@ func TestStartPRSessionNoPRRefs(t *testing.T) {
 	s, err := startPRSession(&args, nil, &forge.Mock{}, nil)
 	require.NoError(t, err)
 	assert.Nil(t, s)
+	assert.Equal(t, []string{"main..feature"}, args.refs)
+}
+
+func TestCheckOptions(t *testing.T) {
+	var nilSession *prSession
+	assert.Nil(t, nilSession.checkOptions())
+	assert.Nil(t, (&prSession{}).checkOptions(), "nothing loaded from the cache: nothing to check")
+
+	f := &fakeResolver{}
+	r12, _ := f.resolve(forge.Spec{Number: 12})
+	r13, _ := f.resolve(forge.Spec{Number: 13})
+	var checked []int
+	s := &prSession{
+		cached: []cachedPR{{forge.Spec{Number: 12}, r12}, {forge.Spec{Number: 13}, r13}},
+		check: func(_ forge.Spec, r *forge.Resolved) (string, error) {
+			checked = append(checked, r.PR.Number)
+			if r.PR.Number == 13 {
+				return "PR #13 has new commits: press R to load", nil
+			}
+			return "", nil
+		},
+	}
+	assert.Len(t, s.checkOptions(), 1)
+	// Session wiring is exercised through the TUI tests; here, the
+	// combined message and error wrapping.
+	msg, err := runCheck(s)
+	require.NoError(t, err)
+	assert.Equal(t, "PR #13 has new commits: press R to load", msg)
+	assert.Equal(t, []int{12, 13}, checked)
+
+	s.check = func(forge.Spec, *forge.Resolved) (string, error) { return "", forge.ErrNotAuthenticated }
+	_, err = runCheck(s)
+	assert.ErrorIs(t, err, forge.ErrNotAuthenticated)
+	assert.ErrorContains(t, err, "PR #12")
+}
+
+// runCheck runs the background check checkOptions installs, by applying the
+// option to a model and running the command its Init returns.
+func runCheck(s *prSession) (string, error) {
+	m := tui.New(nil, s.checkOptions()...)
+	msg := findBackgroundCheck(m.Init())
+	if msg == nil {
+		return "", errors.New("no background check command")
+	}
+	return msg.Text, msg.Err
+}
+
+func findBackgroundCheck(cmd tea.Cmd) *tui.BackgroundCheckMsg {
+	if cmd == nil {
+		return nil
+	}
+	switch msg := cmd().(type) {
+	case tui.BackgroundCheckMsg:
+		return &msg
+	case tea.BatchMsg:
+		for _, c := range msg {
+			if found := findBackgroundCheck(c); found != nil {
+				return found
+			}
+		}
+	}
+	return nil
+}
+
+type fakeMergeBase struct{ mb string }
+
+func (f fakeMergeBase) MergeBase(a, b string) (string, error) { return f.mb, nil }
+
+func TestSplitDiffRange(t *testing.T) {
+	cases := []struct {
+		args       []string
+		mb         string
+		ref1, ref2 string
+		wantErr    string
+	}{
+		{[]string{"diff", "main..feature"}, "", "main", "feature", ""},
+		{[]string{"diff", "main...feature"}, "base", "base", "feature", ""},
+		{[]string{"diff", "main.."}, "", "main", "HEAD", ""},
+		{[]string{"diff", "..feature"}, "", "HEAD", "feature", ""},
+		{[]string{"diff", "main"}, "", "main", "", ""},
+		{[]string{"diff", "main", "feature"}, "", "main", "feature", ""},
+		{[]string{"diff", "a...b"}, "", "", "", "no merge base"},
+	}
+	for _, c := range cases {
+		args, err := parseArgs(c.args)
+		require.NoError(t, err, c.args)
+		err = splitDiffRange(fakeMergeBase{c.mb}, &args)
+		if c.wantErr != "" {
+			assert.ErrorContains(t, err, c.wantErr, c.args)
+			continue
+		}
+		require.NoError(t, err, c.args)
+		assert.Equal(t, content.ModeDiffRefs, args.mode, c.args)
+		assert.Equal(t, []string{c.ref1, c.ref2}, []string{args.ref1, args.ref2}, c.args)
+	}
+
+	// Other commands and working-tree diffs are left alone.
+	args, err := parseArgs([]string{"log", "main..feature"})
+	require.NoError(t, err)
+	require.NoError(t, splitDiffRange(fakeMergeBase{}, &args))
 	assert.Equal(t, []string{"main..feature"}, args.refs)
 }

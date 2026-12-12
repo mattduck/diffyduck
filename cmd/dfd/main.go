@@ -560,6 +560,45 @@ func (p *parsedArgs) deriveMode() {
 	}
 }
 
+// mergeBaser is the git operation splitDiffRange needs.
+type mergeBaser interface {
+	MergeBase(a, b string) (string, error)
+}
+
+// splitDiffRange turns a single range argument to diff into two refs, so the
+// content fetcher reads both sides from git rather than reading the new side
+// from the working tree: "A..B" becomes A and B, and "A...B" becomes
+// merge-base(A, B) and B, which is what git diff means by it. An empty side
+// is HEAD. It does nothing for other commands or argument shapes.
+func splitDiffRange(g mergeBaser, p *parsedArgs) error {
+	if p.cmd != "diff" || len(p.refs) != 1 || p.cached || p.unstaged || p.allMode {
+		return nil
+	}
+	left, op, right := splitRange(p.refs[0])
+	if op == "" {
+		return nil
+	}
+	if left == "" {
+		left = "HEAD"
+	}
+	if right == "" {
+		right = "HEAD"
+	}
+	if op == "..." {
+		mb, err := g.MergeBase(left, right)
+		if err != nil {
+			return fmt.Errorf("%s: %w", p.refs[0], err)
+		}
+		if mb == "" {
+			return fmt.Errorf("%s: %s and %s have no merge base", p.refs[0], left, right)
+		}
+		left = mb
+	}
+	p.refs = []string{left, right}
+	p.deriveMode()
+	return nil
+}
+
 // workingTreeInvolved returns true if the diff involves the current working tree.
 func workingTreeInvolved(args parsedArgs) bool {
 	switch args.mode {
@@ -731,8 +770,9 @@ Usage:
 
 With no refs, diffs HEAD against the working tree.
 With one ref, diffs that ref against the working tree.
-With two refs, diffs ref1 against ref2.
-A GitHub pull request (pr:N, bare pr: or a PR URL) as the only ref diffs
+With two refs, diffs ref1 against ref2. A single range A..B is the same as
+A B, and A...B diffs B against merge-base(A, B).
+A GitHub pull request (pr:N, bare pr or a PR URL) as the only ref diffs
 it as GitHub's "Files changed" does; see 'dfd help log'.
 
 Flags:
@@ -762,7 +802,7 @@ Usage:
   dfd show [flags] [<ref>] [-- <path>...]
 
 Displays the diff for a single commit. Defaults to HEAD.
-With pr:N, bare pr: or a PR URL, shows the pull request's head commit.
+With pr:N, bare pr or a PR URL, shows the pull request's head commit.
 
 Flags:
   -b, --branch <branch>
@@ -783,12 +823,15 @@ Browse commits interactively. Supports ref ranges (e.g. main..feature).
 
 GitHub pull requests:
   A ref of pr:N, or a PR URL, names pull request N in this repo (the
-  current branch's upstream remote, else origin); bare pr: names the
-  current branch's PR. dfd looks it up with the gh CLI, fetches its head
-  into refs/dfd/remotes/<remote>/pull/N/head (merged PRs with deleted
-  branches included) and shows <merge-base>..<head>. Inside a range
-  (main..pr:N) it stands for the PR head. R refetches the PR. Comments
-  made while viewing a PR are recorded against its branch and number.
+  current branch's upstream remote, else origin); bare pr (or pr:) names
+  the current branch's PR, and is refused if pr is also a git ref. The
+  first time, dfd looks the PR up with the gh CLI, fetches its head into
+  refs/dfd/remotes/<remote>/pull/N/head (merged PRs with deleted branches
+  included) and records it in refs/dfd/prs; later it loads from there with
+  no network, and checks gh in the background for newer commits. It shows
+  <merge-base>..<head>; inside a range (main..pr:N) it stands for the PR
+  head. R refetches the PR. Comments made while viewing a PR are recorded
+  against its branch and number.
 
 Flags:
   -n <count>       Limit number of commits
@@ -804,7 +847,7 @@ Examples:
   dfd log -n 20              Browse last 20 commits
   dfd log main..feature      Commits in feature not in main
   dfd log pr:123             Commits in GitHub PR #123
-  dfd log pr:                Commits in the current branch's PR
+  dfd log pr                 Commits in the current branch's PR
   dfd log -- src/            Commits touching src/
   dfd log --since=2w         Commits from the last 2 weeks
 `
@@ -973,7 +1016,8 @@ func run() error {
 		return runConfig(args)
 	}
 
-	// Expand pr:N / PR URL refs into fetched refs (looks the PR up with gh).
+	// Expand pr:N / PR URL refs into commit SHAs (from the local PR cache, or
+	// looked up with gh and fetched on a miss).
 	prs, err := startPRSession(&args, git.New(), forge.NewGitHub(), os.Stderr)
 	if err != nil {
 		return err
@@ -985,6 +1029,14 @@ func run() error {
 	}
 
 	g := git.New()
+
+	// A single "A..B" / "A...B" diff argument becomes two refs. The refs as
+	// written are kept for reload, which splits them again ("..." takes a
+	// merge base, which moves with its branches).
+	argsAsWritten := args
+	if err := splitDiffRange(g, &args); err != nil {
+		return err
+	}
 
 	// Run async expiry of old snapshot refs (doesn't block startup)
 	go func() {
@@ -1108,13 +1160,17 @@ func run() error {
 		opts = append(opts, tui.WithCommentBranch(args.filterBranch))
 	}
 	opts = append(opts, prs.options(args.filterBranch)...)
+	opts = append(opts, prs.checkOptions()...)
 
 	// Build reload closure for hard reset (R key)
 	reloadFn := func() ([]sidebyside.CommitSet, []tui.Option, error) {
 		// Refetch any PR first: an open PR may have moved.
-		rArgs, prErr := prs.reload(args)
+		rArgs, prErr := prs.reload(argsAsWritten)
 		if prErr != nil {
 			return nil, nil, prErr
+		}
+		if err := splitDiffRange(g, &rArgs); err != nil {
+			return nil, nil, err
 		}
 		reloadConflicts := g.HasConflicts()
 		newCommits, rMode, rRef1, rRef2, fetchErr := fetchDiffCommits(g, rArgs, pathspec, reloadConflicts)
@@ -1604,6 +1660,7 @@ func runLogMode(cfg config.Config, args parsedArgs, prs *prSession) error {
 		opts = append(opts, tui.WithCommentBranch(args.filterBranch))
 	}
 	opts = append(opts, prs.options(args.filterBranch)...)
+	opts = append(opts, prs.checkOptions()...)
 
 	// Build reload closure for hard reset (R key)
 	reloadFn := func() ([]sidebyside.CommitSet, []tui.Option, error) {

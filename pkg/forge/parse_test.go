@@ -71,6 +71,11 @@ func TestParseSpec(t *testing.T) {
 	assert.True(t, ok)
 	assert.True(t, s.Current)
 
+	s, ok, err = ParseSpec("pr")
+	require.NoError(t, err)
+	assert.True(t, ok, "bare pr is the current branch's PR")
+	assert.True(t, s.Current)
+
 	s, ok, err = ParseSpec("pr:123")
 	require.NoError(t, err)
 	assert.True(t, ok)
@@ -89,7 +94,7 @@ func TestParseSpec(t *testing.T) {
 		assert.Error(t, err, bad)
 	}
 
-	for _, ref := range []string{"main", "HEAD~2", "abc123", "origin/pr", "pr", "HEAD:pr:1"} {
+	for _, ref := range []string{"main", "HEAD~2", "abc123", "origin/pr", "prfoo", "PR", "HEAD:pr:1"} {
 		_, ok, err = ParseSpec(ref)
 		assert.False(t, ok, ref)
 		assert.NoError(t, err, ref)

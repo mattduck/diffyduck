@@ -15,9 +15,9 @@ import (
 
 // Repo identifies a repository on a forge.
 type Repo struct {
-	Host  string // e.g. "github.com"
-	Owner string
-	Name  string
+	Host  string `json:"host"` // e.g. "github.com"
+	Owner string `json:"owner"`
+	Name  string `json:"name"`
 }
 
 // String returns the normalised identity "host/owner/name". It is what dfd

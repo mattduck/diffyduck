@@ -99,16 +99,17 @@ func (m *Model) fetchMoreCommits() tea.Cmd {
 	}
 	gitClient := m.git
 	logArgs := m.logArgs
+	gen := m.reloadGen
 
 	fetchCmd := func() tea.Msg {
 		commits, err := gitClient.LogPathsOnlyRange(skip, limit, logArgs...)
 		if err != nil {
-			return MoreCommitsLoadedMsg{Err: err}
+			return MoreCommitsLoadedMsg{Err: err, Gen: gen}
 		}
 
 		// Convert git commits to CommitSets (skeleton files, no stats)
 		commitSets := convertToCommitSets(commits)
-		return MoreCommitsLoadedMsg{Commits: commitSets}
+		return MoreCommitsLoadedMsg{Commits: commitSets, Gen: gen}
 	}
 
 	// Start spinner alongside the fetch
@@ -127,17 +128,18 @@ func (m Model) fetchTotalCommitCount() tea.Cmd {
 	gitClient := m.git
 	logArgs := m.logArgs
 	maxCount := m.commitMaxCount
+	gen := m.reloadGen
 
 	return func() tea.Msg {
 		count, err := gitClient.CommitCount(logArgs...)
 		if err != nil {
-			return TotalCommitCountMsg{Count: -1}
+			return TotalCommitCountMsg{Count: -1, Gen: gen}
 		}
 		// Clamp to -n limit
 		if maxCount > 0 && count > maxCount {
 			count = maxCount
 		}
-		return TotalCommitCountMsg{Count: count}
+		return TotalCommitCountMsg{Count: count, Gen: gen}
 	}
 }
 

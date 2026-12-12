@@ -479,6 +479,9 @@ func (m Model) renderStatusBar() string {
 	var statusMsgWidth int
 	if m.statusMessage != "" {
 		statusMsgStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("8"))
+		if m.statusMessage == m.statusError {
+			statusMsgStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("1"))
+		}
 		statusMsg = " " + statusMsgStyle.Render(m.statusMessage)
 		statusMsgWidth = 1 + displayWidth(m.statusMessage)
 	}

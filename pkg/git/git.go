@@ -1596,3 +1596,85 @@ func (g *RealGit) Fetch(ctx context.Context, remote string, refspecs ...string) 
 func (g *RealGit) HasCommit(oid string) bool {
 	return g.command("cat-file", "-e", oid+"^{commit}").Run() == nil
 }
+
+// ReadRefBlob reads the blob ref points at with one `git cat-file --batch`.
+// It returns oid "" and no error when ref does not exist. When ref points at
+// something other than a blob, it returns that object's oid and nil data, so
+// a caller doing compare-and-swap can still replace it.
+func (g *RealGit) ReadRefBlob(ref string) (oid string, data []byte, err error) {
+	cmd := g.command("cat-file", "--batch")
+	cmd.Stdin = strings.NewReader(ref + "\n")
+	out, err := cmd.Output()
+	if err != nil {
+		if exitErr, ok := err.(*exec.ExitError); ok {
+			return "", nil, &GitError{Command: "git cat-file --batch", Stderr: strings.TrimSpace(string(exitErr.Stderr))}
+		}
+		return "", nil, err
+	}
+	header, body, _ := strings.Cut(string(out), "\n")
+	fields := strings.Fields(header)
+	if len(fields) == 2 && fields[1] == "missing" {
+		return "", nil, nil
+	}
+	if len(fields) != 3 {
+		return "", nil, &GitError{Command: "git cat-file --batch", Stderr: "unexpected output: " + header}
+	}
+	if fields[1] != "blob" {
+		return fields[0], nil, nil
+	}
+	// The body is followed by a newline that is not part of the blob.
+	return fields[0], []byte(strings.TrimSuffix(body, "\n")), nil
+}
+
+// WriteBlob stores data as a blob and returns its oid.
+func (g *RealGit) WriteBlob(data []byte) (string, error) {
+	cmd := g.command("hash-object", "-w", "--stdin")
+	cmd.Stdin = strings.NewReader(string(data))
+	out, err := cmd.Output()
+	if err != nil {
+		if exitErr, ok := err.(*exec.ExitError); ok {
+			return "", &GitError{Command: "git hash-object", Stderr: strings.TrimSpace(string(exitErr.Stderr))}
+		}
+		return "", err
+	}
+	return strings.TrimSpace(string(out)), nil
+}
+
+// UpdateRef points ref at oid, creating it if needed.
+func (g *RealGit) UpdateRef(ref, oid string) error {
+	if out, err := g.command("update-ref", ref, oid).CombinedOutput(); err != nil {
+		return &GitError{Command: "git update-ref " + ref, Stderr: strings.TrimSpace(string(out))}
+	}
+	return nil
+}
+
+// CompareAndSwapRef points ref at newOID only if it currently points at
+// oldOID ("" means ref must not exist), recording reason in the ref's reflog
+// (--create-reflog: refs outside refs/heads etc. are not logged by default).
+// swapped is false with a nil error when ref did not match oldOID or another
+// process held its lock: the caller should re-read and retry. Any other
+// failure is an error.
+func (g *RealGit) CompareAndSwapRef(ref, newOID, oldOID, reason string) (swapped bool, err error) {
+	cmd := g.command("update-ref", "--create-reflog", "-m", reason, ref, newOID, oldOID)
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		return true, nil
+	}
+	msg := strings.TrimSpace(string(out))
+	if isRefConflict(msg) {
+		return false, nil
+	}
+	return false, &GitError{Command: "git update-ref " + ref, Stderr: msg}
+}
+
+// isRefConflict reports whether update-ref's stderr is a compare-and-swap
+// conflict (the ref exists, or is at another value, or another process holds
+// its lock) rather than a real failure. Same signatures as pkg/ticketdb.
+func isRefConflict(stderr string) bool {
+	if strings.Contains(stderr, "reference already exists") ||
+		strings.Contains(stderr, "but expected") {
+		return true
+	}
+	return strings.Contains(stderr, "cannot lock ref") &&
+		strings.Contains(stderr, "File exists")
+}

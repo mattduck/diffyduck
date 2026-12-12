@@ -325,9 +325,10 @@ func (m *Model) persistComment(key commentKey, text string) *ticketdb.Comment {
 		}
 	}
 
-	// Get commit SHA if viewing a specific commit
-	if len(m.commits) > 0 && m.commits[0].Info.SHA != "" {
-		c.CommitSHA = m.commits[0].Info.SHA
+	// Get the SHA of the commit holding the line (in a log, each file
+	// belongs to one of several commits).
+	if ci := m.commitForFile(key.fileIndex); ci < len(m.commits) && m.commits[ci].Info.SHA != "" {
+		c.CommitSHA = m.commits[ci].Info.SHA
 	}
 
 	// Record branch tip when not viewing a specific commit

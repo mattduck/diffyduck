@@ -96,19 +96,24 @@ func ParsePRURL(raw string) (Repo, int, error) {
 type Spec struct {
 	Raw     string
 	Number  int  // 0 when Current is set
-	Current bool // bare "pr:": the current branch's pull request
+	Current bool // bare "pr" or "pr:": the current branch's pull request
 	URLRepo Repo // set when Raw was a URL; the PR must belong to this repo
 }
 
 // SpecPrefix is the prefix that marks a ref as a pull request.
 const SpecPrefix = "pr:"
 
-// ParseSpec recognises "pr:N", bare "pr:" and pull request URLs. ok is false
-// when s is none of those (an ordinary ref); err is set when s looks like a
-// spec but is malformed (e.g. "pr:abc").
+// BareSpec, the exact word "pr", is shorthand for the current branch's pull
+// request, like bare "pr:". Resolve and Load refuse it when "pr" is also a
+// git ref, so neither meaning silently wins.
+const BareSpec = "pr"
+
+// ParseSpec recognises "pr:N", bare "pr" or "pr:", and pull request URLs. ok
+// is false when s is none of those (an ordinary ref, including "prfoo"); err
+// is set when s looks like a spec but is malformed (e.g. "pr:abc").
 func ParseSpec(s string) (spec Spec, ok bool, err error) {
 	switch {
-	case s == SpecPrefix:
+	case s == SpecPrefix || s == BareSpec:
 		return Spec{Raw: s, Current: true}, true, nil
 	case strings.HasPrefix(s, SpecPrefix):
 		n, convErr := strconv.Atoi(strings.TrimPrefix(s, SpecPrefix))

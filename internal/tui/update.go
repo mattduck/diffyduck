@@ -352,6 +352,21 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 
+	case BackgroundCheckMsg:
+		if msg.Gen != m.reloadGen {
+			return m, nil
+		}
+		switch {
+		case msg.Err != nil:
+			m.statusMessage = msg.Err.Error()
+			m.statusError = m.statusMessage
+			m.statusMessageTime = time.Now()
+		case msg.Text != "":
+			m.statusMessage = msg.Text
+			m.statusMessageTime = time.Now()
+		}
+		return m, nil
+
 	case ClearStatusMsg:
 		// Only clear if this message matches the current message time
 		// (prevents clearing a newer message set after this timer started)
@@ -361,6 +376,12 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case MoreCommitsLoadedMsg:
+		// A page requested before a reload (R) belongs to the old view.
+		// Leave loadingMoreCommits alone: a request for the new view may
+		// be in flight.
+		if msg.Gen != m.reloadGen {
+			return m, nil
+		}
 		m.loadingMoreCommits = false
 		if msg.Err != nil {
 			// Remove the ellipsis since we can't load more
@@ -387,6 +408,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, m.fetchCommitStats()
 
 	case TotalCommitCountMsg:
+		if msg.Gen != m.reloadGen {
+			return m, nil
+		}
 		m.totalCommitCount = msg.Count
 		// Rebuild rows in case the ellipsis should appear or disappear
 		m.invalidateAllRowCaches()

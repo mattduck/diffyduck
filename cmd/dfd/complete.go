@@ -292,9 +292,9 @@ func completeRefs(ctx completionContext, g git.Git) []string {
 		return completeFlags(ctx)
 	}
 
-	// "pr:" (a pull request: pr:N, or bare for the current branch's PR) is
+	// "pr" (the current branch's pull request) and "pr:" (to type pr:N) are
 	// offered alongside branches and tags.
-	refs := append(listRefs(g), forge.SpecPrefix)
+	refs := append(listRefs(g), forge.BareSpec, forge.SpecPrefix)
 	candidates := filterPrefix(refs, ctx.current)
 	// Also offer flags when completing a ref position.
 	candidates = append(candidates, completeFlags(ctx)...)
