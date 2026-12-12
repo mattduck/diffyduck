@@ -695,10 +695,18 @@ func TestRealGit_ListFiles_QuotedAndConflictedPaths(t *testing.T) {
 	runGit(t, tmpDir, "checkout", "-q", "main")
 	writeFile(t, tmpDir, "conflict.go", "main\n")
 	commit("main")
-	cmd := exec.Command("git", "merge", "other")
+	// --no-ff overrides a merge.ff=only in the user's git config, which would
+	// refuse the merge before it wrote any conflict stages.
+	cmd := exec.Command("git", "merge", "--no-ff", "other")
 	cmd.Dir = tmpDir
 	cmd.Env = append(gitenv.Strip(os.Environ()), env...)
 	_ = cmd.Run() // conflicts, by design
+	unmerged := exec.Command("git", "ls-files", "-u")
+	unmerged.Dir = tmpDir
+	unmerged.Env = gitenv.Strip(os.Environ())
+	out, err := unmerged.Output()
+	require.NoError(t, err)
+	require.NotEmpty(t, out, "merge left no conflict stages")
 	writeFile(t, tmpDir, "naïve.go", "package main\n")
 
 	files, err := NewWithDir(tmpDir).ListFiles()

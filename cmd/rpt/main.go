@@ -1364,6 +1364,27 @@ func diffedFiles(gitRoot string, refs []string, showMode, cached, includeUntrack
 	var files []string
 	seen := make(map[string]bool)
 
+	// gitRoot is the repository the caller's environment resolves to
+	// (gitTopLevel runs with it), so the index the caller selected is that
+	// repository's: a pre-commit hook for `git commit -a` or `git commit
+	// <paths>` points GIT_INDEX_FILE at a temporary index holding the pending
+	// commit. gitCmd strips it with the other repo-location variables, so pass
+	// it back, made absolute against the directory it was set in.
+	var indexEnv []string
+	if idx := os.Getenv("GIT_INDEX_FILE"); idx != "" {
+		if abs, err := filepath.Abs(idx); err == nil {
+			idx = abs
+		}
+		indexEnv = []string{"GIT_INDEX_FILE=" + idx}
+	}
+	git := func(args ...string) *exec.Cmd {
+		cmd := gitCmd(gitRoot, args...)
+		if indexEnv != nil {
+			cmd.Env = gitenv.For(gitRoot, indexEnv...)
+		}
+		return cmd
+	}
+
 	// Every listing is read with -z, so a path git would quote under
 	// core.quotePath (non-ASCII, quotes, control characters) keeps its name.
 	addOutput := func(out []byte) {
@@ -1393,14 +1414,14 @@ func diffedFiles(gitRoot string, refs []string, showMode, cached, includeUntrack
 		if len(refs) == 1 {
 			ref = refs[0]
 		}
-		out, err := gitCmd(gitRoot, "diff-tree", "--no-commit-id", "-r", "--root", "--name-only", "-z", ref).Output()
+		out, err := git("diff-tree", "--no-commit-id", "-r", "--root", "--name-only", "-z", ref).Output()
 		if err != nil {
 			return nil, gitErr("git diff-tree", err)
 		}
 		addOutput(out)
 
 	case cached:
-		out, err := gitCmd(gitRoot, "diff", "--name-only", "-z", "--cached").Output()
+		out, err := git("diff", "--name-only", "-z", "--cached").Output()
 		if err != nil {
 			return nil, gitErr("git diff --cached", err)
 		}
@@ -1409,7 +1430,7 @@ func diffedFiles(gitRoot string, refs []string, showMode, cached, includeUntrack
 	case len(refs) > 0:
 		// Explicit ref(s): pass through to git diff.
 		gitArgs := append([]string{"diff", "--name-only", "-z"}, refs...)
-		out, err := gitCmd(gitRoot, gitArgs...).Output()
+		out, err := git(gitArgs...).Output()
 		if err != nil {
 			return nil, gitErr("git diff", err)
 		}
@@ -1420,17 +1441,17 @@ func diffedFiles(gitRoot string, refs []string, showMode, cached, includeUntrack
 		// (an unborn HEAD) there is nothing to diff against, so list what is
 		// staged: git diff --cached compares the index with the empty tree.
 		args := []string{"diff", "--name-only", "-z", "HEAD"}
-		if gitCmd(gitRoot, "rev-parse", "-q", "--verify", "HEAD^{commit}").Run() != nil {
+		if git("rev-parse", "-q", "--verify", "HEAD^{commit}").Run() != nil {
 			args = []string{"diff", "--name-only", "-z", "--cached"}
 		}
-		out, err := gitCmd(gitRoot, args...).Output()
+		out, err := git(args...).Output()
 		if err != nil {
 			return nil, gitErr("git diff", err)
 		}
 		addOutput(out)
 
 		if includeUntracked {
-			out, err = gitCmd(gitRoot, "ls-files", "-z", "--others", "--exclude-standard").Output()
+			out, err = git("ls-files", "-z", "--others", "--exclude-standard").Output()
 			if err != nil {
 				return nil, gitErr("git ls-files", err)
 			}
@@ -1602,6 +1623,20 @@ func relTo(root, path string) string {
 	rel, err := filepath.Rel(root, abs)
 	if err != nil {
 		return filepath.ToSlash(path)
+	}
+	// A path that seems to lie outside root may reach it through a symlink:
+	// a -config path through a directory link, or a root under /tmp on macOS
+	// (a link to /private/tmp) against paths git printed resolved. Compare
+	// the resolved root with the resolved directory of path (not path
+	// itself, so a symlinked file keeps its own name).
+	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		if rr, err := filepath.EvalSymlinks(root); err == nil {
+			if rd, err := filepath.EvalSymlinks(filepath.Dir(abs)); err == nil {
+				if r2, err := filepath.Rel(rr, filepath.Join(rd, filepath.Base(abs))); err == nil {
+					rel = r2
+				}
+			}
+		}
 	}
 	return filepath.ToSlash(rel)
 }

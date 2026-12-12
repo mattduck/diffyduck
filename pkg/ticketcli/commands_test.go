@@ -247,15 +247,18 @@ func TestDBListingsHonourTicketAndExcludePrefix(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		o    ListOptions
+		want error // nil: filtered out; ErrExitCode: still listed
 	}{
-		{"ticket", ListOptions{Ticket: "ABC-2"}},
-		{"exclude-prefix", ListOptions{ExcludePrefixes: []string{"RPT"}}},
+		{"ticket", ListOptions{Ticket: "ABC-2"}, nil},
+		{"exclude-prefix", ListOptions{ExcludePrefixes: []string{"RPT"}}, nil},
+		{"ticket-match", ListOptions{Ticket: "abc-1"}, ErrExitCode},
+		{"exclude-other-prefix", ListOptions{ExcludePrefixes: []string{"XYZ"}}, ErrExitCode},
 	} {
 		for _, json := range []bool{false, true} {
 			o := tc.o
 			o.Store, o.AllBranches, o.ExitCode, o.JSON = StoreDB, true, true, json
-			if err := runList(o); err != nil {
-				t.Errorf("%s json=%v: got %v, want a clean exit", tc.name, json, err)
+			if err := runList(o); err != tc.want {
+				t.Errorf("%s json=%v: got %v, want %v", tc.name, json, err, tc.want)
 			}
 		}
 	}

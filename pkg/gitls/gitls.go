@@ -9,7 +9,10 @@ package gitls
 
 import (
 	"bytes"
+	"errors"
+	"io/fs"
 	"os"
+	"syscall"
 )
 
 // Parse splits the NUL-separated output of `git ls-files -z` or `git diff
@@ -37,7 +40,22 @@ func Parse(out []byte) []string {
 // outside a sparse checkout, a dangling symlink, and a symlink to a directory,
 // FIFO or device are all listed by `git ls-files --cached` but are not present:
 // there is nothing to review, and opening a FIFO would block.
+//
+// Only a path that is absent (see Absent) or not a regular file is left out. A
+// path that can't be checked for another reason (a parent directory without
+// search permission) is kept, so the scan that opens it reports the error
+// rather than silently passing over the file.
 func Present(path string) bool {
 	info, err := os.Stat(path)
-	return err == nil && info.Mode().IsRegular()
+	if err != nil {
+		return !Absent(err)
+	}
+	return info.Mode().IsRegular()
+}
+
+// Absent reports whether err from a stat or open says the path isn't there: it
+// doesn't exist, or a component of it is no longer a directory (a directory
+// replaced by a file).
+func Absent(err error) bool {
+	return errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR)
 }

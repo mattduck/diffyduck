@@ -408,7 +408,7 @@ func TestRepoCache_NilScansWithoutCache(t *testing.T) {
 // languages.go. If this test fails you changed the scanning code: if the
 // change can alter what any file scans to, bump markerCacheVersion; either way,
 // update the pinned hash.
-const pinnedScannerSource = "3:43f8ef5e806cc13e15bef51f61adce255b3465091909ea4102f8767a2b7273f1"
+const pinnedScannerSource = "4:892f2c428846be94626c9b3bcfe772b1472a5cf3e8029c0a17f4fffedef3efc8"
 
 func TestMarkerCacheVersionPinned(t *testing.T) {
 	h := sha256.New()

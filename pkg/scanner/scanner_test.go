@@ -3,6 +3,7 @@ package scanner_test
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -351,20 +352,29 @@ func TestScanFile_NorptPrecedingLineSuppressesTrailingAnnotation(t *testing.T) {
 	dir := t.TempDir()
 	for _, tc := range []struct {
 		name, src string
-		want      int
+		want      []int // lines of the violations left
 	}{
-		{"suppressed.go", "package p\n// NORPT(x)\nvar _ = f() // RPT fix(x): issue\n", 0},
-		{"other-code.go", "package p\n// NORPT(y)\nvar _ = f() // RPT fix(x): issue\n", 1},
-		{"unsuppressed.go", "package p\nvar _ = f() // RPT fix(x): issue\n", 1},
-		// A comment-only line in between keeps the suppression pending.
-		{"comment-between.go", "package p\n// NORPT(x)\n// RPT fix(x): on a comment line\nvar _ = f() // RPT fix(x): issue\n", 1},
+		{"suppressed.go", "package p\n// NORPT(x)\nvar _ = f() // RPT fix(x): issue\n", nil},
+		{"other-code.go", "package p\n// NORPT(y)\nvar _ = f() // RPT fix(x): issue\n", []int{3}},
+		{"unsuppressed.go", "package p\nvar _ = f() // RPT fix(x): issue\n", []int{2}},
+		// A comment-only line in between keeps the suppression pending, so
+		// the annotation on it is reported and the code line's is not.
+		{"comment-between.go", "package p\n// NORPT(x)\n// RPT fix(x): on a comment line\nvar _ = f() // RPT fix(x): issue\n", []int{3}},
+		// Code after a leading block comment is a code line: the suppression
+		// lands there, not on the line after it (RVW 1797092724969).
+		{"block-then-code.go", "package p\n// NORPT(x)\n/* note */ var a = 1 // RPT fix(x): first\nvar b = 2 // RPT fix(x): second\n", []int{4}},
+		{"block-only.go", "package p\n// NORPT(x)\n/* note */\nvar b = 2 // RPT fix(x): second\n", nil},
 	} {
 		vs, err := scanner.ScanFile(writeFile(t, dir, tc.name, tc.src))
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(vs) != tc.want {
-			t.Errorf("%s: got %d violations %v, want %d", tc.name, len(vs), vs, tc.want)
+		var got []int
+		for _, v := range vs {
+			got = append(got, v.Line)
+		}
+		if !slices.Equal(got, tc.want) {
+			t.Errorf("%s: got violations on lines %v (%v), want %v", tc.name, got, vs, tc.want)
 		}
 	}
 }

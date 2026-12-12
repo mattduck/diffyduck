@@ -13,7 +13,6 @@ import (
 	"fmt"
 	"hash"
 	"io"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -21,6 +20,9 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
+
+	"github.com/mattduck/diffyduck/pkg/gitls"
 )
 
 // maxScanLine caps the per-line buffer used when scanning source files for
@@ -236,31 +238,33 @@ func blobHasher(blobSHA string, size int64) hash.Hash {
 //
 // A path that isn't there, or isn't a regular file once symlinks are followed,
 // has no markers: git lists a tracked file deleted without staging, one outside
-// a sparse checkout, and a symlink to a FIFO (whose open would block the scan)
-// or a directory.
+// a sparse checkout, and a symlink to a FIFO or a directory. The file is opened
+// non-blocking and checked through the open descriptor, so a FIFO (even one
+// swapped in after git listed the path) can't block the scan; the flag has no
+// effect on reading a regular file.
 func scanFile(path string, lang language, markers []Marker, blobSHA string) (out []Match, verified bool, err error) {
-	if info, err := os.Stat(path); err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		if gitls.Absent(err) {
 			return nil, false, nil
 		}
 		return nil, false, err
-	} else if !info.Mode().IsRegular() {
-		return nil, false, nil
 	}
-	f, err := os.Open(path)
+	defer f.Close()
+	info, err := f.Stat()
 	if err != nil {
 		return nil, false, err
 	}
-	defer f.Close()
+	if !info.Mode().IsRegular() {
+		return nil, false, nil
+	}
 
 	var r io.Reader = f
 	var h hash.Hash
 	var size int64
 	if blobSHA != "" {
-		if info, err := f.Stat(); err == nil && info.Mode().IsRegular() {
-			size = info.Size()
-			h = blobHasher(blobSHA, size)
-		}
+		size = info.Size()
+		h = blobHasher(blobSHA, size)
 		if h != nil {
 			r = io.TeeReader(f, h)
 		}
@@ -295,15 +299,14 @@ func scanFile(path string, lang language, markers []Marker, blobSHA string) (out
 	for sc.Scan() {
 		lineNum++
 		text := sc.Text()
-		trimmed := strings.TrimSpace(text)
 
 		segments := commentSegments(text, lang)
-		// Flush any pending preceding-line suppressions onto the first
-		// non-blank line that holds code: one with no comment, or one whose
-		// first comment has code before it ("f() // RPT ..."), so a trailing
-		// annotation there is suppressed. A comment-only line keeps them
-		// pending.
-		if len(pending) > 0 && trimmed != "" && (len(segments) == 0 || !segments[0].isWholeLine) {
+		// Flush any pending preceding-line suppressions onto the first line
+		// that holds code outside its comments: one with no comment, or one
+		// with code around them ("f() // RPT ...", "/* a */ f() // RPT ..."),
+		// so a trailing annotation there is suppressed. A blank or
+		// comment-only line keeps them pending.
+		if len(pending) > 0 && hasCode(text, segments) {
 			for _, p := range pending {
 				p.line = lineNum
 				suppressions = append(suppressions, p)
@@ -395,8 +398,26 @@ func isSuppressed(entries map[string]bool, code string) bool {
 // commentSegment is a single comment occurrence found on a line.
 type commentSegment struct {
 	startIdx    int    // byte index of the prefix in the original line
+	endIdx      int    // byte index just past the comment (len(line) for a line comment)
 	body        string // text after the prefix, trimmed
 	isWholeLine bool   // true if nothing but whitespace precedes the first prefix
+}
+
+// hasCode reports whether line has non-blank text outside its comment
+// segments. A prefix found inside an earlier line comment lies within that
+// comment, so it is skipped.
+func hasCode(line string, segs []commentSegment) bool {
+	pos := 0
+	for _, s := range segs {
+		if s.startIdx < pos {
+			continue
+		}
+		if strings.TrimSpace(line[pos:s.startIdx]) != "" {
+			return true
+		}
+		pos = s.endIdx
+	}
+	return strings.TrimSpace(line[pos:]) != ""
 }
 
 // commentSegments returns all comment segments on a line, in order. It handles
@@ -456,6 +477,7 @@ func commentSegments(line string, lang language) []commentSegment {
 			}
 			segs = append(segs, commentSegment{
 				startIdx:    blockIdx,
+				endIdx:      pos,
 				body:        body,
 				isWholeLine: firstComment && strings.TrimSpace(line[:blockIdx]) == "",
 			})
@@ -468,6 +490,7 @@ func commentSegments(line string, lang language) []commentSegment {
 		body := strings.TrimSpace(line[lineIdx+len(prefix):])
 		segs = append(segs, commentSegment{
 			startIdx:    lineIdx,
+			endIdx:      len(line),
 			body:        body,
 			isWholeLine: firstComment && strings.TrimSpace(line[:lineIdx]) == "",
 		})

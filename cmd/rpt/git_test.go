@@ -135,10 +135,15 @@ func TestGitFilesUnder(t *testing.T) {
 	rptGit(t, root, "checkout", "-q", "main")
 	writeTree(t, root, map[string]string{"conflict.go": "main\n"})
 	rptGit(t, root, "commit", "-q", "--no-verify", "-am", "main")
-	merge := exec.Command("git", "merge", "other")
+	// --no-ff overrides a merge.ff=only in the user's git config, which would
+	// refuse the merge before it wrote any conflict stages.
+	merge := exec.Command("git", "merge", "--no-ff", "other")
 	merge.Dir = root
 	merge.Env = append(gitenv.Strip(os.Environ()), "GIT_COMMITTER_NAME=T", "GIT_COMMITTER_EMAIL=t@t", "GIT_AUTHOR_NAME=T", "GIT_AUTHOR_EMAIL=t@t")
 	_ = merge.Run() // conflicts, by design
+	if out, err := exec.Command("git", "-C", root, "ls-files", "-u").Output(); err != nil || len(out) == 0 {
+		t.Fatalf("merge left no conflict stages (err %v)", err)
+	}
 
 	if err := os.Remove(filepath.Join(root, "deleted.go")); err != nil {
 		t.Fatal(err)
@@ -218,5 +223,52 @@ func TestSelectCompletionForCheckOffersBuiltinsOnly(t *testing.T) {
 	got = generateCompletions(parseCompletionContext([]string{"diff", "-select", "use"}), codes)
 	if !slices.Equal(got, []string{"use-x"}) {
 		t.Errorf("diff -select completions = %q, want [use-x]", got)
+	}
+}
+
+// A relative -config path through a directory symlink still scopes files by
+// its include globs (RVW 1797092724222).
+func TestCheckRelativeConfigThroughSymlink(t *testing.T) {
+	dir := t.TempDir()
+	writeTree(t, dir, map[string]string{
+		"revparrot.toml": "[revparrot]\ninclude = [\"src/**\"]\n",
+		"src/a.go":       "package a\n// RPT malformed\n",
+	})
+	if err := os.Symlink(".", filepath.Join(dir, "alias")); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(dir)
+	if got := cmdCheck([]string{"-config", "alias/revparrot.toml", "-select", "rpt-syntax"}); got != 1 {
+		t.Errorf("cmdCheck(-config alias/revparrot.toml) = %d, want 1", got)
+	}
+}
+
+// rpt diff --cached reads the index the caller selected with GIT_INDEX_FILE,
+// as a pre-commit hook for `git commit -a` does (RVW 1797092723926).
+func TestDiffCachedHonoursCallerIndex(t *testing.T) {
+	root := newRptRepo(t, map[string]string{"a.go": "package a\n"})
+	writeTree(t, root, map[string]string{"b.go": "package a\n"})
+	alt := filepath.Join(t.TempDir(), "alt-index")
+	data, err := os.ReadFile(filepath.Join(root, ".git", "index"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(alt, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	add := exec.Command("git", "add", "b.go")
+	add.Dir = root
+	add.Env = append(gitenv.Strip(os.Environ()), "GIT_INDEX_FILE="+alt)
+	if out, err := add.CombinedOutput(); err != nil {
+		t.Fatalf("git add: %v\n%s", err, out)
+	}
+	t.Setenv("GIT_INDEX_FILE", alt)
+
+	got, err := diffedFiles(root, nil, false, true, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"b.go"}; !slices.Equal(rels(t, root, got), want) {
+		t.Errorf("diff --cached = %q, want %q", rels(t, root, got), want)
 	}
 }

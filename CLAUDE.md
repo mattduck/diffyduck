@@ -98,7 +98,7 @@ Test state transitions, not rendered output — assert `model.scroll == 5`, not 
 
 **For TUI tests:** Use `MockGit` — no real git operations needed.
 
-**`cmd/rpt` exception:** `rpt` does not depend on `pkg/git`; its `diffedFiles()`, file listing and completion code run git through its own `gitCmd()` in `cmd/rpt/main.go`, which takes its environment from `gitenv.For` the same way (repo-location variables stripped when `-C <dir>` pins the repo). Do not add `pkg/git` as a dependency of `rpt`. Its file listings go through `pkg/gitls`, shared with `pkg/git`: read git's path output with `-z` and `gitls.Parse` (real names under `core.quotePath`, one entry per conflicted path), never by splitting on newlines.
+**`cmd/rpt` exception:** `rpt` does not depend on `pkg/git`; its `diffedFiles()`, file listing and completion code run git through its own `gitCmd()` in `cmd/rpt/main.go`, which takes its environment from `gitenv.For` the same way (repo-location variables stripped when `-C <dir>` pins the repo); `diffedFiles()` passes the caller's `GIT_INDEX_FILE` back, since its root is the repo the caller's environment resolves to and a pre-commit hook's temporary index is the pending commit. Do not add `pkg/git` as a dependency of `rpt`. Its file listings go through `pkg/gitls`, shared with `pkg/git`: read git's path output with `-z` and `gitls.Parse` (real names under `core.quotePath`, one entry per conflicted path), never by splitting on newlines.
 
 ## Keeping Help & Config in Sync
 

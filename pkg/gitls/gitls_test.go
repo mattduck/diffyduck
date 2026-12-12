@@ -54,3 +54,34 @@ func TestPresent(t *testing.T) {
 		}
 	}
 }
+
+// A path that can't be checked, rather than one that isn't there, is kept, so
+// the scan that opens it reports the error instead of passing over the file
+// (RVW 1797092723592).
+func TestPresentKeepsUncheckablePath(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can search a mode-000 directory")
+	}
+	dir := filepath.Join(t.TempDir(), "locked")
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(dir, "a.go")
+	if err := os.WriteFile(file, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o755) })
+	if !Present(file) {
+		t.Error("Present(file in a mode-000 directory) = false, want true")
+	}
+	notDir := filepath.Join(t.TempDir(), "f")
+	if err := os.WriteFile(notDir, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if Present(filepath.Join(notDir, "a.go")) {
+		t.Error("Present(path under a file) = true, want false")
+	}
+}
