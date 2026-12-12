@@ -581,3 +581,15 @@ func TestMarkerSetKey_Unambiguous(t *testing.T) {
 		t.Fatalf("distinct marker sets share key %q", markerSetKey(one))
 	}
 }
+
+func TestRepoCache_FileIsPrivate(t *testing.T) {
+	root := newRepo(t, map[string]string{"a.go": "// TODO: private\n"})
+	_, c := scanOnce(t, root, "a.go")
+	info, err := os.Stat(c.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("cache mode %o, want 600", perm)
+	}
+}

@@ -437,9 +437,9 @@ func (c *RepoCache) Save() error {
 	if err != nil {
 		return err
 	}
+	// The file stays 0600, as CreateTemp makes it: it holds marker text from
+	// source files, and the comment cache beside it is private too.
 	_, werr := tmp.Write(raw)
-	// CreateTemp makes the file 0600; match an ordinary file in the git dir.
-	werr = errors.Join(werr, tmp.Chmod(0o644))
 	cerr := tmp.Close()
 	if err := errors.Join(werr, cerr); err != nil {
 		os.Remove(tmp.Name())
