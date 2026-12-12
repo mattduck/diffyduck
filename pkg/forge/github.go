@@ -35,12 +35,23 @@ func (g *GitHub) PR(ctx context.Context, repo Repo, number int) (*PR, error) {
 
 // PRForBranch implements Forge. gh picks the open PR for the branch if there
 // is one, else the most recent closed or merged one.
+//
+// gh reads a numeric selector as a PR number, so for a branch named "123" it
+// returns PR #123 whatever its branch. A PR whose head branch is not branch is
+// therefore no match.
 func (g *GitHub) PRForBranch(ctx context.Context, repo Repo, branch string) (*PR, error) {
 	pr, err := g.view(ctx, repo, branch)
 	if err != nil && errors.Is(err, ErrNoPR) {
 		return nil, fmt.Errorf("%w for branch %q in %s", ErrNoPR, branch, repo)
 	}
-	return pr, err
+	if err != nil {
+		return nil, err
+	}
+	if pr.HeadRefName != branch {
+		return nil, fmt.Errorf("%w for branch %q in %s (gh returned #%d, whose branch is %q)",
+			ErrNoPR, branch, repo, pr.Number, pr.HeadRefName)
+	}
+	return pr, nil
 }
 
 func (g *GitHub) view(ctx context.Context, repo Repo, selector string) (*PR, error) {

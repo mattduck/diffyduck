@@ -284,3 +284,18 @@ func TestDBListingsRejectInvalidSince(t *testing.T) {
 		}
 	}
 }
+
+// A --since past time.Duration's range is refused rather than wrapping round
+// to a much shorter cutoff.
+func TestParseSinceDurationOverflow(t *testing.T) {
+	if _, err := parseSinceDuration("586y"); err == nil || !strings.Contains(err.Error(), "too large") {
+		t.Fatalf("586y: want a too-large error, got %v", err)
+	}
+	d, err := parseSinceDuration("290y")
+	if err != nil || d != 290*365*24*time.Hour {
+		t.Fatalf("290y: got %v, %v", d, err)
+	}
+	if _, err := newTicketFilter(ListOptions{Since: "586y"}, time.Now()); err == nil {
+		t.Fatal("newTicketFilter accepted an overflowing --since")
+	}
+}

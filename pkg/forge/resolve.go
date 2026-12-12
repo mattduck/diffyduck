@@ -192,7 +192,7 @@ func Resolve(ctx context.Context, g Git, f Forge, spec Spec) (*Resolved, error) 
 	if spec.Current {
 		branch = loc.lookup
 	}
-	if err := record(g, &rec, branch); err != nil {
+	if err := record(g, &rec, loc.repo, branch); err != nil {
 		return nil, err
 	}
 	return loc.resolved(&rec, head, mb), nil

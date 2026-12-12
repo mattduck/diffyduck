@@ -1,6 +1,7 @@
 package content
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -268,6 +269,12 @@ func (f *Fetcher) readWorkingTreeFileLines(path string) ([]string, bool, error) 
 		fullPath = filepath.Join(f.WorkDir, path)
 	}
 
+	if target, isLink, err := workingTreeLink(fullPath); err != nil {
+		return nil, false, err
+	} else if isLink {
+		return ReadLimitedLines(strings.NewReader(target))
+	}
+
 	file, err := os.Open(fullPath)
 	if err != nil {
 		return nil, false, err
@@ -275,6 +282,30 @@ func (f *Fetcher) readWorkingTreeFileLines(path string) ([]string, bool, error) 
 	defer file.Close()
 
 	return ReadLimitedLines(file)
+}
+
+// workingTreeLink reads a working-tree path the way git diffs it. A symlink's
+// content is its target text (git stores and diffs the link, not the file it
+// points at), returned with isLink true. Anything else that is not a regular
+// file (a FIFO, a device, a directory) is an error, so a read never follows a
+// link out of the repo or blocks on a pipe. A regular file returns false and
+// the caller reads it.
+func workingTreeLink(fullPath string) (target string, isLink bool, err error) {
+	info, err := os.Lstat(fullPath)
+	if err != nil {
+		return "", false, err
+	}
+	switch {
+	case info.Mode()&os.ModeSymlink != 0:
+		target, err := os.Readlink(fullPath)
+		if err != nil {
+			return "", false, err
+		}
+		return target, true, nil
+	case !info.Mode().IsRegular():
+		return "", false, fmt.Errorf("%s: not a regular file", fullPath)
+	}
+	return "", false, nil
 }
 
 func (f *Fetcher) fetchOld(path string) (string, error) {
@@ -322,6 +353,12 @@ func (f *Fetcher) readWorkingTreeFile(path string) (string, error) {
 	fullPath := path
 	if f.WorkDir != "" {
 		fullPath = filepath.Join(f.WorkDir, path)
+	}
+
+	if target, isLink, err := workingTreeLink(fullPath); err != nil {
+		return "", err
+	} else if isLink {
+		return target, nil
 	}
 
 	data, err := os.ReadFile(fullPath)

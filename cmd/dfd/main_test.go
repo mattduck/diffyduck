@@ -434,6 +434,8 @@ func TestParseSinceDuration(t *testing.T) {
 		{"0d", 0, true},
 		{"-1d", 0, true},
 		{"3x", 0, true},
+		{"586y", 0, true}, // past time.Duration's range
+		{"290y", 290 * 365 * 24 * time.Hour, false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.input, func(t *testing.T) {

@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -418,6 +419,9 @@ func (p *parsedArgs) validate() error {
 		}
 		if p.cached && len(p.refs) > 0 {
 			return fmt.Errorf("--cached cannot be used with ref arguments")
+		}
+		if p.allMode && len(p.refs) > 1 {
+			return fmt.Errorf("--all compares one ref with the working tree, got %d refs", len(p.refs))
 		}
 		if p.count > 0 {
 			return fmt.Errorf("-n is only valid for log command")
@@ -1279,12 +1283,22 @@ func fetchDiffCommits(g *git.RealGit, args parsedArgs, pathspec []string, hasCon
 	switch args.cmd {
 	case "diff":
 		if args.allMode {
-			output, err = getDiffAll(g, "HEAD", args.paths, args.excludes)
+			// --all compares the working tree (untracked files included)
+			// with the ref given, else HEAD.
+			baseRef := "HEAD"
+			switch len(args.refs) {
+			case 0:
+			case 1:
+				baseRef = args.refs[0]
+			default: // an A..B range, split into two refs
+				return nil, 0, "", "", fmt.Errorf("--all compares one ref with the working tree, not a range")
+			}
+			output, err = getDiffAll(g, baseRef, args.paths, args.excludes)
 			if err != nil {
 				return nil, 0, "", "", err
 			}
 			effectiveMode = content.ModeDiffRefs
-			effectiveRef1 = "HEAD"
+			effectiveRef1 = baseRef
 			effectiveRef2 = ""
 		} else if args.unstaged {
 			if hasConflicts {
@@ -1346,8 +1360,14 @@ func fetchDiffCommits(g *git.RealGit, args parsedArgs, pathspec []string, hasCon
 			}
 
 			if meta.ParentCount() == 2 {
-				conflictFiles, cfErr := g.MergeConflictFiles(meta.SHA)
-				if cfErr == nil && len(conflictFiles) > 0 {
+				// The pathspec limits the conflict files (it is not
+				// added to them), and a failed query is an error, not
+				// a clean merge.
+				conflictFiles, cfErr := g.MergeConflictFiles(meta.SHA, pathspec...)
+				if cfErr != nil {
+					return nil, 0, "", "", fmt.Errorf("git show (merge files): %w", cfErr)
+				}
+				if len(conflictFiles) > 0 {
 					parents := meta.ParentSHAs()
 					diffArgs := []string{parents[0], meta.SHA, "--"}
 					diffArgs = append(diffArgs, conflictFiles...)
@@ -1401,22 +1421,29 @@ func parseSinceDuration(s string) (time.Duration, error) {
 	if err != nil || n <= 0 {
 		return 0, fmt.Errorf("invalid duration %q: expected positive number + unit (m/h/d/w/M/y)", s)
 	}
+	var unitDur time.Duration
 	switch unit {
 	case 'm':
-		return time.Duration(n) * time.Minute, nil
+		unitDur = time.Minute
 	case 'h':
-		return time.Duration(n) * time.Hour, nil
+		unitDur = time.Hour
 	case 'd':
-		return time.Duration(n) * 24 * time.Hour, nil
+		unitDur = 24 * time.Hour
 	case 'w':
-		return time.Duration(n) * 7 * 24 * time.Hour, nil
+		unitDur = 7 * 24 * time.Hour
 	case 'M':
-		return time.Duration(n) * 30 * 24 * time.Hour, nil
+		unitDur = 30 * 24 * time.Hour
 	case 'y':
-		return time.Duration(n) * 365 * 24 * time.Hour, nil
+		unitDur = 365 * 24 * time.Hour
 	default:
 		return 0, fmt.Errorf("invalid duration unit %q: expected m, h, d, w, M, or y", string(unit))
 	}
+	// A product past time.Duration's range (about 292 years) would wrap
+	// round to a much shorter cutoff, so it is refused.
+	if int64(n) > math.MaxInt64/int64(unitDur) {
+		return 0, fmt.Errorf("invalid duration %q: too large (use \"all\" for no limit)", s)
+	}
+	return time.Duration(n) * unitDur, nil
 }
 
 // filterBranchList applies the recency filter to a branch list.
@@ -1520,23 +1547,40 @@ func runStatus(untrackedMode string, maxSymbols int, showBranches bool) error {
 		return g.GetFileContent(ref, path)
 	}
 
-	// Working directory for reading unstaged files
-	workDir, _ := os.Getwd()
-	readFile := status.ReadWorkingFile(workDir)
+	// Diff paths are repo-relative, so working-tree files are read from the
+	// repo root, not the directory dfd was run from.
+	root, err := g.TopLevel()
+	if err != nil {
+		return fmt.Errorf("find repository root: %w", err)
+	}
+	readFile := status.ReadWorkingFile(root)
 
-	// 2. Staged changes
-	stagedDiffStr, _ := g.Diff("--cached")
+	// 2. Staged changes. A git failure (an unreadable index, say) is an
+	// error, not "No changes".
+	stagedDiffStr, err := g.Diff("--cached")
+	if err != nil {
+		return fmt.Errorf("git diff --cached: %w", err)
+	}
 	var stagedChanges []status.FileChange
 	if stagedDiffStr != "" {
-		parsed, _ := diff.Parse(stagedDiffStr)
+		parsed, err := diff.Parse(stagedDiffStr)
+		if err != nil {
+			return fmt.Errorf("parse staged diff: %w", err)
+		}
 		stagedChanges = status.BuildFileChanges(parsed, hl, fetchContent, readFile, true, maxSymbols)
 	}
 
 	// 3. Unstaged changes
-	unstagedDiffStr, _ := g.Diff()
+	unstagedDiffStr, err := g.Diff()
+	if err != nil {
+		return fmt.Errorf("git diff: %w", err)
+	}
 	var unstagedChanges []status.FileChange
 	if unstagedDiffStr != "" {
-		parsed, _ := diff.Parse(unstagedDiffStr)
+		parsed, err := diff.Parse(unstagedDiffStr)
+		if err != nil {
+			return fmt.Errorf("parse unstaged diff: %w", err)
+		}
 		unstagedChanges = status.BuildFileChanges(parsed, hl, fetchContent, readFile, false, maxSymbols)
 	}
 
@@ -1544,7 +1588,10 @@ func runStatus(untrackedMode string, maxSymbols int, showBranches bool) error {
 	var untracked []string
 	var untrackedChanges []status.FileChange
 	if untrackedMode != "no" {
-		untracked, _ = g.ListUntrackedFiles()
+		untracked, err = g.ListUntrackedFiles()
+		if err != nil {
+			return fmt.Errorf("list untracked files: %w", err)
+		}
 
 		if untrackedMode == "all" && len(untracked) > 0 {
 			for _, path := range untracked {

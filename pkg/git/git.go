@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/mattduck/diffyduck/pkg/gitenv"
@@ -25,6 +26,10 @@ type RealGit struct {
 	// Dir is the working directory for git commands.
 	// If empty, uses the current directory.
 	Dir string
+
+	// topMu guards top, the repository root cached by repoRoot.
+	topMu sync.Mutex
+	top   string
 }
 
 // New creates a new RealGit instance.
@@ -153,8 +158,10 @@ func (g *RealGit) Show(args ...string) (string, error) {
 // MergeConflictFiles returns files from the combined diff of a merge commit.
 // These are files modified relative to all parents (typically conflict resolutions).
 // For non-merge commits this returns the same files as a normal show.
-func (g *RealGit) MergeConflictFiles(sha string) ([]string, error) {
-	cmd := g.command("show", "--name-only", "--format=", sha)
+// pathspec, when given (with its leading "--"), limits the files to it.
+func (g *RealGit) MergeConflictFiles(sha string, pathspec ...string) ([]string, error) {
+	args := append([]string{"show", "--name-only", "--format=", sha}, pathspec...)
+	cmd := g.command(args...)
 	out, err := cmd.Output()
 	if err != nil {
 		if exitErr, ok := err.(*exec.ExitError); ok {
@@ -316,10 +323,12 @@ func (g *RealGit) LogPathsOnlyRange(skip, limit int, args ...string) ([]CommitWi
 }
 
 // CommitCount returns the total number of commits matching the given args.
-// Uses git rev-list --count HEAD which is fast even on large repos.
+// Uses git rev-list --count which is fast even on large repos.
 // Extra args are appended (e.g. ref ranges, pathspecs like "--", "file.go").
+// HEAD is counted only when args name no revision (--default), as git log
+// does: "main..topic" counts that range alone, not HEAD's commits as well.
 func (g *RealGit) CommitCount(args ...string) (int, error) {
-	cmdArgs := []string{"rev-list", "--count", "HEAD"}
+	cmdArgs := []string{"rev-list", "--count", "--default", "HEAD"}
 	cmdArgs = append(cmdArgs, args...)
 	cmd := g.command(cmdArgs...)
 
@@ -368,46 +377,92 @@ func parseLogPathsOnly(output string) []CommitWithPaths {
 
 // parsePathsOnlyOutput parses a single commit's metadata and name-only output.
 func parsePathsOnlyOutput(output string) (*CommitMeta, []FilePath) {
-	meta := &CommitMeta{}
+	p := newMetaParser()
 	var files []FilePath
-	var bodyLines []string
-	inBody := false
-
-	lines := strings.Split(output, "\n")
-
-	for _, line := range lines {
-		// Parse metadata fields
-		switch {
-		case strings.HasPrefix(line, metaSHA):
-			meta.SHA = strings.TrimPrefix(line, metaSHA)
-		case strings.HasPrefix(line, metaAuthor):
-			meta.Author = strings.TrimPrefix(line, metaAuthor)
-		case strings.HasPrefix(line, metaEmail):
-			meta.Email = strings.TrimPrefix(line, metaEmail)
-		case strings.HasPrefix(line, metaDate):
-			meta.Date = strings.TrimPrefix(line, metaDate)
-		case strings.HasPrefix(line, metaSubject):
-			meta.Subject = strings.TrimPrefix(line, metaSubject)
-		case line == metaBodyStart:
-			inBody = true
-		case line == metaBodyEnd:
-			inBody = false
-		case strings.HasPrefix(line, metaRefs):
-			meta.Refs = strings.TrimPrefix(line, metaRefs)
-		case strings.HasPrefix(line, metaParents):
-			meta.Parents = strings.TrimPrefix(line, metaParents)
-		case inBody:
-			bodyLines = append(bodyLines, line)
-		default:
-			// Non-empty lines after body are file paths
-			if line != "" {
-				files = append(files, FilePath{Path: line})
-			}
+	for _, line := range strings.Split(output, "\n") {
+		if p.line(line) {
+			continue
+		}
+		// Non-empty lines after body are file paths
+		if line != "" {
+			files = append(files, FilePath{Path: line})
 		}
 	}
+	return p.finish(), files
+}
 
-	meta.Body = strings.TrimSpace(strings.Join(bodyLines, "\n"))
-	return meta, files
+// metaParser reads the metadata block written by showMetaFormat and
+// logMetaFormat. The header fields (SHA to subject) are read only before the
+// body starts, inside the body only the body end marker is recognised, and
+// after the body only refs and parents are read. So a commit message line that
+// looks like a marker (DIFFYDUCK_SHA:<other sha>, say) stays body text and
+// cannot replace a field.
+type metaParser struct {
+	meta  *CommitMeta
+	body  []string
+	state int // metaStateHeader, metaStateBody or metaStateTrailer
+}
+
+const (
+	metaStateHeader = iota
+	metaStateBody
+	metaStateTrailer
+)
+
+func newMetaParser() *metaParser { return &metaParser{meta: &CommitMeta{}} }
+
+// inBody reports whether the parser is inside the commit message body.
+func (p *metaParser) inBody() bool { return p.state == metaStateBody }
+
+// line consumes one line, returning false when it is not metadata (a file
+// path or numstat line after the trailer, for the callers that list files).
+func (p *metaParser) line(line string) bool {
+	switch p.state {
+	case metaStateBody:
+		if line == metaBodyEnd {
+			p.state = metaStateTrailer
+		} else {
+			p.body = append(p.body, line)
+		}
+		return true
+	case metaStateHeader:
+		switch {
+		case strings.HasPrefix(line, metaSHA):
+			p.meta.SHA = strings.TrimPrefix(line, metaSHA)
+			return true
+		case strings.HasPrefix(line, metaAuthor):
+			p.meta.Author = strings.TrimPrefix(line, metaAuthor)
+			return true
+		case strings.HasPrefix(line, metaEmail):
+			p.meta.Email = strings.TrimPrefix(line, metaEmail)
+			return true
+		case strings.HasPrefix(line, metaDate):
+			p.meta.Date = strings.TrimPrefix(line, metaDate)
+			return true
+		case strings.HasPrefix(line, metaSubject):
+			p.meta.Subject = strings.TrimPrefix(line, metaSubject)
+			return true
+		case line == metaBodyStart:
+			p.state = metaStateBody
+			return true
+		}
+	}
+	// Header or trailer: refs and parents follow the body.
+	switch {
+	case strings.HasPrefix(line, metaRefs):
+		p.meta.Refs = strings.TrimPrefix(line, metaRefs)
+		return true
+	case strings.HasPrefix(line, metaParents):
+		p.meta.Parents = strings.TrimPrefix(line, metaParents)
+		return true
+	}
+	return false
+}
+
+// finish sets the body and returns the metadata.
+func (p *metaParser) finish() *CommitMeta {
+	p.meta.Body = strings.TrimSpace(strings.Join(p.body, "\n"))
+	return p.meta
 }
 
 // parseLogMetaOnly parses git log --numstat output into commits with stats.
@@ -436,46 +491,18 @@ func parseLogMetaOnly(output string) []CommitWithStats {
 
 // parseMetaOnlyOutput parses a single commit's metadata and numstat output.
 func parseMetaOnlyOutput(output string) (*CommitMeta, []FileStats) {
-	meta := &CommitMeta{}
+	p := newMetaParser()
 	var files []FileStats
-	var bodyLines []string
-	inBody := false
-
-	lines := strings.Split(output, "\n")
-
-	for _, line := range lines {
-		// Parse metadata fields
-		switch {
-		case strings.HasPrefix(line, metaSHA):
-			meta.SHA = strings.TrimPrefix(line, metaSHA)
-		case strings.HasPrefix(line, metaAuthor):
-			meta.Author = strings.TrimPrefix(line, metaAuthor)
-		case strings.HasPrefix(line, metaEmail):
-			meta.Email = strings.TrimPrefix(line, metaEmail)
-		case strings.HasPrefix(line, metaDate):
-			meta.Date = strings.TrimPrefix(line, metaDate)
-		case strings.HasPrefix(line, metaSubject):
-			meta.Subject = strings.TrimPrefix(line, metaSubject)
-		case line == metaBodyStart:
-			inBody = true
-		case line == metaBodyEnd:
-			inBody = false
-		case strings.HasPrefix(line, metaRefs):
-			meta.Refs = strings.TrimPrefix(line, metaRefs)
-		case strings.HasPrefix(line, metaParents):
-			meta.Parents = strings.TrimPrefix(line, metaParents)
-		case inBody:
-			bodyLines = append(bodyLines, line)
-		default:
-			// Try to parse as numstat line: "added<tab>removed<tab>path"
-			if fs := parseNumstatLine(line); fs != nil {
-				files = append(files, *fs)
-			}
+	for _, line := range strings.Split(output, "\n") {
+		if p.line(line) {
+			continue
+		}
+		// Try to parse as numstat line: "added<tab>removed<tab>path"
+		if fs := parseNumstatLine(line); fs != nil {
+			files = append(files, *fs)
 		}
 	}
-
-	meta.Body = strings.TrimSpace(strings.Join(bodyLines, "\n"))
-	return meta, files
+	return p.finish(), files
 }
 
 // parseNumstatLine parses a single numstat line like "10\t5\tpath/to/file".
@@ -563,47 +590,19 @@ func parseLogOutput(output string) []CommitWithDiff {
 }
 
 // parseShowOutput splits git show output into metadata and diff portions.
+// The diff starts at the first "diff --git" line outside the commit message.
 func parseShowOutput(output string) (*CommitMeta, string) {
-	meta := &CommitMeta{}
+	p := newMetaParser()
 	lines := strings.Split(output, "\n")
-
-	var bodyLines []string
-	inBody := false
 	diffStartIdx := -1
-
 	for i, line := range lines {
-		// Check for diff start
-		if strings.HasPrefix(line, "diff --git") {
+		if !p.inBody() && strings.HasPrefix(line, "diff --git") {
 			diffStartIdx = i
 			break
 		}
-
-		// Parse metadata fields
-		switch {
-		case strings.HasPrefix(line, metaSHA):
-			meta.SHA = strings.TrimPrefix(line, metaSHA)
-		case strings.HasPrefix(line, metaAuthor):
-			meta.Author = strings.TrimPrefix(line, metaAuthor)
-		case strings.HasPrefix(line, metaEmail):
-			meta.Email = strings.TrimPrefix(line, metaEmail)
-		case strings.HasPrefix(line, metaDate):
-			meta.Date = strings.TrimPrefix(line, metaDate)
-		case strings.HasPrefix(line, metaSubject):
-			meta.Subject = strings.TrimPrefix(line, metaSubject)
-		case line == metaBodyStart:
-			inBody = true
-		case line == metaBodyEnd:
-			inBody = false
-		case strings.HasPrefix(line, metaRefs):
-			meta.Refs = strings.TrimPrefix(line, metaRefs)
-		case strings.HasPrefix(line, metaParents):
-			meta.Parents = strings.TrimPrefix(line, metaParents)
-		case inBody:
-			bodyLines = append(bodyLines, line)
-		}
+		p.line(line)
 	}
-
-	meta.Body = strings.TrimSpace(strings.Join(bodyLines, "\n"))
+	meta := p.finish()
 
 	// Extract diff portion
 	var diff string
@@ -639,6 +638,21 @@ func (g *RealGit) Diff(args ...string) (string, error) {
 func (g *RealGit) HasConflicts() bool {
 	op, _ := g.RepoState()
 	return op != ""
+}
+
+// repoRoot returns TopLevel, cached after the first successful call.
+func (g *RealGit) repoRoot() (string, error) {
+	g.topMu.Lock()
+	defer g.topMu.Unlock()
+	if g.top != "" {
+		return g.top, nil
+	}
+	top, err := g.TopLevel()
+	if err != nil {
+		return "", err
+	}
+	g.top = top
+	return top, nil
 }
 
 // TopLevel returns the absolute path of the repository root.
@@ -886,8 +900,19 @@ func (g *RealGit) ListFiles() ([]string, error) {
 
 // DiffNewFile generates a diff showing a file as entirely new.
 // Uses git diff --no-index to compare /dev/null against the file.
+//
+// A relative path is repo-relative, as ListUntrackedFiles returns it: the
+// diff runs from the repository root, so a caller in a subdirectory finds the
+// file and the diff header names it from the root.
 func (g *RealGit) DiffNewFile(path string) (string, error) {
-	cmd := g.command("diff", "--no-index", "/dev/null", path)
+	cmd := g.command("diff", "--no-index", "--", "/dev/null", path)
+	if !filepath.IsAbs(path) {
+		root, err := g.repoRoot()
+		if err != nil {
+			return "", err
+		}
+		cmd.Dir = root
+	}
 
 	out, err := cmd.Output()
 	// git diff --no-index returns exit code 1 when files differ, which is expected
@@ -1502,9 +1527,11 @@ func (g *RealGit) DefaultBranch() (string, error) {
 	cmd := g.command("symbolic-ref", "refs/remotes/origin/HEAD")
 	out, err := cmd.Output()
 	if err == nil {
+		// Strip the remote's prefix only: a default branch may itself
+		// contain slashes (refs/remotes/origin/release/main).
 		ref := strings.TrimSpace(string(out))
-		if idx := strings.LastIndex(ref, "/"); idx >= 0 {
-			return ref[idx+1:], nil
+		if name, ok := strings.CutPrefix(ref, "refs/remotes/origin/"); ok && name != "" {
+			return name, nil
 		}
 	}
 	// Fallback: check if main or master branch exists
@@ -1640,10 +1667,12 @@ func (g *RealGit) BranchUpstream(branch string) (remote, merge string, err error
 	return get("branch." + branch + ".remote"), get("branch." + branch + ".merge"), nil
 }
 
-// Fetch runs `git fetch --no-tags <remote> <refspec>...`. A refspec may be a
-// full src:dst mapping or a bare object ID. The fetch is killed when ctx ends.
+// Fetch runs `git fetch --no-tags --no-write-fetch-head <remote> <refspec>...`.
+// A refspec may be a full src:dst mapping or a bare object ID. FETCH_HEAD is
+// left alone: it is the user's, from their own last fetch. The fetch is
+// killed when ctx ends.
 func (g *RealGit) Fetch(ctx context.Context, remote string, refspecs ...string) error {
-	args := append([]string{"fetch", "--quiet", "--no-tags", remote}, refspecs...)
+	args := append([]string{"fetch", "--quiet", "--no-tags", "--no-write-fetch-head", remote}, refspecs...)
 	cmd := exec.CommandContext(ctx, "git", args...)
 	if g.Dir != "" {
 		cmd.Dir = g.Dir

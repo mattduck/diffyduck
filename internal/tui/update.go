@@ -2789,6 +2789,9 @@ func (m Model) handleCommitInfoFoldToggle() (tea.Model, tea.Cmd) {
 
 // loadCommitDiff fetches and parses the diff for a commit on demand.
 // This replaces the skeleton files with fully parsed FilePairs.
+//
+// A failed git read reports the error in the status bar and leaves the
+// commit unloaded (skeleton files kept), so the next unfold tries again.
 func (m *Model) loadCommitDiff(commitIdx int) {
 	if commitIdx < 0 || commitIdx >= len(m.commits) {
 		return
@@ -2811,15 +2814,20 @@ func (m *Model) loadCommitDiff(commitIdx int) {
 			commit.FilesLoaded = true
 			return
 		}
-		conflictFiles, cfErr := m.git.MergeConflictFiles(commit.Info.SHA)
-		if cfErr != nil || len(conflictFiles) == 0 {
-			// Clean merge or error: no conflict-resolution files
+		// The user's pathspec limits the conflict files; it is not added
+		// to them (pathspecs after "--" are alternatives).
+		conflictFiles, cfErr := m.git.MergeConflictFiles(commit.Info.SHA, m.logPathspec...)
+		if cfErr != nil {
+			m.setStatusError(fmt.Sprintf("Load merge %s: %v", shortSHA(commit.Info.SHA), cfErr))
+			return
+		}
+		if len(conflictFiles) == 0 {
+			// Clean merge: no conflict-resolution files
 			commit.FilesLoaded = true
 			return
 		}
 		diffArgs := []string{commit.Info.SHA + "^", commit.Info.SHA, "--"}
 		diffArgs = append(diffArgs, conflictFiles...)
-		diffArgs = append(diffArgs, m.logPathspec...)
 		diffStr, err = m.git.Diff(diffArgs...)
 	} else {
 		// Normal commit: use git show
@@ -2829,14 +2837,15 @@ func (m *Model) loadCommitDiff(commitIdx int) {
 	}
 
 	if err != nil {
-		// On error, mark as loaded to avoid retrying
-		commit.FilesLoaded = true
+		m.setStatusError(fmt.Sprintf("Load commit %s: %v", shortSHA(commit.Info.SHA), err))
 		return
 	}
 
-	// Parse the diff
+	// Parse the diff. A parse failure would fail the same way again, so the
+	// commit is marked loaded (with its skeleton files) after reporting it.
 	d, err := diff.Parse(diffStr)
 	if err != nil {
+		m.setStatusError(fmt.Sprintf("Parse commit %s: %v", shortSHA(commit.Info.SHA), err))
 		commit.FilesLoaded = true
 		return
 	}
@@ -3037,4 +3046,12 @@ func (m *Model) handleSnapshot() tea.Cmd {
 			files, truncated, sidebyside.CommitFileHeaders, prevSnapshot, newSnapshot)
 		return ready
 	}
+}
+
+// shortSHA returns the first 7 characters of sha, for messages.
+func shortSHA(sha string) string {
+	if len(sha) > 7 {
+		return sha[:7]
+	}
+	return sha
 }

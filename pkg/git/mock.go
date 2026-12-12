@@ -36,6 +36,8 @@ type MockGit struct {
 	WorktreeDirtyVal      map[string]bool   // path → dirty for IsWorktreeDirty
 	TagNames              []string          // return value for Tags
 	MergeConflictFilesVal []string          // return value for MergeConflictFiles
+	MergeConflictFilesErr error             // error for MergeConflictFiles
+	MergeConflictCalls    [][]string        // pathspec passed to each MergeConflictFiles call
 
 	// Snapshot ref mock data
 	SnapshotRefUpdates    []SnapshotRefUpdate // calls to UpdateSnapshotRef, in order
@@ -292,6 +294,10 @@ func (m *MockGit) Tags() ([]string, error) {
 }
 
 // MergeConflictFiles returns the preconfigured conflict file list.
-func (m *MockGit) MergeConflictFiles(sha string) ([]string, error) {
+func (m *MockGit) MergeConflictFiles(sha string, pathspec ...string) ([]string, error) {
+	m.MergeConflictCalls = append(m.MergeConflictCalls, pathspec)
+	if m.MergeConflictFilesErr != nil {
+		return nil, m.MergeConflictFilesErr
+	}
 	return m.MergeConflictFilesVal, nil
 }

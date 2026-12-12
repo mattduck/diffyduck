@@ -31,7 +31,12 @@ type cacheData struct {
 }
 
 type cachedPR struct {
-	Repo          Repo   `json:"repo"`
+	// Repo is the PR's canonical repo, as the forge reported it.
+	Repo Repo `json:"repo"`
+	// LookupRepo is the repo the PR was looked up in, from the remote's URL.
+	// It differs from Repo when the remote still names a renamed or moved
+	// repo, and Load looks the PR up by it (see find).
+	LookupRepo    Repo   `json:"lookup_repo,omitempty"`
 	Number        int    `json:"number"`
 	HeadOID       string `json:"head_oid"`
 	BaseOID       string `json:"base_oid"`
@@ -48,9 +53,12 @@ type cachedBranch struct {
 // maxCacheWriteAttempts bounds the compare-and-swap retry loop in record.
 const maxCacheWriteAttempts = 10
 
+// find returns the PR numbered number in repo, matched by its canonical repo
+// or the repo it was looked up in.
 func (d *cacheData) find(repo Repo, number int) *cachedPR {
 	for i := range d.PRs {
-		if d.PRs[i].Repo.Same(repo) && d.PRs[i].Number == number {
+		c := &d.PRs[i]
+		if c.Number == number && (c.Repo.Same(repo) || c.LookupRepo.Same(repo)) {
 			return &d.PRs[i]
 		}
 	}
@@ -87,11 +95,15 @@ func readCache(g Git) (string, *cacheData, error) {
 }
 
 // record stores pr in CacheRef, and maps branch to it when branch is set.
+// lookup is the repo the PR was looked up in (the remote's); the branch
+// mapping is keyed by it, and the PR can be found by it as well as by its
+// canonical pr.Repo, so a remote that still names a renamed repo hits.
 // It is a read-modify-write with compare-and-swap on the ref, retried a
 // bounded number of times when another process wrote in between.
-func record(g Git, pr *PR, branch string) error {
+func record(g Git, pr *PR, lookup Repo, branch string) error {
 	entry := cachedPR{
 		Repo:          pr.Repo,
+		LookupRepo:    lookup,
 		Number:        pr.Number,
 		HeadOID:       pr.HeadOID,
 		BaseOID:       pr.BaseOID,
@@ -103,16 +115,20 @@ func record(g Git, pr *PR, branch string) error {
 		if err != nil {
 			return fmt.Errorf("record PR #%d: %w", pr.Number, err)
 		}
-		if c := d.find(pr.Repo, pr.Number); c != nil {
+		c := d.find(lookup, pr.Number)
+		if c == nil {
+			c = d.find(pr.Repo, pr.Number) // recorded before lookup_repo
+		}
+		if c != nil {
 			*c = entry
 		} else {
 			d.PRs = append(d.PRs, entry)
 		}
 		if branch != "" {
-			if b := d.findBranch(pr.Repo, branch); b != nil {
+			if b := d.findBranch(lookup, branch); b != nil {
 				b.Number = pr.Number
 			} else {
-				d.Branches = append(d.Branches, cachedBranch{Repo: pr.Repo, Branch: branch, Number: pr.Number})
+				d.Branches = append(d.Branches, cachedBranch{Repo: lookup, Branch: branch, Number: pr.Number})
 			}
 		}
 		raw, err := json.Marshal(d)

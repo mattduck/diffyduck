@@ -2,6 +2,7 @@ package ticketcli
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"strconv"
 	"time"
@@ -98,22 +99,29 @@ func parseSinceDuration(s string) (time.Duration, error) {
 	if err != nil || n <= 0 {
 		return 0, fmt.Errorf("invalid duration %q: expected positive number + unit (m/h/d/w/M/y)", s)
 	}
+	var unitDur time.Duration
 	switch unit {
 	case 'm':
-		return time.Duration(n) * time.Minute, nil
+		unitDur = time.Minute
 	case 'h':
-		return time.Duration(n) * time.Hour, nil
+		unitDur = time.Hour
 	case 'd':
-		return time.Duration(n) * 24 * time.Hour, nil
+		unitDur = 24 * time.Hour
 	case 'w':
-		return time.Duration(n) * 7 * 24 * time.Hour, nil
+		unitDur = 7 * 24 * time.Hour
 	case 'M':
-		return time.Duration(n) * 30 * 24 * time.Hour, nil
+		unitDur = 30 * 24 * time.Hour
 	case 'y':
-		return time.Duration(n) * 365 * 24 * time.Hour, nil
+		unitDur = 365 * 24 * time.Hour
 	default:
 		return 0, fmt.Errorf("invalid duration unit %q: expected m, h, d, w, M, or y", string(unit))
 	}
+	// A product past time.Duration's range (about 292 years) would wrap
+	// round to a much shorter cutoff, so it is refused.
+	if int64(n) > math.MaxInt64/int64(unitDur) {
+		return 0, fmt.Errorf("invalid duration %q: too large (use \"all\" for no limit)", s)
+	}
+	return time.Duration(n) * unitDur, nil
 }
 
 // editorCmd returns the user's preferred editor command ($VISUAL, then $EDITOR).

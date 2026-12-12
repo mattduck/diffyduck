@@ -32,19 +32,17 @@ func ReadLimitedLinesWithLimits(r io.Reader, maxLines, maxBytes int) ([]string, 
 	buf := make([]byte, 64*1024) // 64KB buffer
 	scanner.Buffer(buf, maxBytes)
 
+	// Every line the scanner returns lies within the byte cap, so all are
+	// kept: the cap ends the input, and the scanner returns what it had read.
 	for scanner.Scan() {
 		if len(lines) >= maxLines {
 			truncated = true
 			break
 		}
-
 		lines = append(lines, scanner.Text())
-
-		// Check if we hit the byte limit.
-		if limitedReader.hitLimit {
-			truncated = true
-			break
-		}
+	}
+	if limitedReader.hitLimit {
+		truncated = true
 	}
 
 	if err := scanner.Err(); err != nil {
@@ -60,6 +58,8 @@ func ReadLimitedLinesWithLimits(r io.Reader, maxLines, maxBytes int) ([]string, 
 }
 
 // limitedReader wraps an io.Reader and stops after reading maxBytes.
+// hitLimit is set once the cap is reached and the source holds more: input
+// of exactly maxBytes is not truncated.
 type limitedReader struct {
 	r         io.Reader
 	remaining int
@@ -68,7 +68,12 @@ type limitedReader struct {
 
 func (lr *limitedReader) Read(p []byte) (n int, err error) {
 	if lr.remaining <= 0 {
-		lr.hitLimit = true
+		if !lr.hitLimit {
+			var probe [1]byte
+			if pn, _ := lr.r.Read(probe[:]); pn > 0 {
+				lr.hitLimit = true
+			}
+		}
 		return 0, io.EOF
 	}
 
@@ -78,10 +83,5 @@ func (lr *limitedReader) Read(p []byte) (n int, err error) {
 
 	n, err = lr.r.Read(p)
 	lr.remaining -= n
-
-	if lr.remaining <= 0 {
-		lr.hitLimit = true
-	}
-
 	return n, err
 }
