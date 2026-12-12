@@ -560,23 +560,34 @@ func (p *parsedArgs) deriveMode() {
 	}
 }
 
-// mergeBaser is the git operation splitDiffRange needs.
-type mergeBaser interface {
+// rangeGit is the git operations splitDiffRange needs.
+type rangeGit interface {
 	MergeBase(a, b string) (string, error)
+	RevParse(ref string) (string, error)
 }
 
 // splitDiffRange turns a single range argument to diff into two refs, so the
 // content fetcher reads both sides from git rather than reading the new side
 // from the working tree: "A..B" becomes A and B, and "A...B" becomes
 // merge-base(A, B) and B, which is what git diff means by it. An empty side
-// is HEAD. It does nothing for other commands or argument shapes.
-func splitDiffRange(g mergeBaser, p *parsedArgs) error {
+// is HEAD. It does nothing for other commands or argument shapes, or for a
+// ref git resolves as a single revision (such as HEAD^{/fix..bug}), which git
+// diff would not split either.
+func splitDiffRange(g rangeGit, p *parsedArgs) error {
 	if p.cmd != "diff" || len(p.refs) != 1 || p.cached || p.unstaged || p.allMode {
 		return nil
 	}
 	left, op, right := splitRange(p.refs[0])
 	if op == "" {
 		return nil
+	}
+	if _, err := g.RevParse(p.refs[0]); err == nil {
+		return nil
+	}
+	// Each side is passed to git as its own argument, where a leading "-"
+	// would be read as an option.
+	if strings.HasPrefix(left, "-") || strings.HasPrefix(right, "-") {
+		return fmt.Errorf("%s: a side of the range starts with \"-\"", p.refs[0])
 	}
 	if left == "" {
 		left = "HEAD"
@@ -1114,6 +1125,29 @@ func run() error {
 	}
 
 	if len(commits) == 0 && len(snapshotViewCommits) == 0 {
+		// A PR loaded from the cache may have moved since: with no TUI to
+		// run the background check or take R, refetch it once and retry.
+		rArgs, refetched, err := prs.refetchIfCached(argsAsWritten)
+		if err != nil {
+			return err
+		}
+		if refetched {
+			if err := splitDiffRange(g, &rArgs); err != nil {
+				return err
+			}
+			args = rArgs
+			commits, fetchMode, fetchRef1, fetchRef2, err = fetchDiffCommits(g, args, pathspec, hasConflicts)
+			if err != nil {
+				return err
+			}
+			if args.ref1 != "" {
+				if sha, err := g.Show("--format=%H", "-s", args.ref1); err == nil {
+					baseSHA = strings.TrimSpace(sha)
+				}
+			}
+		}
+	}
+	if len(commits) == 0 && len(snapshotViewCommits) == 0 {
 		fmt.Println("No changes")
 		return nil
 	}
@@ -1632,6 +1666,15 @@ func runLogMode(cfg config.Config, args parsedArgs, prs *prSession) error {
 		return err
 	}
 	if len(commitSets) == 0 {
+		// A PR loaded from the cache may have moved since: with no TUI to
+		// run the background check or take R, refetch it once and retry.
+		rArgs, refetched, err := prs.refetchIfCached(args)
+		if err != nil {
+			return err
+		}
+		if refetched {
+			return runLogMode(cfg, rArgs, prs)
+		}
 		fmt.Println("No commits")
 		return nil
 	}

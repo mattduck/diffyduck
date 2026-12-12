@@ -231,6 +231,23 @@ func TestCheckOptions(t *testing.T) {
 	_, err = runCheck(s)
 	assert.ErrorIs(t, err, forge.ErrNotAuthenticated)
 	assert.ErrorContains(t, err, "PR #12")
+	assert.ErrorContains(t, err, "PR #13", "every PR is checked after a failure")
+
+	// One PR fails, the other has an update: the update is shown, with the
+	// failure after it.
+	checked = nil
+	s.check = func(_ forge.Spec, r *forge.Resolved) (string, error) {
+		checked = append(checked, r.PR.Number)
+		if r.PR.Number == 12 {
+			return "", forge.ErrNotAuthenticated
+		}
+		return "PR #13 has new commits: press R to load", nil
+	}
+	msg, err = runCheck(s)
+	require.NoError(t, err)
+	assert.Equal(t, []int{12, 13}, checked)
+	assert.Contains(t, msg, "PR #13 has new commits: press R to load")
+	assert.Contains(t, msg, "checking PR #12 for updates")
 }
 
 // runCheck runs the background check checkOptions installs, by applying the
@@ -261,9 +278,23 @@ func findBackgroundCheck(cmd tea.Cmd) *tui.BackgroundCheckMsg {
 	return nil
 }
 
-type fakeMergeBase struct{ mb string }
+// fakeMergeBase returns mb as every merge base, and resolves only the refs
+// in revs as single revisions.
+type fakeMergeBase struct {
+	mb   string
+	revs []string
+}
 
 func (f fakeMergeBase) MergeBase(a, b string) (string, error) { return f.mb, nil }
+
+func (f fakeMergeBase) RevParse(ref string) (string, error) {
+	for _, r := range f.revs {
+		if r == ref {
+			return "sha-of-" + ref, nil
+		}
+	}
+	return "", errors.New("not a single revision")
+}
 
 func TestSplitDiffRange(t *testing.T) {
 	cases := []struct {
@@ -279,11 +310,12 @@ func TestSplitDiffRange(t *testing.T) {
 		{[]string{"diff", "main"}, "", "main", "", ""},
 		{[]string{"diff", "main", "feature"}, "", "main", "feature", ""},
 		{[]string{"diff", "a...b"}, "", "", "", "no merge base"},
+		{[]string{"diff", "HEAD..--name-only"}, "", "", "", `starts with "-"`},
 	}
 	for _, c := range cases {
 		args, err := parseArgs(c.args)
 		require.NoError(t, err, c.args)
-		err = splitDiffRange(fakeMergeBase{c.mb}, &args)
+		err = splitDiffRange(fakeMergeBase{mb: c.mb}, &args)
 		if c.wantErr != "" {
 			assert.ErrorContains(t, err, c.wantErr, c.args)
 			continue
@@ -298,4 +330,63 @@ func TestSplitDiffRange(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, splitDiffRange(fakeMergeBase{}, &args))
 	assert.Equal(t, []string{"main..feature"}, args.refs)
+
+	// A single revision that contains ".." (a commit-message search) is
+	// not split, as git diff would not split it.
+	args, err = parseArgs([]string{"diff", "HEAD^{/fix..bug}"})
+	require.NoError(t, err)
+	require.NoError(t, splitDiffRange(fakeMergeBase{revs: []string{"HEAD^{/fix..bug}"}}, &args))
+	assert.Equal(t, []string{"HEAD^{/fix..bug}"}, args.refs)
+}
+
+func TestExpandPRRefsBareAfterPrColonStillChecked(t *testing.T) {
+	// pr: and bare pr name the same PR, but bare pr must reach the
+	// resolver itself, which refuses it when pr is also a git ref.
+	f := &fakeResolver{}
+	_, _, err := expandPRRefs("diff", []string{"pr:", "pr"}, f.resolve)
+	require.NoError(t, err)
+	require.Len(t, f.calls, 2)
+	assert.Equal(t, "pr", f.calls[1].Raw)
+
+	f = &fakeResolver{}
+	_, _, err = expandPRRefs("diff", []string{"pr:12", "pr:12"}, f.resolve)
+	require.NoError(t, err)
+	assert.Len(t, f.calls, 1, "a repeated spec is still resolved once")
+}
+
+func TestPRSessionRefetchIfCached(t *testing.T) {
+	args, err := parseArgs([]string{"log", "pr:12"})
+	require.NoError(t, err)
+	f := &fakeResolver{}
+
+	// Nothing came from the cache: nothing to refetch.
+	s := &prSession{orig: args.refs, resolve: f.resolve}
+	_, ok, err := s.refetchIfCached(args)
+	require.NoError(t, err)
+	assert.False(t, ok)
+	assert.Empty(t, f.calls)
+
+	var nilSession *prSession
+	_, ok, err = nilSession.refetchIfCached(args)
+	require.NoError(t, err)
+	assert.False(t, ok)
+
+	r12, _ := (&fakeResolver{}).resolve(forge.Spec{Number: 12})
+	s.cached = []cachedPR{{forge.Spec{Number: 12}, r12}}
+	got, ok, err := s.refetchIfCached(args)
+	require.NoError(t, err)
+	assert.True(t, ok)
+	assert.Equal(t, []string{"mb12..head12"}, got.refs)
+	assert.Len(t, f.calls, 1, "refetched through the session's resolver")
+
+	// Once only: the session no longer holds cached PRs.
+	_, ok, err = s.refetchIfCached(args)
+	require.NoError(t, err)
+	assert.False(t, ok)
+	assert.Len(t, f.calls, 1)
+
+	s.cached = []cachedPR{{forge.Spec{Number: 12}, r12}}
+	s.resolve = (&fakeResolver{err: forge.ErrNoPR}).resolve
+	_, _, err = s.refetchIfCached(args)
+	assert.ErrorIs(t, err, forge.ErrNoPR)
 }

@@ -116,7 +116,9 @@ func expandPRRefs(cmd string, refs []string, resolve prResolver) ([]string, []*f
 		if err != nil {
 			return nil, true, err
 		}
-		key := fmt.Sprintf("%t|%s|%d", spec.Current, spec.URLRepo, spec.Number)
+		// Bare pr is keyed apart from pr:, so it always reaches the check
+		// that refuses it when pr is also a git ref.
+		key := fmt.Sprintf("%t|%t|%s|%d", spec.Current, spec.Raw == forge.BareSpec, spec.URLRepo, spec.Number)
 		r, seen := cache[key]
 		if !seen {
 			r, err = resolve(spec)
@@ -260,18 +262,55 @@ func (s *prSession) checkOptions() []tui.Option {
 	cached := append([]cachedPR(nil), s.cached...)
 	check := s.check
 	return []tui.Option{tui.WithBackgroundCheck(func() (string, error) {
+		// Every PR is checked even when one fails, so one failure cannot
+		// hide another PR's update.
 		var msgs []string
+		var errs []error
 		for _, c := range cached {
 			msg, err := check(c.spec, c.res)
 			if err != nil {
-				return "", fmt.Errorf("checking PR #%d for updates: %w", c.res.PR.Number, err)
+				errs = append(errs, fmt.Errorf("checking PR #%d for updates: %w", c.res.PR.Number, err))
+				continue
 			}
 			if msg != "" {
 				msgs = append(msgs, msg)
 			}
 		}
-		return strings.Join(msgs, "; "), nil
+		if len(errs) == 0 {
+			return strings.Join(msgs, "; "), nil
+		}
+		if len(msgs) > 0 {
+			// An update is what the user can act on: show it, with the
+			// failures after it, rather than only the error.
+			for _, err := range errs {
+				msgs = append(msgs, err.Error())
+			}
+			return strings.Join(msgs, "; "), nil
+		}
+		err := errs[0]
+		for _, e := range errs[1:] {
+			err = fmt.Errorf("%w; %w", err, e)
+		}
+		return "", err
 	})}
+}
+
+// refetchIfCached refetches the PRs, from args as written, when the first
+// load took any of them from the cache. It is for a view that came up empty:
+// dfd then exits without starting the TUI, so neither the background check
+// nor R would ever notice a newer version, and a stale "No changes" would
+// persist. ok is false when nothing came from the cache. Afterwards the
+// session holds no cached PRs, so a second call does nothing.
+func (s *prSession) refetchIfCached(args parsedArgs) (parsedArgs, bool, error) {
+	if s == nil || len(s.cached) == 0 {
+		return args, false, nil
+	}
+	s.cached = nil
+	out, err := s.reload(args)
+	if err != nil {
+		return args, false, err
+	}
+	return out, true, nil
 }
 
 // startPRSession resolves any PR specs in args.refs, from the local cache
