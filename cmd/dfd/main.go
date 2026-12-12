@@ -1154,6 +1154,9 @@ func run() error {
 		}
 	}
 	if len(commits) == 0 && len(snapshotViewCommits) == 0 {
+		if snapshotWarning != "" {
+			fmt.Fprintln(os.Stderr, snapshotWarning)
+		}
 		fmt.Println("No changes")
 		return nil
 	}

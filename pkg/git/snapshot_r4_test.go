@@ -58,10 +58,29 @@ func TestRealGit_DeleteSnapshotRefs_SymbolicRefKeepsBranch(t *testing.T) {
 
 	require.NoError(t, g.DeleteSnapshotRefs("x", base))
 	runGit(t, dir, "rev-parse", "--verify", "refs/heads/topic")
+	assert.Empty(t, strings.TrimSpace(runGit(t, dir, "for-each-ref", "refs/dfd/snapshots/")), "single delete removes the snapshot ref")
 
 	runGit(t, dir, "symbolic-ref", "refs/dfd/snapshots/x/"+base, "refs/heads/topic")
 	require.NoError(t, g.DeleteSnapshotRefs("", ""))
 	runGit(t, dir, "rev-parse", "--verify", "refs/heads/topic")
+	assert.Empty(t, strings.TrimSpace(runGit(t, dir, "for-each-ref", "refs/dfd/snapshots/")), "bulk delete removes the snapshot ref")
+}
+
+// Expiry reads branch names with non-ASCII spaces intact.
+func TestRealGit_ExpireSnapshotRefs_UnicodeSpaceInBranch(t *testing.T) {
+	g, dir, base := newSnapshotTestRepo(t)
+	old := strings.TrimSpace(runGitWithEnv(t, dir, []string{
+		"GIT_AUTHOR_NAME=Test", "GIT_AUTHOR_EMAIL=test@test.com",
+		"GIT_COMMITTER_NAME=Test", "GIT_COMMITTER_EMAIL=test@test.com",
+		"GIT_COMMITTER_DATE=2000-01-01T00:00:00Z",
+	}, "commit-tree", base+"^{tree}", "-p", base, "-m", "dfd: old"))
+	ref := "refs/dfd/snapshots/release\u00a0candidate/" + base
+	runGit(t, dir, "update-ref", ref, old)
+
+	expired, err := g.expiredSnapshotRefs(time.Now().AddDate(0, 0, -14))
+	require.NoError(t, err)
+	require.Len(t, expired, 1)
+	assert.Equal(t, ref, expired[0].ref)
 }
 
 // Two sessions that both chose tip P as parent: the second update must fail
@@ -141,4 +160,23 @@ func TestRealGit_ListSnapshotRefs_ReadFailureIsError(t *testing.T) {
 	refs, err := g.ListSnapshotRefs("main", strings.Repeat("a", 40))
 	assert.Error(t, err)
 	assert.Nil(t, refs)
+}
+
+// A ref deleted since the caller read it (startup expiry) is reported as
+// moved, so the TUI can tell it from a real failure.
+func TestRealGit_UpdateSnapshotRef_DeletedRefIsMoved(t *testing.T) {
+	g, _, base := newSnapshotTestRepo(t)
+	p, err := g.CreateSnapshot(base, "dfd: p")
+	require.NoError(t, err)
+	require.NoError(t, g.UpdateSnapshotRef("main", base, p, ""))
+	require.NoError(t, g.DeleteSnapshotRefs("main", base))
+
+	c, err := g.CreateSnapshot(p, "dfd: c")
+	require.NoError(t, err)
+	require.ErrorIs(t, g.UpdateSnapshotRef("main", base, c, p), ErrSnapshotRefMoved)
+
+	tip, err := g.SnapshotRefTip("main", base)
+	require.NoError(t, err)
+	assert.Equal(t, "", tip)
+	require.NoError(t, g.UpdateSnapshotRef("main", base, c, tip))
 }

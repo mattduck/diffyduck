@@ -2810,11 +2810,22 @@ func (m *Model) loadCommitDiff(commitIdx int) {
 // another session moved the ref since prevRef was read; any failure is shown
 // in the status bar as an error. The snapshot stays in memory either way.
 // Reports whether the write failed.
+//
+// A ref that moved without another session is written anyway: one that now
+// holds a snapshot this session took (the startup snapshot and S both chose
+// the same parent) or that no longer exists (startup expiry deleted a stale
+// tip after this session read it). Neither holds a chain this session
+// would drop.
 func (m *Model) persistSnapshot(sha, prevRef string) bool {
 	if !m.autoSnapshots || m.git == nil || m.baseSHA == "" {
 		return false
 	}
 	err := m.git.UpdateSnapshotRef(m.branch, m.baseSHA, sha, prevRef)
+	if errors.Is(err, git.ErrSnapshotRefMoved) {
+		if tip, tipErr := m.git.SnapshotRefTip(m.branch, m.baseSHA); tipErr == nil && m.ownsSnapshotRefTip(tip, sha) {
+			err = m.git.UpdateSnapshotRef(m.branch, m.baseSHA, sha, tip)
+		}
+	}
 	if err == nil {
 		return false
 	}
@@ -2828,6 +2839,24 @@ func (m *Model) persistSnapshot(sha, prevRef string) bool {
 	m.statusError = m.statusMessage
 	m.statusMessageTime = now
 	return true
+}
+
+// ownsSnapshotRefTip reports whether the snapshot ref holding tip may be
+// moved to sha without dropping a chain this session hasn't seen: the ref is
+// gone, or it holds another snapshot from this session.
+func (m *Model) ownsSnapshotRefTip(tip, sha string) bool {
+	if tip == "" {
+		return true
+	}
+	if tip == sha {
+		return false
+	}
+	for _, s := range m.snapshots {
+		if s == tip {
+			return true
+		}
+	}
+	return false
 }
 
 // handleSnapshot handles the S key to create a snapshot.

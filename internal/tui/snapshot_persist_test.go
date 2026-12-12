@@ -130,3 +130,33 @@ func TestFetchSnapshotFilesContent_BoundsConcurrency(t *testing.T) {
 	require.Len(t, msg.Contents, len(files))
 	assert.LessOrEqual(t, g2.max, maxContentFetches)
 }
+
+// A ref moved by this session itself (the startup snapshot and S both chose
+// the same parent), or deleted by startup expiry, is written anyway; a ref
+// holding a snapshot this session never took is not.
+func TestPersistSnapshot_RetriesWhenRefMovedWithoutAnotherSession(t *testing.T) {
+	moved := fmt.Errorf("%w: x", git.ErrSnapshotRefMoved)
+	for name, tc := range map[string]struct {
+		tip      string
+		wantSave bool
+	}{
+		"own sibling":   {tip: "sib", wantSave: true},
+		"ref deleted":   {tip: "", wantSave: true},
+		"other session": {tip: "foreign", wantSave: false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			mock := &git.MockGit{UpdateSnapshotRefErrs: []error{moved}, SnapshotRefTipVal: tc.tip}
+			m := newSnapshotPersistModel(mock, []string{"p", "sib"})
+			nm, _ := m.Update(SnapshotCreatedSilentMsg{SHA: "s2", PrevRef: "p"})
+			m = nm.(Model)
+			if tc.wantSave {
+				require.Len(t, mock.SnapshotRefUpdates, 2)
+				assert.Equal(t, tc.tip, mock.SnapshotRefUpdates[1].OldSHA)
+				assert.Empty(t, m.statusError)
+			} else {
+				assert.Len(t, mock.SnapshotRefUpdates, 1)
+				assert.Contains(t, m.statusError, "another dfd session")
+			}
+		})
+	}
+}

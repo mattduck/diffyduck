@@ -127,6 +127,10 @@ type Git interface {
 	// with no error; failing to read the ref is an error.
 	ListSnapshotRefs(branch, baseSHA string) ([]SnapshotInfo, error)
 
+	// SnapshotRefTip returns the object refs/dfd/snapshots/<branch>/<baseSHA>
+	// points at, or "" with no error when the ref doesn't exist.
+	SnapshotRefTip(branch, baseSHA string) (string, error)
+
 	// DeleteSnapshotRefs deletes snapshot refs under refs/dfd/snapshots/.
 	// If branch and baseSHA are non-empty, only deletes that ref; otherwise deletes all.
 	DeleteSnapshotRefs(branch, baseSHA string) error

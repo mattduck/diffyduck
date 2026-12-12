@@ -1072,10 +1072,19 @@ func (g *RealGit) UpdateSnapshotRef(branch, baseSHA, sha, oldSHA string) error {
 		return nil
 	}
 	msg := strings.TrimSpace(string(out))
-	if isRefConflict(msg) {
+	// An expected ref that is gone counts as moved too: git 2.44 reports it
+	// as "unable to resolve reference", later versions as "reference is
+	// missing but expected".
+	if isRefConflict(msg) || (oldSHA != "" && strings.Contains(msg, "unable to resolve reference")) {
 		return fmt.Errorf("%w: %s", ErrSnapshotRefMoved, msg)
 	}
 	return fmt.Errorf("git update-ref %s: %s", refName, msg)
+}
+
+// SnapshotRefTip returns the object the snapshot ref for branch and baseSHA
+// points at, or "" with a nil error when the ref doesn't exist.
+func (g *RealGit) SnapshotRefTip(branch, baseSHA string) (string, error) {
+	return g.snapshotRefTip(snapshotRefName(branch, baseSHA))
 }
 
 // snapshotRefTip returns the object refName points at, or "" with a nil
@@ -1253,7 +1262,9 @@ func (g *RealGit) expiredSnapshotRefs(cutoff time.Time) ([]refTip, error) {
 
 	var expired []refTip
 	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
-		fields := strings.Fields(line)
+		// Split on ASCII space only: neither field before the date can hold
+		// one, while a branch name can hold other Unicode spaces.
+		fields := strings.Split(line, " ")
 		if len(fields) != 3 {
 			continue
 		}

@@ -38,8 +38,10 @@ type MockGit struct {
 	MergeConflictFilesVal []string          // return value for MergeConflictFiles
 
 	// Snapshot ref mock data
-	SnapshotRefUpdates   []SnapshotRefUpdate // calls to UpdateSnapshotRef, in order
-	UpdateSnapshotRefErr error               // error for UpdateSnapshotRef
+	SnapshotRefUpdates    []SnapshotRefUpdate // calls to UpdateSnapshotRef, in order
+	UpdateSnapshotRefErr  error               // error for UpdateSnapshotRef
+	UpdateSnapshotRefErrs []error             // errors for successive calls, used before UpdateSnapshotRefErr
+	SnapshotRefTipVal     string              // return value for SnapshotRefTip
 }
 
 // SnapshotRefUpdate records one MockGit.UpdateSnapshotRef call.
@@ -189,7 +191,17 @@ func (m *MockGit) CurrentBranch() (string, error) {
 // mock doesn't persist refs).
 func (m *MockGit) UpdateSnapshotRef(branch, baseSHA, sha, oldSHA string) error {
 	m.SnapshotRefUpdates = append(m.SnapshotRefUpdates, SnapshotRefUpdate{branch, baseSHA, sha, oldSHA})
+	if len(m.UpdateSnapshotRefErrs) > 0 {
+		err := m.UpdateSnapshotRefErrs[0]
+		m.UpdateSnapshotRefErrs = m.UpdateSnapshotRefErrs[1:]
+		return err
+	}
 	return m.UpdateSnapshotRefErr
+}
+
+// SnapshotRefTip returns SnapshotRefTipVal.
+func (m *MockGit) SnapshotRefTip(branch, baseSHA string) (string, error) {
+	return m.SnapshotRefTipVal, nil
 }
 
 // ListSnapshotRefs returns an empty list (mock doesn't persist refs).
