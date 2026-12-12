@@ -114,13 +114,17 @@ type Git interface {
 	// Returns "HEAD" if in detached HEAD state.
 	CurrentBranch() (string, error)
 
-	// UpdateSnapshotRef updates refs/dfd/snapshots/<branch>/<baseSHA> to point to sha.
-	// Uses a single ref per branch+base, with history traversed via parent chain.
-	UpdateSnapshotRef(branch, baseSHA, sha string) error
+	// UpdateSnapshotRef moves refs/dfd/snapshots/<branch>/<baseSHA> from
+	// oldSHA ("" = the ref must not exist) to sha. Uses a single ref per
+	// branch+base, with history traversed via parent chain. If the ref holds
+	// anything but oldSHA it is left alone and the error wraps
+	// ErrSnapshotRefMoved.
+	UpdateSnapshotRef(branch, baseSHA, sha, oldSHA string) error
 
 	// ListSnapshotRefs returns snapshot info for all snapshots for a branch and base SHA.
 	// Traverses the parent chain from refs/dfd/snapshots/<branch>/<baseSHA> via git log.
-	// Returns oldest first (chronological order).
+	// Returns oldest first (chronological order). A missing ref gives nil
+	// with no error; failing to read the ref is an error.
 	ListSnapshotRefs(branch, baseSHA string) ([]SnapshotInfo, error)
 
 	// DeleteSnapshotRefs deletes snapshot refs under refs/dfd/snapshots/.

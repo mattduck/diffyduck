@@ -925,7 +925,7 @@ func TestMockGit_SnapshotRefs(t *testing.T) {
 	assert.Equal(t, "main", branch)
 
 	// UpdateSnapshotRef is a no-op
-	err = mock.UpdateSnapshotRef("main", "base-sha", "abc123")
+	err = mock.UpdateSnapshotRef("main", "base-sha", "abc123", "")
 	require.NoError(t, err)
 
 	// ListSnapshotRefs returns empty
@@ -1027,7 +1027,7 @@ func TestRealGit_SnapshotRefs_Integration(t *testing.T) {
 	require.NoError(t, err)
 
 	// Update the snapshot ref to point to snapshot1
-	err = g.UpdateSnapshotRef(branch, baseSHA, snapshot1)
+	err = g.UpdateSnapshotRef(branch, baseSHA, snapshot1, "")
 	require.NoError(t, err)
 
 	// Verify ref was created and lists the snapshot
@@ -1042,7 +1042,7 @@ func TestRealGit_SnapshotRefs_Integration(t *testing.T) {
 	require.NoError(t, err)
 
 	// Update ref to point to latest
-	err = g.UpdateSnapshotRef(branch, baseSHA, snapshot2)
+	err = g.UpdateSnapshotRef(branch, baseSHA, snapshot2, snapshot1)
 	require.NoError(t, err)
 
 	// Should now list both snapshots (oldest first)
@@ -1089,7 +1089,7 @@ func TestRealGit_ListSnapshotRefs_SubjectAndDate(t *testing.T) {
 	require.NoError(t, err)
 	require.NotEmpty(t, sha)
 
-	err = g.UpdateSnapshotRef("test-branch", baseSHA, sha)
+	err = g.UpdateSnapshotRef("test-branch", baseSHA, sha, "")
 	require.NoError(t, err)
 
 	refs, err := g.ListSnapshotRefs("test-branch", baseSHA)
@@ -1132,7 +1132,7 @@ func TestRealGit_ListSnapshotRefs_EmptyMessage(t *testing.T) {
 	require.NoError(t, err)
 	require.NotEmpty(t, sha)
 
-	err = g.UpdateSnapshotRef("test-branch", baseSHA, sha)
+	err = g.UpdateSnapshotRef("test-branch", baseSHA, sha, "")
 	require.NoError(t, err)
 
 	refs, err := g.ListSnapshotRefs("test-branch", baseSHA)
@@ -1175,7 +1175,11 @@ func TestRealGit_ListSnapshotRefs_MultipleWithDistinctSubjects(t *testing.T) {
 	for _, msg := range messages {
 		sha, err := g.CreateSnapshot(parentSHA, msg)
 		require.NoError(t, err)
-		err = g.UpdateSnapshotRef("test-branch", baseSHA, sha)
+		prev := ""
+		if parentSHA != baseSHA {
+			prev = parentSHA
+		}
+		err = g.UpdateSnapshotRef("test-branch", baseSHA, sha, prev)
 		require.NoError(t, err)
 		parentSHA = sha
 	}
@@ -1475,13 +1479,13 @@ func TestRealGit_SnapshotRefs_BranchIsolation(t *testing.T) {
 	// Create snapshot on branch-a
 	snap1, err := g.CreateSnapshot(baseSHA, "snapshot on branch-a")
 	require.NoError(t, err)
-	err = g.UpdateSnapshotRef("branch-a", baseSHA, snap1)
+	err = g.UpdateSnapshotRef("branch-a", baseSHA, snap1, "")
 	require.NoError(t, err)
 
 	// Create snapshot on branch-b (same baseSHA)
 	snap2, err := g.CreateSnapshot(baseSHA, "snapshot on branch-b")
 	require.NoError(t, err)
-	err = g.UpdateSnapshotRef("branch-b", baseSHA, snap2)
+	err = g.UpdateSnapshotRef("branch-b", baseSHA, snap2, "")
 	require.NoError(t, err)
 
 	// branch-a should only see its snapshot

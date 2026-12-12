@@ -752,6 +752,16 @@ func WithBackgroundCheck(fn func() (string, error)) Option {
 	}
 }
 
+// WithStatusError opens the TUI with msg shown in the status bar as an error,
+// for a problem found before the TUI started.
+func WithStatusError(msg string) Option {
+	return func(m *Model) {
+		m.statusMessage = msg
+		m.statusError = msg
+		m.statusMessageTime = time.Now()
+	}
+}
+
 // WithPersistedSnapshots sets the initial snapshots loaded from persistence.
 // This is used with continue mode to resume from a previous session.
 func WithPersistedSnapshots(snapshots []string) Option {
@@ -1043,10 +1053,13 @@ func (m Model) createSnapshot() tea.Cmd {
 	gitClient := m.git
 	baseSHA := m.baseSHA
 
-	// Parent is last snapshot if any exist, otherwise baseSHA
+	// Parent is last snapshot if any exist, otherwise baseSHA. The snapshot
+	// ref is expected to hold that last snapshot, or not to exist yet.
 	parentSHA := baseSHA
+	prevRef := ""
 	if len(m.snapshots) > 0 {
 		parentSHA = m.snapshots[len(m.snapshots)-1]
+		prevRef = parentSHA
 	}
 
 	// Format commit message: "dfd: <sha> @ <datetime>"
@@ -1059,7 +1072,7 @@ func (m Model) createSnapshot() tea.Cmd {
 
 	return func() tea.Msg {
 		sha, err := gitClient.CreateSnapshot(parentSHA, message)
-		return SnapshotCreatedMsg{SHA: sha, Subject: message, Date: dateStr, Err: err}
+		return SnapshotCreatedMsg{SHA: sha, PrevRef: prevRef, Subject: message, Date: dateStr, Err: err}
 	}
 }
 
@@ -3333,7 +3346,7 @@ func (m *Model) buildSnapshotHistoryCmd() tea.Cmd {
 			if err == nil && wtDiff != "" {
 				if wtParsed, err := diff.Parse(wtDiff); err == nil && len(wtParsed.Files) > 0 {
 					wtFiles, _ := sidebyside.TransformDiff(wtParsed)
-					wtFiles = filterUntrackedFiles(wtFiles, untrackedSet)
+					wtFiles = FilterUntrackedFiles(wtFiles, untrackedSet)
 					if len(wtFiles) > 0 {
 						wtCommit := sidebyside.CommitSet{
 							Info:           sidebyside.CommitInfo{Subject: "Working tree changes"},
@@ -3379,7 +3392,7 @@ func (m *Model) buildSnapshotHistoryCmd() tea.Cmd {
 				snapshotShort = snapshotShort[:7]
 			}
 			histFiles, _ := sidebyside.TransformDiff(histParsed)
-			histFiles = filterUntrackedFiles(histFiles, untrackedSet)
+			histFiles = FilterUntrackedFiles(histFiles, untrackedSet)
 			histCommit := sidebyside.CommitSet{
 				Info: sidebyside.CommitInfo{
 					SHA: snapshotShort, Date: info.Date, Subject: info.Subject,
@@ -3412,7 +3425,7 @@ func (m *Model) buildSnapshotHistoryCmd() tea.Cmd {
 					snapshotShort = snapshotShort[:7]
 				}
 				histFiles, _ := sidebyside.TransformDiff(histParsed)
-				histFiles = filterUntrackedFiles(histFiles, untrackedSet)
+				histFiles = FilterUntrackedFiles(histFiles, untrackedSet)
 				histCommit := sidebyside.CommitSet{
 					Info: sidebyside.CommitInfo{
 						SHA: snapshotShort, Date: firstInfo.Date, Subject: firstInfo.Subject,
@@ -3443,10 +3456,11 @@ func (m *Model) buildSnapshotHistoryCmd() tea.Cmd {
 	}
 }
 
-// filterUntrackedFiles removes files from the list whose paths match
+// FilterUntrackedFiles removes files from the list whose paths match
 // currently-untracked files. Returns the original slice unchanged if
-// untrackedSet is nil (allMode=true).
-func filterUntrackedFiles(files []sidebyside.FilePair, untrackedSet map[string]bool) []sidebyside.FilePair {
+// untrackedSet is nil (allMode=true). Startup's snapshot history uses it too,
+// so both build the timeline the same way.
+func FilterUntrackedFiles(files []sidebyside.FilePair, untrackedSet map[string]bool) []sidebyside.FilePair {
 	if len(untrackedSet) == 0 {
 		return files
 	}

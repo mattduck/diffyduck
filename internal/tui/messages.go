@@ -129,6 +129,7 @@ type BackgroundCheckMsg struct {
 // SnapshotCreatedMsg is sent when a snapshot has been created.
 type SnapshotCreatedMsg struct {
 	SHA     string // commit SHA of the snapshot
+	PrevRef string // the snapshot ref's value when the snapshot was taken ("" = no ref yet)
 	Subject string // commit message (for display)
 	Date    string // formatted date (for display)
 	Err     error  // error if snapshot creation failed
@@ -138,12 +139,14 @@ type SnapshotCreatedMsg struct {
 type SnapshotDiffReadyMsg struct {
 	CommitSet   sidebyside.CommitSet // the diff as a commit set (with "Diff N" subject)
 	SnapshotSHA string               // full SHA of the new snapshot (for storing in snapshots list)
+	PrevRef     string               // the snapshot ref's value when the snapshot was taken
 	Err         error                // error if diff failed
 }
 
 // SnapshotCreatedSilentMsg is sent when a snapshot was taken silently (not in snapshot view).
 type SnapshotCreatedSilentMsg struct {
 	SHA     string // commit SHA of the snapshot
+	PrevRef string // the snapshot ref's value when the snapshot was taken ("" = no ref yet)
 	Subject string // commit message
 	Date    string // formatted date
 	Err     error

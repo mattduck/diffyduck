@@ -2,11 +2,13 @@ package git
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -922,10 +924,16 @@ func prependContextFlag(args []string) []string {
 // If parentSHA is non-empty, the commit will have that as its parent, forming a chain.
 // The message is used as the commit message.
 func (g *RealGit) CreateSnapshot(parentSHA string, message string) (string, error) {
-	// Create a temporary index file
-	tmpDir := os.TempDir()
-	tmpIndex := filepath.Join(tmpDir, fmt.Sprintf("dfd-snapshot-%d", os.Getpid()))
-	defer os.Remove(tmpIndex)
+	// A private directory per call holds the temporary index and its lock:
+	// one TUI can take two snapshots at once (S batches the history build's
+	// temporary snapshot with the new one), so a per-process name would let
+	// them share an index and remove it from under each other.
+	tmpDir, err := os.MkdirTemp("", "dfd-snapshot-")
+	if err != nil {
+		return "", fmt.Errorf("temp index dir: %w", err)
+	}
+	defer os.RemoveAll(tmpDir)
+	tmpIndex := filepath.Join(tmpDir, "index")
 
 	// Copy the current index to the temp file so we start from the current staged state
 	// First, get the git dir to find the real index
@@ -1045,15 +1053,52 @@ func (g *RealGit) CurrentBranch() (string, error) {
 	return strings.TrimSpace(string(out)), nil
 }
 
-// UpdateSnapshotRef updates refs/dfd/snapshots/<branch>/<baseSHA> to point to sha.
-func (g *RealGit) UpdateSnapshotRef(branch, baseSHA, sha string) error {
-	refName := snapshotRefName(branch, baseSHA)
-	cmd := g.command("update-ref", refName, sha)
+// ErrSnapshotRefMoved is returned by UpdateSnapshotRef when the snapshot ref
+// no longer holds the value the caller expected: another dfd session saved a
+// snapshot for the same branch and base since this one last read the ref.
+var ErrSnapshotRefMoved = errors.New("snapshot ref was moved by another session")
 
-	if out, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("git update-ref %s: %s", refName, strings.TrimSpace(string(out)))
+// UpdateSnapshotRef moves refs/dfd/snapshots/<branch>/<baseSHA> from oldSHA
+// to sha. oldSHA "" means the ref must not exist yet. When the ref holds
+// anything else the ref is left alone and the error wraps
+// ErrSnapshotRefMoved, so two sessions can't silently drop each other's
+// chain. The ref itself is updated even if it is symbolic (--no-deref), so a
+// symbolic ref under refs/dfd/snapshots can never move the ref it points at.
+func (g *RealGit) UpdateSnapshotRef(branch, baseSHA, sha, oldSHA string) error {
+	refName := snapshotRefName(branch, baseSHA)
+	cmd := g.command("update-ref", "--no-deref", refName, sha, oldSHA)
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		return nil
 	}
-	return nil
+	msg := strings.TrimSpace(string(out))
+	if isRefConflict(msg) {
+		return fmt.Errorf("%w: %s", ErrSnapshotRefMoved, msg)
+	}
+	return fmt.Errorf("git update-ref %s: %s", refName, msg)
+}
+
+// snapshotRefTip returns the object refName points at, or "" with a nil
+// error when the ref doesn't exist. for-each-ref exits 0 with no output for
+// a missing ref, so any failure is a real one (a killed or broken git), never
+// taken for an empty history.
+func (g *RealGit) snapshotRefTip(refName string) (string, error) {
+	cmd := g.command("for-each-ref", "--format=%(refname) %(objectname)", refName)
+	out, err := cmd.Output()
+	if err != nil {
+		stderr := ""
+		if exitErr, ok := err.(*exec.ExitError); ok {
+			stderr = strings.TrimSpace(string(exitErr.Stderr))
+		}
+		return "", &GitError{Command: "git for-each-ref " + refName, Stderr: stderr}
+	}
+	for _, line := range strings.Split(string(out), "\n") {
+		name, oid, ok := strings.Cut(line, " ")
+		if ok && name == refName {
+			return oid, nil
+		}
+	}
+	return "", nil
 }
 
 // ListSnapshotRefs returns snapshot info for all snapshots for a branch and base SHA.
@@ -1062,17 +1107,20 @@ func (g *RealGit) UpdateSnapshotRef(branch, baseSHA, sha string) error {
 func (g *RealGit) ListSnapshotRefs(branch, baseSHA string) ([]SnapshotInfo, error) {
 	refName := snapshotRefName(branch, baseSHA)
 
-	// Check if the ref exists first
-	checkCmd := g.command("rev-parse", "--verify", refName)
-	if err := checkCmd.Run(); err != nil {
-		// Ref doesn't exist - no snapshots
+	// A missing ref is an empty history; failing to read it is an error, so
+	// a caller never starts a new chain over one it couldn't see.
+	tip, err := g.snapshotRefTip(refName)
+	if err != nil {
+		return nil, err
+	}
+	if tip == "" {
 		return nil, nil
 	}
 
 	// Use git log to traverse parent chain, stopping at baseSHA
 	// --ancestry-path ensures we only follow the direct line
 	// Format: SHA<NUL>subject<NUL>date, one record per line
-	cmd := g.command("log", "--format=%H%x00%s%x00%ci", "--ancestry-path", baseSHA+".."+refName)
+	cmd := g.command("log", "--format=%H%x00%s%x00%ci", "--ancestry-path", baseSHA+".."+tip)
 
 	out, err := cmd.Output()
 	if err != nil {
@@ -1122,11 +1170,12 @@ func (g *RealGit) ListSnapshotRefs(branch, baseSHA string) ([]SnapshotInfo, erro
 
 // DeleteSnapshotRefs deletes snapshot refs under refs/dfd/snapshots/.
 // If branch and baseSHA are non-empty, only deletes that specific ref; otherwise deletes all.
+// A symbolic ref is deleted itself (--no-deref), never the ref it points at.
 func (g *RealGit) DeleteSnapshotRefs(branch, baseSHA string) error {
 	if branch != "" && baseSHA != "" {
 		// Delete single ref for this branch+base
 		refName := snapshotRefName(branch, baseSHA)
-		cmd := g.command("update-ref", "-d", refName)
+		cmd := g.command("update-ref", "--no-deref", "-d", refName)
 		// Ignore error if ref doesn't exist
 		_ = cmd.Run()
 		return nil
@@ -1157,7 +1206,7 @@ func (g *RealGit) DeleteSnapshotRefs(branch, baseSHA string) error {
 		if ref == "" {
 			continue
 		}
-		delCmd := g.command("update-ref", "-d", ref)
+		delCmd := g.command("update-ref", "--no-deref", "-d", ref)
 		if out, err := delCmd.CombinedOutput(); err != nil {
 			return fmt.Errorf("git update-ref -d %s: %s", ref, strings.TrimSpace(string(out)))
 		}
@@ -1167,62 +1216,70 @@ func (g *RealGit) DeleteSnapshotRefs(branch, baseSHA string) error {
 }
 
 // ExpireOldSnapshotRefs deletes snapshot refs older than maxAgeDays.
-// Returns the number of deleted refs.
+// Returns the number of deleted refs. Each ref is deleted only if it still
+// points where it did when it was judged old, so a snapshot another session
+// saved since survives; a symbolic ref is deleted itself, never its target.
 func (g *RealGit) ExpireOldSnapshotRefs(maxAgeDays int) (int, error) {
-	// Get refs with commit dates using for-each-ref
+	expired, err := g.expiredSnapshotRefs(time.Now().AddDate(0, 0, -maxAgeDays))
+	if err != nil {
+		return 0, err
+	}
+	return g.deleteRefTips(expired), nil
+}
+
+// refTip is a ref and the object it pointed at when it was read.
+type refTip struct {
+	ref string
+	oid string
+}
+
+// expiredSnapshotRefs returns the snapshot refs whose tip was committed
+// before cutoff, with the tip each pointed at.
+func (g *RealGit) expiredSnapshotRefs(cutoff time.Time) ([]refTip, error) {
 	cmd := g.command("for-each-ref",
-		"--format=%(refname):%(committerdate:unix)",
+		"--format=%(refname) %(objectname) %(committerdate:unix)",
 		snapshotRefPrefix)
 
 	out, err := cmd.Output()
 	if err != nil {
 		if exitErr, ok := err.(*exec.ExitError); ok {
-			return 0, &GitError{
+			return nil, &GitError{
 				Command: "git for-each-ref",
 				Stderr:  strings.TrimSpace(string(exitErr.Stderr)),
 			}
 		}
-		return 0, err
+		return nil, err
 	}
 
-	output := strings.TrimSpace(string(out))
-	if output == "" {
-		return 0, nil // no refs to expire
-	}
-
-	// Calculate cutoff time
-	cutoff := time.Now().AddDate(0, 0, -maxAgeDays).Unix()
-
-	// Parse output and collect refs to delete
-	var refsToDelete []string
-	lines := strings.Split(output, "\n")
-
-	for _, line := range lines {
-		parts := strings.SplitN(line, ":", 2)
-		if len(parts) != 2 {
+	var expired []refTip
+	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) != 3 {
 			continue
 		}
-		refName := parts[0]
-		var timestamp int64
-		if _, err := fmt.Sscanf(parts[1], "%d", &timestamp); err != nil {
+		timestamp, err := strconv.ParseInt(fields[2], 10, 64)
+		if err != nil {
 			continue
 		}
-
-		if timestamp < cutoff {
-			refsToDelete = append(refsToDelete, refName)
+		if timestamp < cutoff.Unix() {
+			expired = append(expired, refTip{ref: fields[0], oid: fields[1]})
 		}
 	}
+	return expired, nil
+}
 
-	// Delete old refs
+// deleteRefTips deletes each ref only if it still points at its recorded
+// object, and never through a symbolic ref. Returns how many were deleted;
+// a ref that moved since it was read is kept.
+func (g *RealGit) deleteRefTips(tips []refTip) int {
 	deleted := 0
-	for _, ref := range refsToDelete {
-		cmd := g.command("update-ref", "-d", ref)
+	for _, t := range tips {
+		cmd := g.command("update-ref", "--no-deref", "-d", t.ref, t.oid)
 		if _, err := cmd.CombinedOutput(); err == nil {
 			deleted++
 		}
 	}
-
-	return deleted, nil
+	return deleted
 }
 
 // LocalBranches returns all local branches with tip commit metadata.

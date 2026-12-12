@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"sort"
@@ -9,6 +10,7 @@ import (
 	"github.com/charmbracelet/bubbles/spinner"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/mattduck/diffyduck/pkg/diff"
+	"github.com/mattduck/diffyduck/pkg/git"
 	"github.com/mattduck/diffyduck/pkg/movedetect"
 	"github.com/mattduck/diffyduck/pkg/sidebyside"
 )
@@ -215,9 +217,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.snapshots = append(m.snapshots, msg.SHA)
 
 		// Persist the snapshot as a git ref
-		if m.autoSnapshots && m.git != nil && m.baseSHA != "" {
-			_ = m.git.UpdateSnapshotRef(m.branch, m.baseSHA, msg.SHA)
-		}
+		m.persistSnapshot(msg.SHA, msg.PrevRef)
 
 		// If we're supposed to be in snapshot view but haven't built it yet
 		// (no persisted history existed at startup), build it now that the
@@ -253,22 +253,20 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 
 		// Store the new snapshot SHA (even if no changes, so next diff starts from this point)
+		persistFailed := false
 		if msg.SnapshotSHA != "" {
 			m.snapshots = append(m.snapshots, msg.SnapshotSHA)
 
-			// Persist the snapshot as a git ref (for automatic continuation)
-			if m.autoSnapshots && m.git != nil && m.baseSHA != "" {
-				if err := m.git.UpdateSnapshotRef(m.branch, m.baseSHA, msg.SnapshotSHA); err != nil {
-					// Log error but don't fail - the snapshot is still in memory
-					now := time.Now()
-					m.statusMessage = "Warning: failed to persist snapshot"
-					m.statusMessageTime = now
-				}
-			}
+			// Persist the snapshot as a git ref (for automatic continuation).
+			// A failure is reported; the snapshot is still in memory.
+			persistFailed = m.persistSnapshot(msg.SnapshotSHA, msg.PrevRef)
 		}
 
-		// Check for "no changes" case
+		// Check for "no changes" case (a persist warning takes the status bar)
 		if len(msg.CommitSet.Files) == 0 {
+			if persistFailed {
+				return m, nil
+			}
 			now := time.Now()
 			m.statusMessage = "No changes since last snapshot"
 			m.statusMessageTime = now
@@ -302,11 +300,11 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.snapshots = append(m.snapshots, msg.SHA)
-		if m.autoSnapshots && m.git != nil && m.baseSHA != "" {
-			_ = m.git.UpdateSnapshotRef(m.branch, m.baseSHA, msg.SHA)
-		}
 		// Invalidate cached snapshot view (new snapshot exists)
 		m.snapshotViewCommits = nil
+		if m.persistSnapshot(msg.SHA, msg.PrevRef) {
+			return m, nil
+		}
 		now := time.Now()
 		m.statusMessage = "Snapshot taken"
 		m.statusMessageTime = now
@@ -2807,6 +2805,31 @@ func (m *Model) loadCommitDiff(commitIdx int) {
 	m.w().rowsCacheValid = false
 }
 
+// persistSnapshot moves the snapshot ref from prevRef to sha, when this
+// session persists snapshots. The write fails, leaving the ref alone, if
+// another session moved the ref since prevRef was read; any failure is shown
+// in the status bar as an error. The snapshot stays in memory either way.
+// Reports whether the write failed.
+func (m *Model) persistSnapshot(sha, prevRef string) bool {
+	if !m.autoSnapshots || m.git == nil || m.baseSHA == "" {
+		return false
+	}
+	err := m.git.UpdateSnapshotRef(m.branch, m.baseSHA, sha, prevRef)
+	if err == nil {
+		return false
+	}
+	m.logf("persistSnapshot: %v", err)
+	now := time.Now()
+	if errors.Is(err, git.ErrSnapshotRefMoved) {
+		m.statusMessage = "Snapshot not saved: another dfd session saved one for this branch"
+	} else {
+		m.statusMessage = "Warning: failed to persist snapshot"
+	}
+	m.statusError = m.statusMessage
+	m.statusMessageTime = now
+	return true
+}
+
 // handleSnapshot handles the S key to create a snapshot.
 // Always switches to snapshot view if not already there, then shows the
 // incremental diff (lastSnapshot → newSnapshot).
@@ -2873,6 +2896,7 @@ func (m *Model) handleSnapshot() tea.Cmd {
 			return SnapshotDiffReadyMsg{
 				Err:         nil,
 				SnapshotSHA: newSnapshot,
+				PrevRef:     prevSnapshot,
 				CommitSet: sidebyside.CommitSet{
 					Info: sidebyside.CommitInfo{
 						Subject: "No changes since last snapshot",
@@ -2913,6 +2937,7 @@ func (m *Model) handleSnapshot() tea.Cmd {
 		return SnapshotDiffReadyMsg{
 			CommitSet:   commitSet,
 			SnapshotSHA: newSnapshot,
+			PrevRef:     prevSnapshot,
 			Err:         nil,
 		}
 	}

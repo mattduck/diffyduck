@@ -36,6 +36,15 @@ type MockGit struct {
 	WorktreeDirtyVal      map[string]bool   // path → dirty for IsWorktreeDirty
 	TagNames              []string          // return value for Tags
 	MergeConflictFilesVal []string          // return value for MergeConflictFiles
+
+	// Snapshot ref mock data
+	SnapshotRefUpdates   []SnapshotRefUpdate // calls to UpdateSnapshotRef, in order
+	UpdateSnapshotRefErr error               // error for UpdateSnapshotRef
+}
+
+// SnapshotRefUpdate records one MockGit.UpdateSnapshotRef call.
+type SnapshotRefUpdate struct {
+	Branch, BaseSHA, SHA, OldSHA string
 }
 
 // Show returns the preconfigured output or error.
@@ -176,9 +185,11 @@ func (m *MockGit) CurrentBranch() (string, error) {
 	return "main", nil
 }
 
-// UpdateSnapshotRef is a no-op for the mock (doesn't persist refs).
-func (m *MockGit) UpdateSnapshotRef(branch, baseSHA, sha string) error {
-	return nil
+// UpdateSnapshotRef records the call and returns UpdateSnapshotRefErr (the
+// mock doesn't persist refs).
+func (m *MockGit) UpdateSnapshotRef(branch, baseSHA, sha, oldSHA string) error {
+	m.SnapshotRefUpdates = append(m.SnapshotRefUpdates, SnapshotRefUpdate{branch, baseSHA, sha, oldSHA})
+	return m.UpdateSnapshotRefErr
 }
 
 // ListSnapshotRefs returns an empty list (mock doesn't persist refs).

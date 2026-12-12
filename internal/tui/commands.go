@@ -139,6 +139,12 @@ func (m Model) FetchFileContent(fileIndex int) tea.Cmd {
 	}
 }
 
+// maxContentFetches bounds how many files one batch content load fetches at
+// once. Each fetch can run a git process with a pipe, so an unbounded batch
+// over thousands of files (a large snapshot) could hit the process or file
+// descriptor limit.
+const maxContentFetches = 16
+
 // FetchAllFileContent returns a command that fetches content for all files concurrently.
 // Content is fetched with limits applied (max lines, max line length, max bytes).
 func (m Model) FetchAllFileContent() tea.Cmd {
@@ -157,10 +163,13 @@ func (m Model) FetchAllFileContent() tea.Cmd {
 		var wg sync.WaitGroup
 		results := make([]FileContent, len(files))
 
+		sem := make(chan struct{}, maxContentFetches)
 		for i, fp := range files {
 			wg.Add(1)
 			go func(idx int, fp filePairInfo) {
 				defer wg.Done()
+				sem <- struct{}{}
+				defer func() { <-sem }()
 
 				oldPath := stripPathPrefix(fp.oldPath)
 				newPath := stripPathPrefix(fp.newPath)
@@ -243,10 +252,13 @@ func (m Model) FetchSnapshotFilesContent(oldRef, newRef string, startIdx, endIdx
 		var wg sync.WaitGroup
 		results := make([]FileContent, len(filesToFetch))
 
+		sem := make(chan struct{}, maxContentFetches)
 		for i, fp := range filesToFetch {
 			wg.Add(1)
 			go func(idx int, fp filePairInfo, fileIdx int) {
 				defer wg.Done()
+				sem <- struct{}{}
+				defer func() { <-sem }()
 
 				oldPath := stripPathPrefix(fp.oldPath)
 				newPath := stripPathPrefix(fp.newPath)

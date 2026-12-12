@@ -1096,9 +1096,16 @@ func run() error {
 	// Load persisted snapshot SHAs (needed for the SHA chain regardless of view)
 	var snapshotInfos []git.SnapshotInfo
 	var persistedSnapshots []string
+	var snapshotWarning string
 	if autoSnapshots && baseSHA != "" {
 		infos, err := g.ListSnapshotRefs(branch, baseSHA)
-		if err == nil {
+		if err != nil {
+			// The chain couldn't be read, so it may exist: snapshots taken
+			// now would start a new chain in its place. Run without them.
+			autoSnapshots = false
+			showSnapshots = false
+			snapshotWarning = "Snapshots off: reading snapshot history failed: " + err.Error()
+		} else {
 			snapshotInfos = infos
 			persistedSnapshots = make([]string, len(infos))
 			for i, info := range infos {
@@ -1120,7 +1127,7 @@ func run() error {
 	// Build snapshot view commits (only when showing snapshot view at startup)
 	var snapshotViewCommits []sidebyside.CommitSet
 	if showSnapshots && len(snapshotInfos) > 0 {
-		snapshotViewCommits = buildSnapshotHistory(g, snapshotInfos, baseSHA, persistedSnapshots, pathspec)
+		snapshotViewCommits = buildSnapshotHistory(g, snapshotInfos, baseSHA, persistedSnapshots, pathspec, args.allMode)
 	}
 
 	if len(commits) == 0 && len(snapshotViewCommits) == 0 {
@@ -1179,6 +1186,9 @@ func run() error {
 	}
 	if showSnapshots {
 		opts = append(opts, tui.WithShowSnapshots(true))
+	}
+	if snapshotWarning != "" {
+		opts = append(opts, tui.WithStatusError(snapshotWarning))
 	}
 	if len(snapshotViewCommits) > 0 {
 		opts = append(opts, tui.WithSnapshotViewCommits(snapshotViewCommits))
@@ -1788,40 +1798,58 @@ func fetchLogSkeletons(g *git.RealGit, logArgs []string, initialBatch int) ([]si
 	return commitSets, nil
 }
 
-// countFilePairStats counts added and removed lines in a file pair.
 // buildSnapshotHistory builds the snapshot timeline CommitSets from persisted snapshot history.
 // Returns commits in display order: [lastSnapshot→WT, S(n-1)→S(n), ..., S0→S1, base→S0].
-func buildSnapshotHistory(g *git.RealGit, snapshotInfos []git.SnapshotInfo, baseSHA string, persistedSnapshots []string, pathspec []string) []sidebyside.CommitSet {
+// It compares the way the in-app build (tui's buildSnapshotHistoryCmd) does:
+// the working tree is snapshotted to a temporary commit and diffed tree to
+// tree, since a snapshot holds untracked files that `git diff <snapshot>`
+// would show as deleted; and outside --all, currently-untracked files are
+// left out of every diff.
+func buildSnapshotHistory(g git.Git, snapshotInfos []git.SnapshotInfo, baseSHA string, persistedSnapshots []string, pathspec []string, allMode bool) []sidebyside.CommitSet {
 	var commits []sidebyside.CommitSet
+
+	var untrackedSet map[string]bool
+	if !allMode {
+		if untracked, err := g.ListUntrackedFiles(); err == nil && len(untracked) > 0 {
+			untrackedSet = make(map[string]bool, len(untracked))
+			for _, f := range untracked {
+				untrackedSet[f] = true
+			}
+		}
+	}
 
 	// Build lastSnapshot→WT diff as the top commit
 	if len(persistedSnapshots) > 0 {
 		lastSnapshot := persistedSnapshots[len(persistedSnapshots)-1]
+		tempSnapshot, err := g.CreateSnapshot(lastSnapshot, "dfd: temp WT snapshot")
 		var wtDiffOutput string
-		var err error
-		diffArgs := []string{lastSnapshot}
-		diffArgs = append(diffArgs, pathspec...)
-		wtDiffOutput, err = g.Diff(diffArgs...)
+		if err == nil {
+			wtDiffOutput, err = g.DiffSnapshots(lastSnapshot, tempSnapshot, pathspec...)
+		}
 		if err == nil && wtDiffOutput != "" {
 			if wtParsed, err := diff.Parse(wtDiffOutput); err == nil && len(wtParsed.Files) > 0 {
 				wtFiles, _ := sidebyside.TransformDiff(wtParsed)
-				wtCommit := sidebyside.CommitSet{
-					Info: sidebyside.CommitInfo{
-						Subject: "Working tree changes",
-					},
-					Files:          wtFiles,
-					FoldLevel:      sidebyside.CommitFileHeaders,
-					FilesLoaded:    true,
-					StatsLoaded:    true,
-					IsSnapshot:     true,
-					SnapshotOldRef: lastSnapshot,
+				wtFiles = tui.FilterUntrackedFiles(wtFiles, untrackedSet)
+				if len(wtFiles) > 0 {
+					wtCommit := sidebyside.CommitSet{
+						Info: sidebyside.CommitInfo{
+							Subject: "Working tree changes",
+						},
+						Files:          wtFiles,
+						FoldLevel:      sidebyside.CommitFileHeaders,
+						FilesLoaded:    true,
+						StatsLoaded:    true,
+						IsSnapshot:     true,
+						SnapshotOldRef: lastSnapshot,
+						SnapshotNewRef: tempSnapshot,
+					}
+					for _, f := range wtFiles {
+						added, removed := countFilePairStats(f)
+						wtCommit.TotalAdded += added
+						wtCommit.TotalRemoved += removed
+					}
+					commits = append(commits, wtCommit)
 				}
-				for _, f := range wtFiles {
-					added, removed := countFilePairStats(f)
-					wtCommit.TotalAdded += added
-					wtCommit.TotalRemoved += removed
-				}
-				commits = append(commits, wtCommit)
 			}
 		}
 	}
@@ -1848,6 +1876,10 @@ func buildSnapshotHistory(g *git.RealGit, snapshotInfos []git.SnapshotInfo, base
 		}
 
 		histFiles, _ := sidebyside.TransformDiff(histParsed)
+		histFiles = tui.FilterUntrackedFiles(histFiles, untrackedSet)
+		if len(histFiles) == 0 {
+			continue
+		}
 		histCommit := sidebyside.CommitSet{
 			Info: sidebyside.CommitInfo{
 				SHA:     snapshotShort,
@@ -1883,6 +1915,7 @@ func buildSnapshotHistory(g *git.RealGit, snapshotInfos []git.SnapshotInfo, base
 				}
 
 				histFiles, _ := sidebyside.TransformDiff(histParsed)
+				histFiles = tui.FilterUntrackedFiles(histFiles, untrackedSet)
 				histCommit := sidebyside.CommitSet{
 					Info: sidebyside.CommitInfo{
 						SHA:     snapshotShort,
@@ -1910,6 +1943,7 @@ func buildSnapshotHistory(g *git.RealGit, snapshotInfos []git.SnapshotInfo, base
 	return commits
 }
 
+// countFilePairStats counts added and removed lines in a file pair.
 func countFilePairStats(fp sidebyside.FilePair) (added, removed int) {
 	for _, lp := range fp.Pairs {
 		if lp.New.Type == sidebyside.Added {
