@@ -221,7 +221,7 @@ for its `RND` items. Use a local tag such as `astra-1103`.
 - r2 — ticket store integrity — done
 - r3 — rpt/tdb listing and gates — done
 - r4 — snapshot ref safety — done
-- r5 — TUI comment persistence — open
+- r5 — TUI comment persistence — done
 - r6 — TUI reload and view-swap state — open
 - r7 — dfd git, log and forge — open
 
@@ -259,3 +259,11 @@ for its `RND` items. Use a local tag such as `astra-1103`.
 - DECISION 197: startup turns snapshots off with a status error if the chain can't be read. 194: startup diffs the working tree against the snapshot tree, like the in-app view.
 - Not tested: startup turning snapshots off on a read failure. One full-package `-race` run of internal/tui failed TestHardReset_CursorPreservation_HunkSeparator once; it passed on every rerun (looks flaky, uninvestigated).
 - r6 note: new RND item for the four untracked-filter / temporary-snapshot findings from the r4 review.
+
+### r5 handover
+
+- Commits: 9cf852b (TUI comment persistence), b678445 (sol review fixes). Review rvw-20261212-1656: 13 findings, 10 fixed, 3 left open.
+- Fixed all 11 RVW items (547, 846, 138, 032, 656, 251, 052, 734, 430, 350, and 1797091408091 from r2's review). No won't-fix.
+- DECISION: a TUI text edit changes only Text and Updated (no re-anchoring to the current view's line/branch/PR). Edit and resolve go through Store.UpdateComment. A failed write keeps the input open with the draft; the error replaces the prompt's help line. A stale text edit is refused with "cancel and reload (R)". A failed match (430) is retried as later files load. Vertical cursor movement counts runes. Store.DeleteComment wraps ErrCommentNotFound.
+- Left open for Matt (judgement, not small fixes): 1797094787339 (a text-only match on the wrong revision marks the comment loaded, hiding its later exact match; revisits the 430 decision), 1797094820539 (blank-line comments with older context hashes can stop matching once full content is used; follows from 052), 1797094787664 (a comment moved to another file via tdb edit stays under the old file until reload; display only).
+- Not tested directly: synchronous-content rematch; R keeping an index error.
