@@ -901,6 +901,24 @@ func gatherMarkers(o ListOptions) ([]listRow, error) {
 		markers = filtered
 	}
 
+	// Only the default marker set goes through the marker cache: a --prefix or
+	// --exclude-prefix set is a one-off, so caching it would only grow the file.
+	// The cache's git calls run alongside ListFiles. A nil cache (git failed)
+	// scans every file.
+	useCache := len(o.Prefixes) == 0 && len(o.ExcludePrefixes) == 0
+	cacheCh := make(chan *scanner.RepoCache, 1)
+	if useCache {
+		go func() {
+			c, err := scanner.OpenRepoCache(root)
+			if err != nil {
+				c = nil
+			}
+			cacheCh <- c
+		}()
+	} else {
+		cacheCh <- nil
+	}
+
 	// Scan only the files git tracks or would track. Driving the scan from git's
 	// file list (rather than walking the tree and filtering) skips gitignored
 	// trees entirely — a repo's virtualenvs and node_modules can hold hundreds of
@@ -914,7 +932,8 @@ func gatherMarkers(o ListOptions) ([]listRow, error) {
 		paths[i] = filepath.Join(root, rel)
 	}
 
-	ms, err := scanner.ScanFilesMarkers(paths, markers)
+	cache := <-cacheCh
+	ms, err := cache.ScanFiles(paths, markers)
 	if err != nil {
 		return nil, fmt.Errorf("scanning code markers: %w", err)
 	}
@@ -962,6 +981,8 @@ func gatherMarkers(o ListOptions) ([]listRow, error) {
 			ticket: m.Ticket,
 		})
 	}
+	// The cache is best effort: a failed write only costs the next run a read.
+	_ = cache.Save()
 	return rows, nil
 }
 

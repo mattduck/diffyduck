@@ -11,13 +11,34 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
+	"sync"
+	"sync/atomic"
 )
 
 // maxScanLine caps the per-line buffer used when scanning source files for
 // markers. Lines longer than this are skipped (see scanFileMarkers): a comment
 // annotation never lives on a multi-megabyte line.
 const maxScanLine = 4 * 1024 * 1024
+
+// initialScanBuf is the starting size of the per-file line buffer. bufio grows
+// it (up to maxScanLine) when a file has a longer line.
+const initialScanBuf = 64 * 1024
+
+// scanBufPool holds line buffers for scanFileMarkers, so a scan over thousands
+// of files reuses a handful of buffers instead of allocating one per file.
+var scanBufPool = sync.Pool{New: func() any {
+	b := make([]byte, initialScanBuf)
+	return &b
+}}
+
+// scanWorkers is the number of files ScanFilesMarkers reads at once. The scan is
+// dominated by open/read syscalls rather than CPU, so it uses at least a few
+// workers even on a small GOMAXPROCS.
+func scanWorkers() int {
+	return min(max(runtime.GOMAXPROCS(0), 4), 16)
+}
 
 // Marker defines a keyword family to scan for in source comments.
 type Marker struct {
@@ -204,10 +225,12 @@ func scanFileMarkers(path string, lang language, markers []Marker) ([]Match, err
 	var suppressions []suppress
 	var pending []suppress // whole-line suppressions awaiting the next code line
 
+	bufp := scanBufPool.Get().(*[]byte)
+	defer scanBufPool.Put(bufp)
 	sc := bufio.NewScanner(f)
-	// Enlarge the line buffer well past bufio's 64KB default so ordinary long
-	// lines (minified JS, bundled assets, big JSON blobs) don't trip the scanner.
-	sc.Buffer(make([]byte, 64*1024), maxScanLine)
+	// Allow lines well past bufio's 64KB default so ordinary long lines
+	// (minified JS, bundled assets, big JSON blobs) don't trip the scanner.
+	sc.Buffer(*bufp, maxScanLine)
 	lineNum := 0
 
 	for sc.Scan() {
@@ -491,18 +514,73 @@ type WalkOptions struct {
 }
 
 // ScanFilesMarkers scans an explicit list of files for the given markers,
-// returning all unsuppressed matches. It performs no directory traversal. Files
-// with unknown extensions are skipped.
+// returning all unsuppressed matches in the order of paths. It performs no
+// directory traversal. Files with unknown extensions are skipped. Files are
+// read concurrently; on error it returns the error for the earliest failing
+// path.
 func ScanFilesMarkers(paths []string, markers []Marker) ([]Match, error) {
-	var out []Match
+	jobs := make([]scanJob, 0, len(paths))
 	for _, path := range paths {
-		ms, err := ScanFileMarkers(path, markers)
-		if err != nil {
-			return nil, fmt.Errorf("scanning %s: %w", path, err)
+		if lang, ok := langForFile(filepath.Base(path)); ok {
+			jobs = append(jobs, scanJob{path: path, lang: lang})
 		}
+	}
+	results, err := scanJobs(jobs, markers)
+	if err != nil {
+		return nil, err
+	}
+	var out []Match
+	for _, ms := range results {
 		out = append(out, ms...)
 	}
 	return out, nil
+}
+
+// scanJob is one file to read and scan.
+type scanJob struct {
+	path string
+	lang language
+}
+
+// scanJobs scans each job's file with a pool of workers and returns the
+// matches per job, indexed like jobs. If any file fails, it returns the error
+// for the lowest-indexed failing job, wrapped with its path, which is the error
+// a sequential scan would have stopped at.
+func scanJobs(jobs []scanJob, markers []Marker) ([][]Match, error) {
+	results := make([][]Match, len(jobs))
+	errs := make([]error, len(jobs))
+	workers := min(scanWorkers(), len(jobs))
+	if workers <= 1 {
+		for i, j := range jobs {
+			results[i], errs[i] = scanFileMarkers(j.path, j.lang, markers)
+			if errs[i] != nil {
+				break
+			}
+		}
+	} else {
+		var next atomic.Int64
+		var wg sync.WaitGroup
+		for range workers {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for {
+					i := int(next.Add(1) - 1)
+					if i >= len(jobs) {
+						return
+					}
+					results[i], errs[i] = scanFileMarkers(jobs[i].path, jobs[i].lang, markers)
+				}
+			}()
+		}
+		wg.Wait()
+	}
+	for i, err := range errs {
+		if err != nil {
+			return nil, fmt.Errorf("scanning %s: %w", jobs[i].path, err)
+		}
+	}
+	return results, nil
 }
 
 // ScanDirMarkers recursively scans files under dir for the given markers,

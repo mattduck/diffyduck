@@ -509,7 +509,11 @@ Exit codes:
 	// the full set is available for built-in rule generation and syntax checking.
 	// Explicitly named files are always included; per-rule scope and [ignore]
 	// still apply to their violations below.
-	rawCodeViolations, err := scanner.ScanFiles(targets)
+	// Both scans below go through the repo's marker cache when the first path is
+	// in a git work tree; outside one, cache is nil and every file is read.
+	cache := openMarkerCache(paths[0])
+	defer func() { _ = cache.Save() }()
+	rawCodeViolations, err := cache.ScanFilesRPT(targets)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "error scanning:", err)
 		return 2
@@ -575,7 +579,7 @@ Exit codes:
 		for _, v := range rawCodeViolations {
 			strictSet[fileLineKey{v.File, v.Line}] = true
 		}
-		syntaxViols, syntaxErr := gatherSyntaxViolations(targets, strictSet, matcher, cfgRoot)
+		syntaxViols, syntaxErr := gatherSyntaxViolations(cache, targets, strictSet, matcher, cfgRoot)
 		if syntaxErr != nil {
 			fmt.Fprintln(os.Stderr, "error scanning for syntax violations:", syntaxErr)
 			return 2
@@ -1592,6 +1596,21 @@ func splitComma(s string) []string {
 	return out
 }
 
+// openMarkerCache opens the marker cache for the git repository containing path
+// (a file or directory). It returns nil, which scans without a cache, when path
+// is not in a git work tree.
+func openMarkerCache(path string) *scanner.RepoCache {
+	dir := path
+	if info, err := os.Stat(path); err == nil && !info.IsDir() {
+		dir = filepath.Dir(path)
+	}
+	c, err := scanner.OpenRepoCache(dir)
+	if err != nil {
+		return nil
+	}
+	return c
+}
+
 // fileLineKey uniquely identifies a file:line position for set membership tests.
 type fileLineKey struct {
 	file string
@@ -1602,9 +1621,9 @@ type fileLineKey struct {
 // resolved scan targets and returns rpt-syntax violations for matches not present
 // in strictSet (which contains the well-formed annotations found by a prior
 // strict scan).
-func gatherSyntaxViolations(targets []string, strictSet map[fileLineKey]bool, matcher *rpconfig.Matcher, cfgRoot string) ([]scanner.Violation, error) {
+func gatherSyntaxViolations(cache *scanner.RepoCache, targets []string, strictSet map[fileLineKey]bool, matcher *rpconfig.Matcher, cfgRoot string) ([]scanner.Violation, error) {
 	looseRPT := scanner.Marker{Keyword: "RPT", Strict: false, Suppress: "NORPT"}
-	ms, err := scanner.ScanFilesMarkers(targets, []scanner.Marker{looseRPT})
+	ms, err := cache.ScanFiles(targets, []scanner.Marker{looseRPT})
 	if err != nil {
 		return nil, err
 	}
