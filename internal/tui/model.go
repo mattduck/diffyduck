@@ -155,6 +155,33 @@ func (m *Model) removeCommentFromThread(key commentKey, id string) {
 	}
 }
 
+// replaceCommentEverywhere swaps every in-memory copy of c (by ID) for c,
+// keeping each copy's place in its thread. A comment can show in several
+// threads, one per revision of the file it matched.
+func (m *Model) replaceCommentEverywhere(c *ticketdb.Comment) {
+	for _, thread := range m.comments {
+		for i, tc := range thread {
+			if tc.ID == c.ID {
+				thread[i] = c
+			}
+		}
+	}
+}
+
+// removeCommentEverywhere removes every in-memory copy of a comment by ID.
+func (m *Model) removeCommentEverywhere(id string) {
+	for key := range m.comments {
+		m.removeCommentFromThread(key, id)
+	}
+}
+
+// setStatusError shows msg in the status bar as an error.
+func (m *Model) setStatusError(msg string) {
+	m.statusMessage = msg
+	m.statusError = msg
+	m.statusMessageTime = time.Now()
+}
+
 // appendCommentToThread appends a comment to the thread and keeps it sorted by Created ascending.
 func (m *Model) appendCommentToThread(key commentKey, c *ticketdb.Comment) {
 	thread := m.comments[key]

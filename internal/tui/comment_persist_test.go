@@ -77,7 +77,7 @@ func TestCommentPersistenceRoundTrip(t *testing.T) {
 	key := commentKey{fileIndex: 0, newLineNum: 3}
 	m.appendCommentToThread(key, &ticketdb.Comment{Text: "Test comment on added line"})
 
-	c := m.persistComment(key, "Test comment on added line")
+	c, _ := m.persistComment(key, "Test comment on added line")
 	if c == nil {
 		t.Fatal("persistComment returned nil")
 	}
@@ -147,7 +147,7 @@ func TestCommentPersistenceWithLineMoved(t *testing.T) {
 	// Add comment on line 3 ("target line")
 	key := commentKey{fileIndex: 0, newLineNum: 3}
 	m.appendCommentToThread(key, &ticketdb.Comment{Text: "Comment on target"})
-	_ = m.persistComment(key, "Comment on target")
+	_, _ = m.persistComment(key, "Comment on target")
 
 	// New file content - line moved down by 2 (new lines inserted at top)
 	newPairs := []sidebyside.LinePair{
@@ -229,7 +229,7 @@ func TestCommentPersistenceDelete(t *testing.T) {
 
 	// Persist a comment
 	key := commentKey{fileIndex: 0, newLineNum: 1}
-	c := m.persistComment(key, "To be deleted")
+	c, _ := m.persistComment(key, "To be deleted")
 	if c == nil {
 		t.Fatal("persistComment returned nil")
 	}
@@ -237,7 +237,7 @@ func TestCommentPersistenceDelete(t *testing.T) {
 
 	// Delete it
 	commentID := c.ID
-	m.deletePersistedComment(key, commentID)
+	_ = m.deletePersistedComment(commentID)
 	m.removeCommentFromThread(key, commentID)
 
 	// Verify deletion
@@ -280,7 +280,7 @@ func TestCommentPersistenceOrphaned(t *testing.T) {
 	// Add comment
 	key := commentKey{fileIndex: 0, newLineNum: 1}
 	m.appendCommentToThread(key, &ticketdb.Comment{Text: "Orphaned comment"})
-	_ = m.persistComment(key, "Orphaned comment")
+	_, _ = m.persistComment(key, "Orphaned comment")
 
 	// New file with completely different content
 	newPairs := []sidebyside.LinePair{
@@ -355,7 +355,7 @@ func TestCommentPersistenceWithPrefixedPaths(t *testing.T) {
 	// Add a comment
 	key := commentKey{fileIndex: 0, newLineNum: 1}
 	m.appendCommentToThread(key, &ticketdb.Comment{Text: "Test comment"})
-	_ = m.persistComment(key, "Test comment")
+	_, _ = m.persistComment(key, "Test comment")
 
 	// Verify the stored path is clean (no b/ prefix)
 	idx, _ := store.ReadIndex()
@@ -428,7 +428,7 @@ func TestMatchCommentsDeduplicatesIDs(t *testing.T) {
 	// Add and persist a comment
 	key := commentKey{fileIndex: 0, newLineNum: 1}
 	m.appendCommentToThread(key, &ticketdb.Comment{Text: "Test comment"})
-	_ = m.persistComment(key, "Test comment")
+	_, _ = m.persistComment(key, "Test comment")
 
 	// Clear in-memory state and force-reload index (it was loaded empty at construction
 	// time before the comment was persisted)
@@ -478,7 +478,7 @@ func TestPersistCommentUpdatesIndex(t *testing.T) {
 	// Persist a comment on file 0 (commit A's copy)
 	key := commentKey{fileIndex: 0, newLineNum: 1}
 	m.appendCommentToThread(key, &ticketdb.Comment{Text: "cross-commit comment"})
-	_ = m.persistComment(key, "cross-commit comment")
+	_, _ = m.persistComment(key, "cross-commit comment")
 
 	// matchCommentsForFiles on file 1 (commit B's copy) should find it
 	// via the updated in-memory index
@@ -517,16 +517,20 @@ func TestDeleteCommentUpdatesIndex(t *testing.T) {
 
 	// Persist then delete
 	key := commentKey{fileIndex: 0, newLineNum: 1}
-	c := m.persistComment(key, "will be deleted")
+	c, _ := m.persistComment(key, "will be deleted")
 	if c == nil {
 		t.Fatal("persistComment returned nil")
 	}
 	m.appendCommentToThread(key, c)
 
-	m.deletePersistedComment(key, c.ID)
+	_ = m.deletePersistedComment(c.ID)
 	m.removeCommentFromThread(key, c.ID)
 
-	// Index should be empty — matchCommentsForFiles on the second file should find nothing
+	// The in-memory index should drop it; the second file's lookup alone
+	// can't tell, since the store no longer has the comment either.
+	if m.commentIndex.Contains(c.ID) {
+		t.Errorf("in-memory index still lists %s after delete", c.ID)
+	}
 	loaded := m.matchCommentsForFiles(1, 2)
 	if loaded != 0 {
 		t.Errorf("expected 0 after delete, got %d", loaded)
@@ -562,7 +566,7 @@ func TestReloadCommentsPicksUpExternalChanges(t *testing.T) {
 	// Persist a comment
 	key := commentKey{fileIndex: 0, newLineNum: 3}
 	m.appendCommentToThread(key, &ticketdb.Comment{Text: "original"})
-	c := m.persistComment(key, "original")
+	c, _ := m.persistComment(key, "original")
 	if c == nil {
 		t.Fatal("persistComment returned nil")
 	}
@@ -644,7 +648,7 @@ func TestReloadCommentsPreservesCollapsedState(t *testing.T) {
 	// Persist a comment and collapse it
 	key := commentKey{fileIndex: 0, newLineNum: 2}
 	m.appendCommentToThread(key, &ticketdb.Comment{Text: "collapsed comment"})
-	c := m.persistComment(key, "collapsed comment")
+	c, _ := m.persistComment(key, "collapsed comment")
 	if c == nil {
 		t.Fatal("persistComment returned nil")
 	}
@@ -768,12 +772,12 @@ func TestCommentPersistenceNoStore(t *testing.T) {
 	}
 
 	key := commentKey{fileIndex: 0, newLineNum: 1}
-	id := m.persistComment(key, "test")
+	id, _ := m.persistComment(key, "test")
 	if id != nil {
 		t.Error("persistComment should return nil without store")
 	}
 
-	m.deletePersistedComment(key, "") // Should not panic
+	_ = m.deletePersistedComment("") // Should not panic
 }
 
 func TestPersistCommentTagsPR(t *testing.T) {
@@ -788,7 +792,7 @@ func TestPersistCommentTagsPR(t *testing.T) {
 
 	pr := PRInfo{Repo: "github.com/o/r", Number: 42, Branch: "feat", HeadOID: "headsha"}
 	m := New(files, WithCommentStore(store), WithGit(&git.MockGit{}), WithPR(pr))
-	c := m.persistComment(key, "on the PR")
+	c, _ := m.persistComment(key, "on the PR")
 	if c == nil {
 		t.Fatal("persistComment returned nil")
 	}
@@ -802,7 +806,7 @@ func TestPersistCommentTagsPR(t *testing.T) {
 
 	// Without a PR the fields stay empty.
 	m2 := New(files, WithCommentStore(store), WithGit(&git.MockGit{}))
-	c2 := m2.persistComment(key, "not on a PR")
+	c2, _ := m2.persistComment(key, "not on a PR")
 	if c2 == nil {
 		t.Fatal("persistComment returned nil")
 	}
@@ -822,7 +826,7 @@ func TestPersistCommentEditKeepsPRProvenance(t *testing.T) {
 
 	pr := PRInfo{Repo: "github.com/o/r", Number: 42, Branch: "feat", HeadOID: "headsha"}
 	m := New(files, WithCommentStore(store), WithGit(&git.MockGit{}), WithPR(pr))
-	c := m.persistComment(key, "on the PR")
+	c, _ := m.persistComment(key, "on the PR")
 	if c == nil {
 		t.Fatal("persistComment returned nil")
 	}
@@ -831,7 +835,7 @@ func TestPersistCommentEditKeepsPRProvenance(t *testing.T) {
 	m2 := New(files, WithCommentStore(store), WithGit(&git.MockGit{}))
 	m2.comments[key] = []*ticketdb.Comment{c}
 	m2.w().commentEditID = c.ID
-	edited := m2.persistComment(key, "edited")
+	edited, _ := m2.persistComment(key, "edited")
 	if edited == nil {
 		t.Fatal("persistComment returned nil on edit")
 	}
@@ -857,7 +861,7 @@ func TestPersistCommentRecordsCommitHoldingLine(t *testing.T) {
 	}
 	m := NewWithCommits(commits, WithCommentStore(store), WithGit(&git.MockGit{}))
 	for i, want := range []string{"first", "second", "second"} {
-		c := m.persistComment(commentKey{fileIndex: i, newLineNum: 1}, "note")
+		c, _ := m.persistComment(commentKey{fileIndex: i, newLineNum: 1}, "note")
 		if c == nil {
 			t.Fatalf("file %d: persistComment returned nil", i)
 		}

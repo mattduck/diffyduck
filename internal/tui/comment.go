@@ -1,9 +1,12 @@
 package tui
 
 import (
+	"errors"
+	"fmt"
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/x/ansi"
@@ -194,20 +197,55 @@ func (m *Model) toggleResolveComment() bool {
 		return false
 	}
 
-	c.SetResolved(!c.Resolved)
-	c.Updated = time.Now()
+	resolved := !c.Resolved
+	now := time.Now()
 
-	// Re-persist to git store
-	if m.commentStore != nil && c.ID != "" {
-		_, _ = m.commentStore.WriteComment(c)
+	if m.commentStore == nil || c.ID == "" {
+		// Not persisted: only the in-memory copy changes.
+		c.SetResolved(resolved)
+		c.Updated = now
+		m.upsertStoreComment(c)
+	} else {
+		// Read-modify-write the stored comment under the store's lock, so a
+		// change made elsewhere since it was loaded (a tdb edit) survives,
+		// and a comment deleted elsewhere isn't written back.
+		stored, err := m.commentStore.UpdateComment(c.ID, func(sc *ticketdb.Comment) error {
+			sc.SetResolved(resolved)
+			sc.Updated = now
+			return nil
+		})
+		switch {
+		case errors.Is(err, ticketdb.ErrCommentNotFound):
+			m.forgetComment(c.ID)
+			m.setStatusError("Comment not updated: it was deleted elsewhere")
+		case err != nil:
+			m.setStatusError(fmt.Sprintf("Comment not updated: %v", err))
+			return true
+		default:
+			m.replaceCommentEverywhere(stored)
+			m.upsertStoreComment(stored)
+		}
 	}
-
-	// Update the cached store copy and recount
-	m.upsertStoreComment(c)
 	m.recomputeCommentCounts()
 
 	m.rebuildAllRowCachesPreservingCursor()
 	return true
+}
+
+// forgetComment drops every in-memory copy of a comment that is no longer in
+// the store: the threads it shows in, the cached store copy and the index.
+func (m *Model) forgetComment(id string) {
+	m.removeCommentEverywhere(id)
+	m.removeStoreComment(id)
+	if m.commentIndex != nil {
+		m.commentIndex.RemoveID(id)
+	}
+}
+
+// commentWriteFailed reports a failed save or delete in the status bar. The
+// comment input stays open with the draft, so nothing typed is lost.
+func (m *Model) commentWriteFailed(what string, err error) {
+	m.setStatusError(fmt.Sprintf("Comment not %s: %v", what, err))
 }
 
 // submitComment saves the comment (or deletes if empty) and exits comment mode.
@@ -216,25 +254,44 @@ func (m *Model) submitComment() {
 	key := m.w().commentKey
 	editID := m.w().commentEditID
 
+	// A failed write leaves comment mode open with the draft intact, and
+	// changes nothing in memory, so the TUI shows what the store holds.
 	if editID != "" {
 		// Editing an existing comment
 		if text == "" {
-			// Empty text = delete this specific comment
-			m.deletePersistedComment(key, editID)
-			m.removeStoreComment(editID)
-			m.removeCommentFromThread(key, editID)
+			// Empty text = delete this specific comment, every copy of it
+			// (a comment can show on several revisions of a file).
+			if err := m.deletePersistedComment(editID); err != nil {
+				m.commentWriteFailed("deleted", err)
+				return
+			}
+			m.forgetComment(editID)
 		} else {
 			// Update existing comment
-			if c := m.persistComment(key, text); c != nil {
-				// Replace the old comment in the thread
-				m.removeCommentFromThread(key, editID)
-				m.appendCommentToThread(key, c)
+			c, err := m.persistComment(key, text)
+			if errors.Is(err, ticketdb.ErrCommentNotFound) {
+				m.forgetComment(editID)
+				m.commentWriteFailed("saved", errors.New("it was deleted elsewhere"))
+				m.rebuildAllRowCachesPreservingCursor()
+				return
+			}
+			if err != nil {
+				m.commentWriteFailed("saved", err)
+				return
+			}
+			if c != nil {
+				m.replaceCommentEverywhere(c)
 				m.upsertStoreComment(c)
 			}
 		}
 	} else if text != "" {
 		// Adding a new comment
-		if c := m.persistComment(key, text); c != nil {
+		c, err := m.persistComment(key, text)
+		if err != nil {
+			m.commentWriteFailed("saved", err)
+			return
+		}
+		if c != nil {
 			m.appendCommentToThread(key, c)
 			m.upsertStoreComment(c)
 		} else {
@@ -599,8 +656,11 @@ func (m *Model) commentEnsureCursorVisible() {
 }
 
 // commentMoveUp moves the cursor up one line, preserving column position.
+// The column is counted in runes, so the cursor never lands inside a
+// multi-byte character.
 func (m *Model) commentMoveUp() {
-	before := m.w().commentInput[:m.w().commentCursor]
+	input := m.w().commentInput
+	before := input[:m.w().commentCursor]
 
 	// Find the start of the current line
 	currentLineStart := strings.LastIndex(before, "\n")
@@ -609,39 +669,25 @@ func (m *Model) commentMoveUp() {
 		return
 	}
 
-	// Column position within current line
-	col := m.w().commentCursor - currentLineStart - 1
+	col := utf8.RuneCountInString(before[currentLineStart+1:])
 
-	// Find the start of the previous line
-	prevLineStart := strings.LastIndex(before[:currentLineStart], "\n")
-	if prevLineStart == -1 {
-		prevLineStart = -1 // previous line starts at beginning
-	}
+	// The previous line runs from after the newline before it (or the start
+	// of the input) up to the current line's newline.
+	prevLineStart := strings.LastIndex(before[:currentLineStart], "\n") + 1
+	prevLine := input[prevLineStart:currentLineStart]
 
-	// Length of previous line
-	prevLineLen := currentLineStart - prevLineStart - 1
-
-	// Move cursor to same column on previous line (or end if shorter)
-	if col > prevLineLen {
-		col = prevLineLen
-	}
-	m.w().commentCursor = prevLineStart + 1 + col
+	m.w().commentCursor = prevLineStart + byteOffsetForRuneCol(prevLine, col)
 	m.commentEnsureCursorVisible()
 }
 
-// commentMoveDown moves the cursor down one line, preserving column position.
+// commentMoveDown moves the cursor down one line, preserving column position
+// (in runes, as for commentMoveUp).
 func (m *Model) commentMoveDown() {
-	before := m.w().commentInput[:m.w().commentCursor]
-	after := m.w().commentInput[m.w().commentCursor:]
+	input := m.w().commentInput
+	before := input[:m.w().commentCursor]
+	after := input[m.w().commentCursor:]
 
-	// Find where current line starts
-	currentLineStart := strings.LastIndex(before, "\n")
-	if currentLineStart == -1 {
-		currentLineStart = -1 // current line starts at beginning
-	}
-
-	// Column position within current line
-	col := m.w().commentCursor - currentLineStart - 1
+	col := utf8.RuneCountInString(before[strings.LastIndex(before, "\n")+1:])
 
 	// Find the next newline (end of current line)
 	nextNewline := strings.Index(after, "\n")
@@ -650,21 +696,24 @@ func (m *Model) commentMoveDown() {
 		return
 	}
 
-	// Find the end of the next line (or end of input)
 	nextLineStart := m.w().commentCursor + nextNewline + 1
-	restAfterNextLine := m.w().commentInput[nextLineStart:]
-	nextLineEnd := strings.Index(restAfterNextLine, "\n")
-	var nextLineLen int
-	if nextLineEnd == -1 {
-		nextLineLen = len(restAfterNextLine)
-	} else {
-		nextLineLen = nextLineEnd
+	nextLine := input[nextLineStart:]
+	if end := strings.Index(nextLine, "\n"); end != -1 {
+		nextLine = nextLine[:end]
 	}
 
-	// Move cursor to same column on next line (or end if shorter)
-	if col > nextLineLen {
-		col = nextLineLen
-	}
-	m.w().commentCursor = nextLineStart + col
+	m.w().commentCursor = nextLineStart + byteOffsetForRuneCol(nextLine, col)
 	m.commentEnsureCursorVisible()
+}
+
+// byteOffsetForRuneCol returns the byte offset of rune column col in line,
+// or len(line) when the line is shorter.
+func byteOffsetForRuneCol(line string, col int) int {
+	for i := range line {
+		if col == 0 {
+			return i
+		}
+		col--
+	}
+	return len(line)
 }

@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"fmt"
 	"strings"
 	"time"
 
@@ -210,6 +211,10 @@ func (m *Model) loadCommentIndex() {
 	}
 	idx, err := m.commentStore.ReadIndex()
 	if err != nil {
+		// The count is unknown, not zero: say so in the status bar and the
+		// comment stats rather than showing a number.
+		m.storeCommentsLoad.failed = true
+		m.setStatusError(fmt.Sprintf("Comments: couldn't read the comment index: %v", err))
 		return
 	}
 	m.commentIndex = idx
@@ -218,7 +223,10 @@ func (m *Model) loadCommentIndex() {
 // matchCommentsForFiles batch-fetches and matches persisted comments for the
 // given file range. Files with no Pairs (skeletons) are silently skipped.
 // Uses the cached index to determine which comments are relevant, and
-// loadedCommentIDs to avoid re-fetching on fold/unfold cycles.
+// loadedCommentIDs to avoid re-fetching on fold/unfold cycles. An ID is
+// marked loaded only once it matches a line (or has no stored comment), so a
+// comment that doesn't match one file (say, the wrong commit's version of it)
+// is tried again when another file comes in.
 // Returns the number of newly matched ticketdb.
 func (m *Model) matchCommentsForFiles(startIdx, endIdx int) int {
 	if m.commentStore == nil || m.commentIndex == nil {
@@ -272,17 +280,22 @@ func (m *Model) matchCommentsForFiles(startIdx, endIdx int) int {
 		return 0
 	}
 
-	// Build lookup by ID and mark all as loaded
+	// Build lookup by ID. An ID the index lists but the store has no
+	// comment for is marked loaded now: no later file can match it.
 	commentByID := make(map[string]*ticketdb.Comment, len(fetched))
 	for _, c := range fetched {
 		commentByID[c.ID] = c
 	}
 	for _, id := range idsToFetch {
-		m.loadedCommentIDs[id] = true
+		if _, ok := commentByID[id]; !ok {
+			m.loadedCommentIDs[id] = true
+		}
 	}
 
-	// Match comments to file positions
+	// Match comments to file positions. Matched IDs are marked loaded after
+	// the loop, so every file in this range that holds the line shows it.
 	loaded := 0
+	var matched []string
 	for _, mapping := range mappings {
 		file := m.files[mapping.fileIdx]
 		fileLines := getFileLinesForMatching(file)
@@ -306,8 +319,12 @@ func (m *Model) matchCommentsForFiles(startIdx, endIdx int) int {
 				newLineNum: result.Line,
 			}
 			m.appendCommentToThread(key, c)
+			matched = append(matched, id)
 			loaded++
 		}
+	}
+	for _, id := range matched {
+		m.loadedCommentIDs[id] = true
 	}
 
 	return loaded
@@ -340,8 +357,13 @@ func (m *Model) reloadComments() int {
 }
 
 // getFileLinesForMatching extracts file lines suitable for comment matching.
-// It uses the new/left side line content from the file pairs.
+// It uses the full new-side content when it has been fetched (the full-file
+// view shows lines past the last hunk, and they can be commented on),
+// otherwise the new/left side line content from the file pairs.
 func getFileLinesForMatching(file sidebyside.FilePair) []string {
+	if len(file.NewContent) > 0 {
+		return file.NewContent
+	}
 	// Build a map of line number -> content from the pairs
 	lineMap := make(map[int]string)
 	maxLine := 0
@@ -370,47 +392,42 @@ func getFileLinesForMatching(file sidebyside.FilePair) []string {
 	return lines
 }
 
-// persistComment saves a comment to the git store.
-// Returns the full comment object on success, or nil on error.
-func (m *Model) persistComment(key commentKey, text string) *ticketdb.Comment {
+// persistComment saves the comment being edited in the current window to the
+// git store: a new comment at key, or, when commentEditID is set, new text for
+// that stored comment. It returns the comment as stored, (nil, nil) when there
+// is no store, and an error when the write failed, so the caller can keep the
+// draft and report it instead of dropping it.
+func (m *Model) persistComment(key commentKey, text string) (*ticketdb.Comment, error) {
 	if m.commentStore == nil {
-		return nil
+		return nil, nil
+	}
+	if id := m.w().commentEditID; id != "" {
+		return m.persistCommentText(id, text)
 	}
 
 	// Get file info
 	if key.fileIndex < 0 || key.fileIndex >= len(m.files) {
-		return nil
+		return nil, fmt.Errorf("file %d is not loaded", key.fileIndex)
 	}
 	file := m.files[key.fileIndex]
 
 	// Get context for the line
 	fileLines := getFileLinesForMatching(file)
 	if key.newLineNum < 1 || key.newLineNum > len(fileLines) {
-		return nil
+		return nil, fmt.Errorf("line %d of %s is not loaded", key.newLineNum, cleanFilePath(file.NewPath))
 	}
 
 	ctx := ticketdb.ExtractContextForLine(fileLines, key.newLineNum)
 	now := time.Now()
 
-	// Check if we're updating an existing persisted comment.
-	existingID := m.w().commentEditID
-
 	c := &ticketdb.Comment{
-		ID:      existingID, // Empty for new, existing ID for update
 		Text:    text,
 		File:    cleanFilePath(file.NewPath),
 		Line:    key.newLineNum,
 		Context: ctx,
 		Anchor:  ctx.ComputeAnchor(),
+		Created: now,
 		Updated: now,
-	}
-
-	// Preserve created time from existing comment, or set for new
-	var existing *ticketdb.Comment
-	if existingID == "" {
-		c.Created = now
-	} else if existing = m.findCommentInThread(key, existingID); existing != nil {
-		c.Created = existing.Created
 	}
 
 	// Get current git state for metadata
@@ -440,18 +457,12 @@ func (m *Model) persistComment(key commentKey, text string) *ticketdb.Comment {
 		c.BranchHead = m.pr.HeadOID
 		c.PRRemote = m.pr.Repo
 		c.PR = m.pr.Number
-	} else if existing != nil && existing.PR > 0 {
-		// Editing a PR comment outside a PR view keeps its PR provenance.
-		c.Branch = existing.Branch
-		c.BranchHead = existing.BranchHead
-		c.PRRemote = existing.PRRemote
-		c.PR = existing.PR
 	}
 
 	// Write to store
 	id, err := m.commentStore.WriteComment(c)
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	c.ID = id
 
@@ -461,21 +472,33 @@ func (m *Model) persistComment(key commentKey, text string) *ticketdb.Comment {
 		m.commentIndex.Add(c.File, id)
 	}
 
-	return c
+	return c, nil
 }
 
-// deletePersistedComment removes a specific comment from the git store by ID.
-func (m *Model) deletePersistedComment(key commentKey, commentID string) {
+// persistCommentText changes the text of a stored comment and nothing else.
+// It reads the stored comment and writes it back in one locked cycle, so the
+// rest of the record (resolved state, status, ticket fields, anchor, PR
+// provenance) and any change made elsewhere since the TUI loaded it survive.
+func (m *Model) persistCommentText(id, text string) (*ticketdb.Comment, error) {
+	now := time.Now()
+	return m.commentStore.UpdateComment(id, func(c *ticketdb.Comment) error {
+		c.Text = text
+		c.Updated = now
+		return nil
+	})
+}
+
+// deletePersistedComment removes a comment from the git store by ID, and from
+// the in-memory index once the store has dropped it.
+func (m *Model) deletePersistedComment(commentID string) error {
 	if m.commentStore == nil || commentID == "" {
-		return
+		return nil
 	}
-
-	// Delete from store (ignore errors - best effort)
-	_ = m.commentStore.DeleteComment(commentID)
-
-	// Keep in-memory index in sync
-	if m.commentIndex != nil && key.fileIndex >= 0 && key.fileIndex < len(m.files) {
-		file := m.files[key.fileIndex]
-		m.commentIndex.Remove(cleanFilePath(file.NewPath), commentID)
+	if err := m.commentStore.DeleteComment(commentID); err != nil {
+		return err
 	}
+	if m.commentIndex != nil {
+		m.commentIndex.RemoveID(commentID)
+	}
+	return nil
 }
