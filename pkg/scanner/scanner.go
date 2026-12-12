@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"hash"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -232,7 +233,20 @@ func blobHasher(blobSHA string, size int64) hash.Hash {
 // caller caching the result under blobSHA knows the content it scanned is that
 // blob: not a file edited since git was asked, nor a checkout that a filter,
 // working-tree-encoding or line-ending conversion made differ from the blob.
+//
+// A path that isn't there, or isn't a regular file once symlinks are followed,
+// has no markers: git lists a tracked file deleted without staging, one outside
+// a sparse checkout, and a symlink to a FIFO (whose open would block the scan)
+// or a directory.
 func scanFile(path string, lang language, markers []Marker, blobSHA string) (out []Match, verified bool, err error) {
+	if info, err := os.Stat(path); err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	} else if !info.Mode().IsRegular() {
+		return nil, false, nil
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, false, err
@@ -284,16 +298,19 @@ func scanFile(path string, lang language, markers []Marker, blobSHA string) (out
 		trimmed := strings.TrimSpace(text)
 
 		segments := commentSegments(text, lang)
-		if len(segments) == 0 {
-			// No comment on this line. Flush any pending preceding-line
-			// suppressions onto the first non-blank, non-comment line.
-			if len(pending) > 0 && trimmed != "" {
-				for _, p := range pending {
-					p.line = lineNum
-					suppressions = append(suppressions, p)
-				}
-				pending = nil
+		// Flush any pending preceding-line suppressions onto the first
+		// non-blank line that holds code: one with no comment, or one whose
+		// first comment has code before it ("f() // RPT ..."), so a trailing
+		// annotation there is suppressed. A comment-only line keeps them
+		// pending.
+		if len(pending) > 0 && trimmed != "" && (len(segments) == 0 || !segments[0].isWholeLine) {
+			for _, p := range pending {
+				p.line = lineNum
+				suppressions = append(suppressions, p)
 			}
+			pending = nil
+		}
+		if len(segments) == 0 {
 			continue
 		}
 

@@ -3,7 +3,6 @@ package main
 import (
 	"fmt"
 	"os"
-	"os/exec"
 	"strings"
 
 	"github.com/mattduck/diffyduck/pkg/rpconfig"
@@ -80,7 +79,7 @@ func flagTakesValue(flag string) bool {
 
 func generateCompletions(ctx completionContext, ruleCodes ruleCodesFunc) []string {
 	if ctx.expectFlagValue != "" {
-		return completeFlagValue(ctx.expectFlagValue, ctx.current, ruleCodes)
+		return completeFlagValue(ctx.cmd, ctx.expectFlagValue, ctx.current, ruleCodes)
 	}
 
 	if strings.HasPrefix(ctx.current, "-") {
@@ -119,9 +118,18 @@ func generateCompletions(ctx completionContext, ruleCodes ruleCodesFunc) []strin
 	return nil
 }
 
-func completeFlagValue(flag, prefix string, ruleCodes ruleCodesFunc) []string {
+func completeFlagValue(cmd, flag, prefix string, ruleCodes ruleCodesFunc) []string {
 	switch flag {
 	case "-select", "-extend-select":
+		// check validates annotations, so it accepts only the built-in check
+		// codes; a config rule code there is an error.
+		if cmd == "check" {
+			var codes []string
+			for _, r := range rpconfig.BuiltinRules() {
+				codes = append(codes, r.Code)
+			}
+			return filterPrefix(codes, prefix)
+		}
 		if ruleCodes != nil {
 			codes := ruleCodes()
 			return filterPrefix(codes, prefix)
@@ -182,14 +190,14 @@ func filterPrefix(items []string, prefix string) []string {
 // listRefs returns local branch and tag names from the current git repo.
 func listRefs() []string {
 	var refs []string
-	if out, err := exec.Command("git", "branch", "--format=%(refname:short)").Output(); err == nil {
+	if out, err := gitCmd("", "branch", "--format=%(refname:short)").Output(); err == nil {
 		for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
 			if line != "" {
 				refs = append(refs, line)
 			}
 		}
 	}
-	if out, err := exec.Command("git", "tag").Output(); err == nil {
+	if out, err := gitCmd("", "tag").Output(); err == nil {
 		for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
 			if line != "" {
 				refs = append(refs, line)

@@ -668,6 +668,48 @@ func TestRealGit_ListFiles_Integration(t *testing.T) {
 	assert.False(t, got[filepath.Join(".docs-venv", "ignored.go")], "gitignored file should be excluded")
 }
 
+// TestRealGit_ListFiles_QuotedAndConflictedPaths: a path git would quote under
+// core.quotePath comes back as its real name, and a path in a merge conflict is
+// listed once, not once per index stage (RVW 211, 149).
+func TestRealGit_ListFiles_QuotedAndConflictedPaths(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not available")
+	}
+	tmpDir := t.TempDir()
+	runGit(t, tmpDir, "init", "-q", "-b", "main")
+	runGit(t, tmpDir, "config", "core.quotePath", "true")
+	env := []string{
+		"GIT_AUTHOR_NAME=Test", "GIT_AUTHOR_EMAIL=test@test.com",
+		"GIT_COMMITTER_NAME=Test", "GIT_COMMITTER_EMAIL=test@test.com",
+	}
+	commit := func(msg string) {
+		runGit(t, tmpDir, "add", "-A")
+		runGitWithEnv(t, tmpDir, env, "commit", "--no-verify", "-q", "-m", msg)
+	}
+	writeFile(t, tmpDir, "café.go", "package main\n")
+	writeFile(t, tmpDir, "conflict.go", "base\n")
+	commit("base")
+	runGit(t, tmpDir, "checkout", "-q", "-b", "other")
+	writeFile(t, tmpDir, "conflict.go", "other\n")
+	commit("other")
+	runGit(t, tmpDir, "checkout", "-q", "main")
+	writeFile(t, tmpDir, "conflict.go", "main\n")
+	commit("main")
+	cmd := exec.Command("git", "merge", "other")
+	cmd.Dir = tmpDir
+	cmd.Env = append(gitenv.Strip(os.Environ()), env...)
+	_ = cmd.Run() // conflicts, by design
+	writeFile(t, tmpDir, "naïve.go", "package main\n")
+
+	files, err := NewWithDir(tmpDir).ListFiles()
+	require.NoError(t, err)
+	assert.ElementsMatch(t, []string{"café.go", "conflict.go", "naïve.go"}, files)
+
+	untracked, err := NewWithDir(tmpDir).ListUntrackedFiles()
+	require.NoError(t, err)
+	assert.Equal(t, []string{"naïve.go"}, untracked)
+}
+
 // TestRealGit_ListFiles_FromSubdirectory verifies the listing covers the whole
 // repo with repo-relative paths even when RealGit.Dir is a subdirectory.
 // Bare `git ls-files` restricts output to the cwd's subtree and prints

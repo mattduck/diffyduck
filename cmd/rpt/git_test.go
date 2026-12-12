@@ -1,0 +1,222 @@
+package main
+
+import (
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"syscall"
+	"testing"
+
+	"github.com/mattduck/diffyduck/pkg/gitenv"
+)
+
+// clearRepoVars unsets the inherited repo-location variables for the test, so
+// a GIT_DIR from a hook running the tests can't reach the real repository.
+func clearRepoVars(t *testing.T) {
+	t.Helper()
+	for _, v := range gitenv.RepoVars {
+		if _, ok := os.LookupEnv(v); ok {
+			t.Setenv(v, "")
+			os.Unsetenv(v)
+		}
+	}
+}
+
+func rptGit(t *testing.T, dir string, args ...string) {
+	t.Helper()
+	cmd := exec.Command("git", args...)
+	cmd.Dir = dir
+	cmd.Env = append(gitenv.Strip(os.Environ()),
+		"GIT_AUTHOR_NAME=Test", "GIT_AUTHOR_EMAIL=test@test.com",
+		"GIT_COMMITTER_NAME=Test", "GIT_COMMITTER_EMAIL=test@test.com")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git %v: %v\n%s", args, err, out)
+	}
+}
+
+func writeTree(t *testing.T, root string, files map[string]string) {
+	t.Helper()
+	for name, body := range files {
+		p := filepath.Join(root, filepath.FromSlash(name))
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// newRptRepo creates a repo with core.quotePath on and, if files is non-empty,
+// one commit holding them.
+func newRptRepo(t *testing.T, files map[string]string) string {
+	t.Helper()
+	clearRepoVars(t)
+	root := t.TempDir()
+	if r, err := filepath.EvalSymlinks(root); err == nil {
+		root = r
+	}
+	rptGit(t, root, "init", "-q", "-b", "main")
+	rptGit(t, root, "config", "core.quotePath", "true")
+	if len(files) > 0 {
+		writeTree(t, root, files)
+		rptGit(t, root, "add", "-A")
+		rptGit(t, root, "commit", "-q", "--no-verify", "-m", "initial")
+	}
+	return root
+}
+
+func rels(t *testing.T, root string, abs []string) []string {
+	t.Helper()
+	var out []string
+	for _, p := range abs {
+		r, err := filepath.Rel(root, p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, filepath.ToSlash(r))
+	}
+	slices.Sort(out)
+	return out
+}
+
+// rpt show on the root commit lists its files (RVW 427).
+func TestDiffedFilesShowRootCommit(t *testing.T) {
+	root := newRptRepo(t, map[string]string{"a.go": "package a\n", "café.go": "package a\n"})
+	got, err := diffedFiles(root, nil, true, false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"a.go", "café.go"}; !slices.Equal(rels(t, root, got), want) {
+		t.Errorf("show HEAD = %q, want %q", rels(t, root, got), want)
+	}
+}
+
+// rpt diff -a in a repo with no commit lists staged and untracked files
+// rather than failing on the missing HEAD (RVW 961).
+func TestDiffedFilesUnbornHead(t *testing.T) {
+	root := newRptRepo(t, nil)
+	writeTree(t, root, map[string]string{"staged.go": "x\n", "untracked.go": "x\n"})
+	rptGit(t, root, "add", "staged.go")
+	got, err := diffedFiles(root, nil, false, false, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"staged.go", "untracked.go"}; !slices.Equal(rels(t, root, got), want) {
+		t.Errorf("diff -a = %q, want %q", rels(t, root, got), want)
+	}
+}
+
+// A path git quotes under core.quotePath keeps its real name in the diff
+// listing (RVW 211).
+func TestDiffedFilesQuotedPath(t *testing.T) {
+	root := newRptRepo(t, map[string]string{"café.go": "package a\n"})
+	writeTree(t, root, map[string]string{"café.go": "package b\n"})
+	got, err := diffedFiles(root, nil, false, false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"café.go"}; !slices.Equal(rels(t, root, got), want) {
+		t.Errorf("diff = %q, want %q", rels(t, root, got), want)
+	}
+}
+
+// The scan/ls file list keeps quoted paths' real names, lists a conflicted
+// path once, and leaves out tracked paths missing from the working tree and
+// paths that aren't regular files (RVW 211, 149, 507, 455, 872).
+func TestGitFilesUnder(t *testing.T) {
+	root := newRptRepo(t, map[string]string{
+		"café.go": "package a\n", "conflict.go": "base\n", "deleted.go": "package a\n",
+	})
+	rptGit(t, root, "checkout", "-q", "-b", "other")
+	writeTree(t, root, map[string]string{"conflict.go": "other\n"})
+	rptGit(t, root, "commit", "-q", "--no-verify", "-am", "other")
+	rptGit(t, root, "checkout", "-q", "main")
+	writeTree(t, root, map[string]string{"conflict.go": "main\n"})
+	rptGit(t, root, "commit", "-q", "--no-verify", "-am", "main")
+	merge := exec.Command("git", "merge", "other")
+	merge.Dir = root
+	merge.Env = append(gitenv.Strip(os.Environ()), "GIT_COMMITTER_NAME=T", "GIT_COMMITTER_EMAIL=t@t", "GIT_AUTHOR_NAME=T", "GIT_AUTHOR_EMAIL=t@t")
+	_ = merge.Run() // conflicts, by design
+
+	if err := os.Remove(filepath.Join(root, "deleted.go")); err != nil {
+		t.Fatal(err)
+	}
+	fifo := filepath.Join(t.TempDir(), "fifo")
+	if err := syscall.Mkfifo(fifo, 0o644); err != nil {
+		t.Skip("mkfifo:", err)
+	}
+	if err := os.Symlink(fifo, filepath.Join(root, "stream.go")); err != nil {
+		t.Fatal(err)
+	}
+
+	got, ok := newScanTargetCache().gitFilesUnder(root)
+	if !ok {
+		t.Fatal("gitFilesUnder: not a git repo")
+	}
+	if want := []string{"café.go", "conflict.go"}; !slices.Equal(rels(t, root, got), want) {
+		t.Errorf("gitFilesUnder = %q, want %q", rels(t, root, got), want)
+	}
+}
+
+// rpt's git calls pinned to the repo root ignore an inherited GIT_COMMON_DIR,
+// which would otherwise read objects from another repository.
+func TestRptGitIgnoresInheritedCommonDir(t *testing.T) {
+	root := newRptRepo(t, map[string]string{"a.go": "package a\n"})
+	other := newRptRepo(t, map[string]string{"b.go": "package b\n"})
+	t.Setenv("GIT_COMMON_DIR", filepath.Join(other, ".git"))
+
+	got, err := diffedFiles(root, nil, true, false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"a.go"}; !slices.Equal(rels(t, root, got), want) {
+		t.Errorf("show HEAD = %q, want %q", rels(t, root, got), want)
+	}
+}
+
+// A relative -config path still scopes files by its include globs, so a
+// malformed annotation in scope is reported (RVW 417).
+func TestCheckRelativeConfig(t *testing.T) {
+	dir := t.TempDir()
+	writeTree(t, dir, map[string]string{
+		"revparrot.toml": "[revparrot]\ninclude = [\"src/**\"]\n",
+		"src/a.go":       "package a\n// RPT malformed\n",
+	})
+	t.Chdir(dir)
+	if got := cmdCheck([]string{"-config", "revparrot.toml", "-select", "rpt-syntax"}); got != 1 {
+		t.Errorf("cmdCheck(-config revparrot.toml) = %d, want 1", got)
+	}
+}
+
+// A well-formed annotation does not hide a malformed one on the same line
+// (RVW 831).
+func TestCheckValidAndMalformedOnOneLine(t *testing.T) {
+	dir := t.TempDir()
+	writeTree(t, dir, map[string]string{
+		"a.go":    "package a\n\nvar x = 1 /* RPT fix(x): ok */ /* RPT malformed */\n",
+		"good.go": "package a\n\nvar y = 1 /* RPT fix(x): ok */\n",
+	})
+	if got := cmdCheck([]string{"-select", "rpt-syntax", filepath.Join(dir, "a.go")}); got != 1 {
+		t.Errorf("cmdCheck(a.go) = %d, want 1", got)
+	}
+	if got := cmdCheck([]string{"-select", "rpt-syntax", filepath.Join(dir, "good.go")}); got != 0 {
+		t.Errorf("cmdCheck(good.go) = %d, want 0", got)
+	}
+}
+
+// rpt check -select completes only the built-in check codes, which are all it
+// accepts; other commands still offer the config's rule codes (RVW 753).
+func TestSelectCompletionForCheckOffersBuiltinsOnly(t *testing.T) {
+	codes := func() []string { return []string{"use-x", "rpt-syntax"} }
+	got := generateCompletions(parseCompletionContext([]string{"check", "-select", ""}), codes)
+	want := []string{"rpt-syntax", "rpt-unknown-scope", "rpt-type-mismatch"}
+	if !slices.Equal(got, want) {
+		t.Errorf("check -select completions = %q, want %q", got, want)
+	}
+	got = generateCompletions(parseCompletionContext([]string{"diff", "-select", "use"}), codes)
+	if !slices.Equal(got, []string{"use-x"}) {
+		t.Errorf("diff -select completions = %q, want [use-x]", got)
+	}
+}

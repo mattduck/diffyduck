@@ -408,7 +408,7 @@ func TestRepoCache_NilScansWithoutCache(t *testing.T) {
 // languages.go. If this test fails you changed the scanning code: if the
 // change can alter what any file scans to, bump markerCacheVersion; either way,
 // update the pinned hash.
-const pinnedScannerSource = "2:874265412983a9b3fba42a3de9daf92b902d873c125fa7bb178e4638c9d54b15"
+const pinnedScannerSource = "3:43f8ef5e806cc13e15bef51f61adce255b3465091909ea4102f8767a2b7273f1"
 
 func TestMarkerCacheVersionPinned(t *testing.T) {
 	h := sha256.New()
@@ -445,12 +445,20 @@ func TestScanFilesMarkers_ParallelKeepsOrderAndFirstError(t *testing.T) {
 		t.Fatalf("order not preserved: %v", got[:5])
 	}
 
+	// A missing file is skipped, so the failures are unreadable files.
+	if os.Geteuid() == 0 {
+		t.Skip("root can read a mode-000 file")
+	}
 	bad := append([]string{}, paths...)
-	bad[150] = filepath.Join(dir, "missing-b.go")
-	bad[40] = filepath.Join(dir, "missing-a.go")
+	for i, name := range map[int]string{150: "unreadable-b.go", 40: "unreadable-a.go"} {
+		bad[i] = write(t, dir, name, "// TODO\n")
+		if err := os.Chmod(bad[i], 0); err != nil {
+			t.Fatal(err)
+		}
+	}
 	_, err = ScanFilesMarkers(bad, DefaultMarkers())
-	if err == nil || !strings.Contains(err.Error(), "missing-a.go") {
-		t.Fatalf("err = %v, want the earliest missing file", err)
+	if err == nil || !strings.Contains(err.Error(), "unreadable-a.go") {
+		t.Fatalf("err = %v, want the earliest unreadable file", err)
 	}
 }
 

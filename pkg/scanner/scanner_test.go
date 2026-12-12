@@ -4,7 +4,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/mattduck/diffyduck/pkg/scanner"
 )
@@ -340,5 +342,64 @@ func TestScanDir_KeepDirPrunes(t *testing.T) {
 	}
 	if len(vs) != 1 || vs[0].Code != "r1" {
 		t.Fatalf("expected only r1 (pruned .git), got %v", vs)
+	}
+}
+
+// A whole-line NORPT applies to the next code line even when that line carries
+// a trailing annotation (RVW 577).
+func TestScanFile_NorptPrecedingLineSuppressesTrailingAnnotation(t *testing.T) {
+	dir := t.TempDir()
+	for _, tc := range []struct {
+		name, src string
+		want      int
+	}{
+		{"suppressed.go", "package p\n// NORPT(x)\nvar _ = f() // RPT fix(x): issue\n", 0},
+		{"other-code.go", "package p\n// NORPT(y)\nvar _ = f() // RPT fix(x): issue\n", 1},
+		{"unsuppressed.go", "package p\nvar _ = f() // RPT fix(x): issue\n", 1},
+		// A comment-only line in between keeps the suppression pending.
+		{"comment-between.go", "package p\n// NORPT(x)\n// RPT fix(x): on a comment line\nvar _ = f() // RPT fix(x): issue\n", 1},
+	} {
+		vs, err := scanner.ScanFile(writeFile(t, dir, tc.name, tc.src))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(vs) != tc.want {
+			t.Errorf("%s: got %d violations %v, want %d", tc.name, len(vs), vs, tc.want)
+		}
+	}
+}
+
+// Paths git lists that aren't regular files in the working tree are skipped,
+// not fatal and not opened: a deleted tracked file (RVW 507) and a symlink to a
+// FIFO, whose open would block forever (RVW 872).
+func TestScanFilesMarkers_SkipsAbsentAndNonRegular(t *testing.T) {
+	dir := t.TempDir()
+	real := writeFile(t, dir, "real.go", "package p\n// TODO: kept\n")
+	fifo := filepath.Join(dir, "fifo")
+	if err := syscall.Mkfifo(fifo, 0o644); err != nil {
+		t.Skip("mkfifo:", err)
+	}
+	link := filepath.Join(dir, "stream.go")
+	if err := os.Symlink(fifo, link); err != nil {
+		t.Fatal(err)
+	}
+	paths := []string{filepath.Join(dir, "deleted.go"), link, real}
+
+	type result struct {
+		n   int
+		err error
+	}
+	done := make(chan result, 1)
+	go func() {
+		ms, err := scanner.ScanFilesMarkers(paths, scanner.DefaultMarkers())
+		done <- result{len(ms), err}
+	}()
+	select {
+	case r := <-done:
+		if r.err != nil || r.n != 1 {
+			t.Errorf("got %d matches, err %v; want 1 match from real.go", r.n, r.err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("scan blocked on the FIFO")
 	}
 }

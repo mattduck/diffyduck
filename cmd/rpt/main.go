@@ -15,6 +15,8 @@ import (
 	"strings"
 
 	"github.com/charmbracelet/lipgloss"
+	"github.com/mattduck/diffyduck/pkg/gitenv"
+	"github.com/mattduck/diffyduck/pkg/gitls"
 	"github.com/mattduck/diffyduck/pkg/rpconfig"
 	"github.com/mattduck/diffyduck/pkg/scanner"
 	"github.com/muesli/termenv"
@@ -452,7 +454,7 @@ Exit codes:
 			}
 			cfg = nil // not found: scan unfiltered
 		} else {
-			cfgRoot = filepath.Dir(cfgPath)
+			cfgRoot = configRoot(cfgPath)
 		}
 	}
 
@@ -575,9 +577,9 @@ Exit codes:
 	// rpt-syntax: loose scan to find malformed RPT annotations not caught by the
 	// strict scanner. Subtract the strict-scan locations to avoid double-reporting.
 	if activeChecks[rpconfig.CodeRPTSyntax] {
-		strictSet := make(map[fileLineKey]bool, len(rawCodeViolations))
+		strictSet := make(map[fileLineKey]int, len(rawCodeViolations))
 		for _, v := range rawCodeViolations {
-			strictSet[fileLineKey{v.File, v.Line}] = true
+			strictSet[fileLineKey{v.File, v.Line}]++
 		}
 		syntaxViols, syntaxErr := gatherSyntaxViolations(cache, targets, strictSet, matcher, cfgRoot)
 		if syntaxErr != nil {
@@ -885,7 +887,7 @@ Exit codes:
 				return 2
 			}
 		} else {
-			cfgRoot = filepath.Dir(cfgPath)
+			cfgRoot = configRoot(cfgPath)
 		}
 	}
 
@@ -1065,7 +1067,7 @@ Exit codes:
 				return 2
 			}
 		} else {
-			cfgRoot = filepath.Dir(cfgPath)
+			cfgRoot = configRoot(cfgPath)
 		}
 	}
 
@@ -1187,7 +1189,7 @@ Exit codes:
 				return 2
 			}
 		} else {
-			cfgRoot = filepath.Dir(cfgPath)
+			cfgRoot = configRoot(cfgPath)
 		}
 	}
 
@@ -1338,7 +1340,7 @@ func printLsJSON(w io.Writer, root string, groups []ruleFileGroup) int {
 // gitTopLevel returns the absolute path of the git repository root, found from
 // the current working directory.
 func gitTopLevel() (string, error) {
-	out, err := exec.Command("git", "rev-parse", "--show-toplevel").Output()
+	out, err := gitCmd("", "rev-parse", "--show-toplevel").Output()
 	if err != nil {
 		if exitErr, ok := err.(*exec.ExitError); ok {
 			return "", fmt.Errorf("git rev-parse: %s", strings.TrimSpace(string(exitErr.Stderr)))
@@ -1362,21 +1364,15 @@ func diffedFiles(gitRoot string, refs []string, showMode, cached, includeUntrack
 	var files []string
 	seen := make(map[string]bool)
 
-	add := func(line string) {
-		line = strings.TrimSpace(line)
-		if line == "" {
-			return
-		}
-		abs := filepath.Clean(filepath.Join(gitRoot, line))
-		if !seen[abs] {
-			seen[abs] = true
-			files = append(files, abs)
-		}
-	}
-
+	// Every listing is read with -z, so a path git would quote under
+	// core.quotePath (non-ASCII, quotes, control characters) keeps its name.
 	addOutput := func(out []byte) {
-		for _, line := range strings.Split(string(out), "\n") {
-			add(line)
+		for _, rel := range gitls.Parse(out) {
+			abs := filepath.Clean(filepath.Join(gitRoot, rel))
+			if !seen[abs] {
+				seen[abs] = true
+				files = append(files, abs)
+			}
 		}
 	}
 
@@ -1391,19 +1387,20 @@ func diffedFiles(gitRoot string, refs []string, showMode, cached, includeUntrack
 	case showMode:
 		// Single-commit mode: list files changed in the commit.
 		// git diff-tree is more reliable than git show --name-only since it
-		// never outputs the commit message.
+		// never outputs the commit message. --root lists a root commit's
+		// files against the empty tree; without it diff-tree prints nothing.
 		ref := "HEAD"
 		if len(refs) == 1 {
 			ref = refs[0]
 		}
-		out, err := exec.Command("git", "-C", gitRoot, "diff-tree", "--no-commit-id", "-r", "--name-only", ref).Output()
+		out, err := gitCmd(gitRoot, "diff-tree", "--no-commit-id", "-r", "--root", "--name-only", "-z", ref).Output()
 		if err != nil {
 			return nil, gitErr("git diff-tree", err)
 		}
 		addOutput(out)
 
 	case cached:
-		out, err := exec.Command("git", "-C", gitRoot, "diff", "--name-only", "--cached").Output()
+		out, err := gitCmd(gitRoot, "diff", "--name-only", "-z", "--cached").Output()
 		if err != nil {
 			return nil, gitErr("git diff --cached", err)
 		}
@@ -1411,27 +1408,29 @@ func diffedFiles(gitRoot string, refs []string, showMode, cached, includeUntrack
 
 	case len(refs) > 0:
 		// Explicit ref(s): pass through to git diff.
-		gitArgs := append([]string{"-C", gitRoot, "diff", "--name-only"}, refs...)
-		out, err := exec.Command("git", gitArgs...).Output()
+		gitArgs := append([]string{"diff", "--name-only", "-z"}, refs...)
+		out, err := gitCmd(gitRoot, gitArgs...).Output()
 		if err != nil {
 			return nil, gitErr("git diff", err)
 		}
 		addOutput(out)
 
 	default:
-		// Working-tree mode: staged + unstaged vs HEAD.
-		out, err := exec.Command("git", "-C", gitRoot, "diff", "--name-only", "HEAD").Output()
-		if err != nil {
-			// No HEAD yet (empty repo) — not fatal.
-			if exitErr, ok := err.(*exec.ExitError); ok && len(exitErr.Stderr) > 0 {
-				return nil, gitErr("git diff", err)
-			}
-		} else {
-			addOutput(out)
+		// Working-tree mode: staged + unstaged vs HEAD. With no commit yet
+		// (an unborn HEAD) there is nothing to diff against, so list what is
+		// staged: git diff --cached compares the index with the empty tree.
+		args := []string{"diff", "--name-only", "-z", "HEAD"}
+		if gitCmd(gitRoot, "rev-parse", "-q", "--verify", "HEAD^{commit}").Run() != nil {
+			args = []string{"diff", "--name-only", "-z", "--cached"}
 		}
+		out, err := gitCmd(gitRoot, args...).Output()
+		if err != nil {
+			return nil, gitErr("git diff", err)
+		}
+		addOutput(out)
 
 		if includeUntracked {
-			out, err = exec.Command("git", "-C", gitRoot, "ls-files", "--others", "--exclude-standard").Output()
+			out, err = gitCmd(gitRoot, "ls-files", "-z", "--others", "--exclude-standard").Output()
 			if err != nil {
 				return nil, gitErr("git ls-files", err)
 			}
@@ -1440,6 +1439,32 @@ func diffedFiles(gitRoot string, refs []string, showMode, cached, includeUntrack
 	}
 
 	return files, nil
+}
+
+// gitCmd returns a git command, run as git -C dir when dir is set. Its
+// environment comes from gitenv.For: a command pinned to a directory drops the
+// inherited repo-location variables (GIT_DIR, GIT_COMMON_DIR, ...), so a hook's
+// or a linked worktree's values cannot send it to another repository; one run
+// in the current directory honours a GIT_DIR the user set, as git would.
+func gitCmd(dir string, args ...string) *exec.Cmd {
+	if dir != "" {
+		args = append([]string{"-C", dir}, args...)
+	}
+	cmd := exec.Command("git", args...)
+	cmd.Env = gitenv.For(dir)
+	return cmd
+}
+
+// configRoot returns the absolute directory of the config file at cfgPath.
+// Include and exclude globs are matched against paths relative to it, and the
+// scanned paths are absolute, so a relative root (from a relative -config)
+// would make every relative path fail and drop every file from scope.
+func configRoot(cfgPath string) string {
+	dir := filepath.Dir(cfgPath)
+	if abs, err := filepath.Abs(dir); err == nil {
+		return abs
+	}
+	return dir
 }
 
 // walkOptions builds scanner walk predicates from the matcher. Version-control
@@ -1483,17 +1508,20 @@ func (c *scanTargetCache) gitFilesUnder(dir string) (files []string, ok bool) {
 	if cached, seen := c.dirs[dir]; seen {
 		return cached, cached != nil
 	}
-	out, err := exec.Command("git", "-C", dir, "ls-files", "--cached", "--others", "--exclude-standard").Output()
+	out, err := gitCmd(dir, "ls-files", "-z", "--cached", "--others", "--exclude-standard").Output()
 	if err != nil {
 		c.dirs[dir] = nil // not a git repo (or git failed): remember to fall back
 		return nil, false
 	}
+	// -z keeps a quoted path's real name and Parse lists a conflicted path
+	// once, not once per index stage. A tracked path missing from the working
+	// tree (deleted without staging, outside a sparse checkout), and one that
+	// is not a regular file, is left out: there is nothing to scan or review.
 	abs := []string{} // non-nil so an empty git repo is cached as "git, no files"
-	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
-		if line == "" {
-			continue
+	for _, rel := range gitls.Parse(out) {
+		if p := filepath.Join(dir, rel); gitls.Present(p) {
+			abs = append(abs, p)
 		}
-		abs = append(abs, filepath.Join(dir, line))
 	}
 	c.dirs[dir] = abs
 	return abs, true
@@ -1564,6 +1592,9 @@ func relTo(root, path string) string {
 	if root == "" {
 		return filepath.ToSlash(path)
 	}
+	if r, err := filepath.Abs(root); err == nil {
+		root = r
+	}
 	abs, err := filepath.Abs(path)
 	if err != nil {
 		return filepath.ToSlash(path)
@@ -1618,10 +1649,13 @@ type fileLineKey struct {
 }
 
 // gatherSyntaxViolations runs a loose RPT scan (with NORPT suppression) over the
-// resolved scan targets and returns rpt-syntax violations for matches not present
-// in strictSet (which contains the well-formed annotations found by a prior
-// strict scan).
-func gatherSyntaxViolations(cache *scanner.RepoCache, targets []string, strictSet map[fileLineKey]bool, matcher *rpconfig.Matcher, cfgRoot string) ([]scanner.Violation, error) {
+// resolved scan targets and returns rpt-syntax violations for the loose matches
+// the strict scan did not account for. strictSet counts the well-formed
+// annotations a prior strict scan found on each line. Every well-formed
+// annotation also matches the loose form, so the first strictSet[line] loose
+// matches on a line are the well-formed ones and any beyond them are malformed:
+// a valid annotation does not hide a malformed one beside it.
+func gatherSyntaxViolations(cache *scanner.RepoCache, targets []string, strictSet map[fileLineKey]int, matcher *rpconfig.Matcher, cfgRoot string) ([]scanner.Violation, error) {
 	looseRPT := scanner.Marker{Keyword: "RPT", Strict: false, Suppress: "NORPT"}
 	ms, err := cache.ScanFiles(targets, []scanner.Marker{looseRPT})
 	if err != nil {
@@ -1629,8 +1663,9 @@ func gatherSyntaxViolations(cache *scanner.RepoCache, targets []string, strictSe
 	}
 	var out []scanner.Violation
 	for _, m := range ms {
-		if strictSet[fileLineKey{m.File, m.Line}] {
-			continue // well-formed annotation already reported
+		if k := (fileLineKey{m.File, m.Line}); strictSet[k] > 0 {
+			strictSet[k]-- // well-formed annotation already reported
+			continue
 		}
 		if matcher != nil && !matcher.Keep(rpconfig.CodeRPTSyntax, relTo(cfgRoot, m.File)) {
 			continue

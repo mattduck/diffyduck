@@ -21,7 +21,7 @@ import (
 // the scanning rules (scanner.go, languages.go) could change what a file
 // scans to; TestMarkerCacheVersionPinned fails on any edit to those files
 // until its pinned hash is updated, as a prompt to decide.
-const markerCacheVersion = 2
+const markerCacheVersion = 3
 
 // markerCacheTTLDays is how long an entry may go unused before Save prunes it.
 // Pruning is by age rather than by the current index, because worktrees share

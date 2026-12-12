@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/mattduck/diffyduck/pkg/gitenv"
+	"github.com/mattduck/diffyduck/pkg/gitls"
 )
 
 // DefaultContext is the number of context lines to include around changes.
@@ -830,9 +831,10 @@ func (g *RealGit) GetFileContentReader(ref, path string) (io.ReadCloser, func(ea
 // working directory: `git ls-files` otherwise restricts output to the cwd's
 // subtree and prints cwd-relative paths, so a caller below the repo root would
 // silently see only part of the repo. `--full-name` fixes the paths and the
-// `:/` pathspec (repo root) lifts the restriction.
+// `:/` pathspec (repo root) lifts the restriction. The listing is read with -z,
+// so a path git would quote comes back as its real name.
 func (g *RealGit) ListUntrackedFiles() ([]string, error) {
-	cmd := g.command("ls-files", "--others", "--exclude-standard", "--full-name", "--", ":/")
+	cmd := g.command("ls-files", "-z", "--others", "--exclude-standard", "--full-name", "--", ":/")
 
 	out, err := cmd.Output()
 	if err != nil {
@@ -845,12 +847,7 @@ func (g *RealGit) ListUntrackedFiles() ([]string, error) {
 		return nil, err
 	}
 
-	output := strings.TrimSpace(string(out))
-	if output == "" {
-		return nil, nil
-	}
-
-	return strings.Split(output, "\n"), nil
+	return gitls.Parse(out), nil
 }
 
 // ListFiles returns the repo-relative paths of every file git tracks or would
@@ -862,8 +859,14 @@ func (g *RealGit) ListUntrackedFiles() ([]string, error) {
 // As with ListUntrackedFiles, `--full-name` and the `:/` pathspec keep the
 // listing whole-repo and repo-relative no matter which directory the caller
 // runs from.
+//
+// The listing is read with -z, so a path git would quote (non-ASCII, quotes,
+// control characters) comes back as its real name, and a path in a merge
+// conflict is listed once rather than once per index stage. Paths are not
+// checked against the working tree: a tracked file deleted without staging is
+// still listed (the scanner skips files that aren't there).
 func (g *RealGit) ListFiles() ([]string, error) {
-	cmd := g.command("ls-files", "--cached", "--others", "--exclude-standard", "--full-name", "--", ":/")
+	cmd := g.command("ls-files", "-z", "--cached", "--others", "--exclude-standard", "--full-name", "--", ":/")
 
 	out, err := cmd.Output()
 	if err != nil {
@@ -876,12 +879,7 @@ func (g *RealGit) ListFiles() ([]string, error) {
 		return nil, err
 	}
 
-	output := strings.TrimSpace(string(out))
-	if output == "" {
-		return nil, nil
-	}
-
-	return strings.Split(output, "\n"), nil
+	return gitls.Parse(out), nil
 }
 
 // DiffNewFile generates a diff showing a file as entirely new.
