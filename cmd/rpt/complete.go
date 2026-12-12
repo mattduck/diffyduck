@@ -243,7 +243,7 @@ func runCompletion(args []string) error {
 	}
 	switch args[0] {
 	case "bash":
-		fmt.Print(bashCompletionScript)
+		_, _ = os.Stdout.WriteString(bashCompletionScript) // not fmt.Print: the script holds a literal %q
 	case "zsh":
 		fmt.Print(zshCompletionScript)
 	case "fish":
@@ -295,11 +295,14 @@ _rpt_completions() {
     # Read the candidates a line at a time and prefix-filter them here.
     # compgen -W, or an unquoted $(...), would expand or glob them, and
     # they include repo-controlled text such as a tag named '$(cmd)'.
+    # Readline inserts a candidate as it stands, so quote each one with
+    # %q: a tag named 'release&candidate' would otherwise be shell syntax
+    # once inserted.
     local cur="${COMP_WORDS[$COMP_CWORD]}"
     local c
     COMPREPLY=()
     while IFS= read -r c; do
-        [[ $c == "$cur"* ]] && COMPREPLY+=("$c")
+        [[ $c == "$cur"* ]] && printf -v c '%q' "$c" && COMPREPLY+=("$c")
     done < <(rpt __complete "${words[@]}" 2>/dev/null)
 }
 
