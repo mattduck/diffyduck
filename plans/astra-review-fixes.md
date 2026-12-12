@@ -222,7 +222,7 @@ for its `RND` items. Use a local tag such as `astra-1103`.
 - r3 — rpt/tdb listing and gates — done
 - r4 — snapshot ref safety — done
 - r5 — TUI comment persistence — done
-- r6 — TUI reload and view-swap state — open
+- r6 — TUI reload and view-swap state — done
 - r7 — dfd git, log and forge — open
 
 ### r1 handover
@@ -267,3 +267,11 @@ for its `RND` items. Use a local tag such as `astra-1103`.
 - DECISION: a TUI text edit changes only Text and Updated (no re-anchoring to the current view's line/branch/PR). Edit and resolve go through Store.UpdateComment. A failed write keeps the input open with the draft; the error replaces the prompt's help line. A stale text edit is refused with "cancel and reload (R)". A failed match (430) is retried as later files load. Vertical cursor movement counts runes. Store.DeleteComment wraps ErrCommentNotFound.
 - Left open for Matt (judgement, not small fixes): 1797094787339 (a text-only match on the wrong revision marks the comment loaded, hiding its later exact match; revisits the 430 decision), 1797094820539 (blank-line comments with older context hashes can stop matching once full content is used; follows from 052), 1797094787664 (a comment moved to another file via tdb edit stays under the old file until reload; display only).
 - Not tested directly: synchronous-content rematch; R keeping an index error.
+
+### r6 handover
+
+- Commits: ecc6a0c (reload/view-swap state and snapshot view), 2cf3320 (sol review fixes). Review rvw-20261212-1721: 15 findings, 12 fixed, 3 left open.
+- Fixed all 17 RVW items (13 from the plan, 4 moved in from r4's review). No won't-fix.
+- DECISION: one view generation bumped on R and view swaps, checked by async results; R re-derives checkout state. S builds the timeline only after the snapshot is saved; S on a working-tree timeline entry rebuilds it (resets folds/scroll); a build that missed a newer snapshot is shown and a second build requested. A failed temporary snapshot warns and keeps the history. Snapshot insertion carries an "inserted ahead" count on content/highlight results instead of bumping the generation (a bump would strand in-flight loads).
+- TestHardReset_CursorPreservation_HunkSeparator flake was a real bug: separator cursor identity didn't say which separator; fixed by ordinal (40/40 under -race).
+- Left open for Matt: 1797096314627 (A→B→A with two R's while the startup snapshot is pending lets an old snapshot overwrite the newer; needs an R counter), 1797096315361 (over the file cap, untracked files can push out every tracked edit and the entry disappears with no truncation notice; disagrees with r6's cap decision), 1797096395754 (a new hunk above the cursor shifts separator ordinals, so R lands on the wrong separator; proper fix keys separators by hunk line numbers).
