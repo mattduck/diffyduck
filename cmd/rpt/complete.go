@@ -284,16 +284,15 @@ _rpt_completions() {
         words+=("${COMP_WORDS[$i]}")
     done
 
-    local IFS=$'\n'
-    local candidates
-    candidates=($(rpt __complete "${words[@]}" 2>/dev/null))
-
-    if [[ ${#candidates[@]} -eq 0 ]]; then
-        COMPREPLY=()
-        return
-    fi
-
-    COMPREPLY=($(compgen -W "${candidates[*]}" -- "${COMP_WORDS[$COMP_CWORD]}"))
+    # Read the candidates a line at a time and prefix-filter them here.
+    # compgen -W, or an unquoted $(...), would expand or glob them, and
+    # they include repo-controlled text such as a tag named '$(cmd)'.
+    local cur="${COMP_WORDS[$COMP_CWORD]}"
+    local c
+    COMPREPLY=()
+    while IFS= read -r c; do
+        [[ $c == "$cur"* ]] && COMPREPLY+=("$c")
+    done < <(rpt __complete "${words[@]}" 2>/dev/null)
 }
 
 complete -o default -F _rpt_completions rpt
