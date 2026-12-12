@@ -1,0 +1,162 @@
+package main
+
+import (
+	"errors"
+	"testing"
+
+	"github.com/mattduck/diffyduck/pkg/content"
+	"github.com/mattduck/diffyduck/pkg/forge"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// fakeResolver resolves pr:N to refs/dfd/remotes/origin/pull/N/head with
+// merge base "mbN", and bare pr: to PR 9. It counts calls.
+type fakeResolver struct {
+	calls  []forge.Spec
+	err    error
+	branch string
+}
+
+func (f *fakeResolver) resolve(spec forge.Spec) (*forge.Resolved, error) {
+	f.calls = append(f.calls, spec)
+	if f.err != nil {
+		return nil, f.err
+	}
+	n := spec.Number
+	if spec.Current {
+		n = 9
+	}
+	pr := &forge.PR{Repo: forge.Repo{Host: "github.com", Owner: "o", Name: "r"}, Number: n, HeadRefName: "feat"}
+	branch := f.branch
+	if branch == "" {
+		branch = "feat"
+	}
+	return &forge.Resolved{
+		PR:        pr,
+		Remote:    "origin",
+		LocalRef:  forge.LocalRefName("origin", "refs/pull/"+itoa(n)+"/head"),
+		HeadOID:   "head" + itoa(n),
+		MergeBase: "mb" + itoa(n),
+		Branch:    branch,
+	}, nil
+}
+
+func itoa(n int) string { return string(rune('0'+n/10)) + string(rune('0'+n%10)) }
+
+func TestSplitRange(t *testing.T) {
+	cases := []struct{ in, l, op, r string }{
+		{"main", "main", "", ""},
+		{"main..pr:12", "main", "..", "pr:12"},
+		{"pr:12...main", "pr:12", "...", "main"},
+		{"pr:12..", "pr:12", "..", ""},
+		{"https://github.com/o/r/pull/3", "https://github.com/o/r/pull/3", "", ""},
+	}
+	for _, c := range cases {
+		l, op, r := splitRange(c.in)
+		assert.Equal(t, []string{c.l, c.op, c.r}, []string{l, op, r}, c.in)
+	}
+}
+
+func TestHasPRRefs(t *testing.T) {
+	assert.False(t, hasPRRefs(nil))
+	assert.False(t, hasPRRefs([]string{"main", "HEAD~2..HEAD"}))
+	assert.True(t, hasPRRefs([]string{"pr:1"}))
+	assert.True(t, hasPRRefs([]string{"pr:"}))
+	assert.True(t, hasPRRefs([]string{"main..pr:1"}))
+	assert.True(t, hasPRRefs([]string{"main", "https://github.com/o/r/pull/3"}))
+	assert.True(t, hasPRRefs([]string{"pr:bad"}), "malformed specs are caught so they error")
+}
+
+func TestExpandPRRefs(t *testing.T) {
+	head := "refs/dfd/remotes/origin/pull/12/head"
+	cases := []struct {
+		cmd  string
+		refs []string
+		want []string
+	}{
+		{"log", []string{"pr:12"}, []string{"mb12.." + head}},
+		{"diff", []string{"pr:12"}, []string{"mb12", head}},
+		{"show", []string{"pr:12"}, []string{head}},
+		{"log", []string{"https://github.com/o/r/pull/12/files"}, []string{"mb12.." + head}},
+		{"log", []string{"main..pr:12"}, []string{"main.." + head}},
+		{"log", []string{"pr:12...main"}, []string{head + "...main"}},
+		{"diff", []string{"main", "pr:12"}, []string{"main", head}},
+		{"diff", []string{"pr:12", "pr:12"}, []string{head, head}},
+		{"log", []string{"main..feature"}, []string{"main..feature"}},
+		{"log", []string{"pr:"}, []string{"mb09..refs/dfd/remotes/origin/pull/09/head"}},
+	}
+	for _, c := range cases {
+		f := &fakeResolver{}
+		got, prs, err := expandPRRefs(c.cmd, c.refs, f.resolve)
+		require.NoError(t, err, c.refs)
+		assert.Equal(t, c.want, got, "%s %v", c.cmd, c.refs)
+		if hasPRRefs(c.refs) {
+			assert.Len(t, prs, 1, "%v", c.refs)
+			assert.Len(t, f.calls, 1, "each spec resolved once: %v", c.refs)
+		} else {
+			assert.Empty(t, prs)
+			assert.Empty(t, f.calls)
+		}
+	}
+}
+
+func TestExpandPRRefsTwoPRs(t *testing.T) {
+	f := &fakeResolver{}
+	got, prs, err := expandPRRefs("diff", []string{"pr:12", "pr:13"}, f.resolve)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"refs/dfd/remotes/origin/pull/12/head", "refs/dfd/remotes/origin/pull/13/head"}, got)
+	assert.Len(t, prs, 2)
+}
+
+func TestExpandPRRefsErrors(t *testing.T) {
+	f := &fakeResolver{}
+	_, _, err := expandPRRefs("log", []string{"pr:abc"}, f.resolve)
+	assert.ErrorContains(t, err, "pr:abc")
+	assert.Empty(t, f.calls)
+
+	f = &fakeResolver{err: forge.ErrNoPR}
+	_, _, err = expandPRRefs("log", []string{"main..pr:4"}, f.resolve)
+	assert.True(t, errors.Is(err, forge.ErrNoPR))
+}
+
+func TestPRSessionApplyAndReload(t *testing.T) {
+	args, err := parseArgs([]string{"diff", "pr:12"})
+	require.NoError(t, err)
+
+	f := &fakeResolver{}
+	s := &prSession{orig: args.refs, resolve: f.resolve}
+	require.NoError(t, s.apply(&args, f.resolve))
+	assert.Equal(t, content.ModeDiffRefs, args.mode)
+	assert.Equal(t, "mb12", args.ref1)
+	assert.Equal(t, "refs/dfd/remotes/origin/pull/12/head", args.ref2)
+	require.NotNil(t, s.current)
+	assert.Equal(t, "github.com/o/r", s.current.Repo)
+	assert.Equal(t, 12, s.current.Number)
+	assert.Equal(t, "feat", s.current.Branch)
+	assert.Equal(t, "head12", s.current.HeadOID)
+
+	assert.Len(t, s.options(""), 2, "WithPR + comment branch filter")
+	assert.Len(t, s.options("other"), 1, "-b wins over the PR's branch")
+
+	// Reload resolves again from the original refs, not the expanded ones.
+	rArgs, err := s.reload(args)
+	require.NoError(t, err)
+	assert.Equal(t, args.refs, rArgs.refs)
+	assert.Len(t, f.calls, 2)
+
+	var nilSession *prSession
+	same, err := nilSession.reload(args)
+	require.NoError(t, err)
+	assert.Equal(t, args.refs, same.refs)
+	assert.Nil(t, nilSession.options(""))
+}
+
+func TestStartPRSessionNoPRRefs(t *testing.T) {
+	args, err := parseArgs([]string{"log", "main..feature"})
+	require.NoError(t, err)
+	s, err := startPRSession(&args, nil, &forge.Mock{}, nil)
+	require.NoError(t, err)
+	assert.Nil(t, s)
+	assert.Equal(t, []string{"main..feature"}, args.refs)
+}

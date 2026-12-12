@@ -1533,3 +1533,54 @@ func (e *GitError) Error() string {
 	}
 	return e.Command + " failed"
 }
+
+// RemoteURLs returns the fetch URL of every configured remote, keyed by
+// remote name. URLs are as git would use them (url.<base>.insteadOf applied).
+func (g *RealGit) RemoteURLs() (map[string]string, error) {
+	out, err := g.command("remote").Output()
+	if err != nil {
+		if exitErr, ok := err.(*exec.ExitError); ok {
+			return nil, &GitError{Command: "git remote", Stderr: strings.TrimSpace(string(exitErr.Stderr))}
+		}
+		return nil, err
+	}
+	urls := make(map[string]string)
+	for _, name := range strings.Fields(string(out)) {
+		u, err := g.command("remote", "get-url", name).Output()
+		if err != nil {
+			continue
+		}
+		urls[name] = strings.TrimSpace(string(u))
+	}
+	return urls, nil
+}
+
+// BranchUpstream returns the upstream configured for a local branch: the
+// remote name and the merge ref on it (e.g. "origin", "refs/heads/feature").
+// Both are empty when the branch has no upstream.
+func (g *RealGit) BranchUpstream(branch string) (remote, merge string, err error) {
+	get := func(key string) string {
+		out, err := g.command("config", "--get", key).Output()
+		if err != nil {
+			return ""
+		}
+		return strings.TrimSpace(string(out))
+	}
+	return get("branch." + branch + ".remote"), get("branch." + branch + ".merge"), nil
+}
+
+// Fetch runs `git fetch --no-tags <remote> <refspec>...`. A refspec may be a
+// full src:dst mapping or a bare object ID.
+func (g *RealGit) Fetch(remote string, refspecs ...string) error {
+	args := append([]string{"fetch", "--quiet", "--no-tags", remote}, refspecs...)
+	if out, err := g.command(args...).CombinedOutput(); err != nil {
+		return &GitError{Command: "git fetch " + remote, Stderr: strings.TrimSpace(string(out))}
+	}
+	return nil
+}
+
+// HasCommit reports whether oid names a commit present in the local object
+// store.
+func (g *RealGit) HasCommit(oid string) bool {
+	return g.command("cat-file", "-e", oid+"^{commit}").Run() == nil
+}

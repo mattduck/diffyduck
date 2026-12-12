@@ -1579,3 +1579,49 @@ func TestMockGit_HasConflicts(t *testing.T) {
 	mock.HasConflictsVal = true
 	assert.True(t, mock.HasConflicts())
 }
+
+func TestRemoteURLsUpstreamFetch(t *testing.T) {
+	root := t.TempDir()
+	remote := root + "/remote.git"
+	work := root + "/work"
+	runGit(t, root, "init", "-q", "--bare", "-b", "main", remote)
+	runGit(t, root, "init", "-q", "-b", "main", work)
+	runGit(t, work, "config", "user.email", "test@test.com")
+	runGit(t, work, "config", "user.name", "Test")
+	writeFile(t, work, "a.txt", "a\n")
+	runGit(t, work, "add", "a.txt")
+	runGit(t, work, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "a")
+	runGit(t, work, "push", "-q", remote, "main:refs/pull/3/head")
+	sha := strings.TrimSpace(runGit(t, work, "rev-parse", "HEAD"))
+
+	clone := root + "/clone"
+	runGit(t, root, "init", "-q", "-b", "main", clone)
+	runGit(t, clone, "remote", "add", "origin", remote)
+	runGit(t, clone, "remote", "add", "gh", "https://example.com/o/r.git")
+	runGit(t, clone, "config", "branch.main.remote", "origin")
+	runGit(t, clone, "config", "branch.main.merge", "refs/heads/feature")
+
+	g := NewWithDir(clone)
+	urls, err := g.RemoteURLs()
+	require.NoError(t, err)
+	assert.Equal(t, map[string]string{"origin": remote, "gh": "https://example.com/o/r.git"}, urls)
+
+	r, m, err := g.BranchUpstream("main")
+	require.NoError(t, err)
+	assert.Equal(t, "origin", r)
+	assert.Equal(t, "refs/heads/feature", m)
+	r, m, err = g.BranchUpstream("nope")
+	require.NoError(t, err)
+	assert.Empty(t, r)
+	assert.Empty(t, m)
+
+	assert.False(t, g.HasCommit(sha))
+	require.NoError(t, g.Fetch("origin", "+refs/pull/3/head:refs/dfd/remotes/origin/pull/3/head"))
+	assert.True(t, g.HasCommit(sha))
+	got, err := g.RevParse("refs/dfd/remotes/origin/pull/3/head")
+	require.NoError(t, err)
+	assert.Equal(t, sha, got)
+
+	err = g.Fetch("origin", "refs/pull/999/head")
+	assert.Error(t, err)
+}

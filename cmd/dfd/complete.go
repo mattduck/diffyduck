@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/mattduck/diffyduck/pkg/forge"
 	"github.com/mattduck/diffyduck/pkg/git"
 	"github.com/mattduck/diffyduck/pkg/ticketdb"
 )
@@ -291,7 +292,9 @@ func completeRefs(ctx completionContext, g git.Git) []string {
 		return completeFlags(ctx)
 	}
 
-	refs := listRefs(g)
+	// "pr:" (a pull request: pr:N, or bare for the current branch's PR) is
+	// offered alongside branches and tags.
+	refs := append(listRefs(g), forge.SpecPrefix)
 	candidates := filterPrefix(refs, ctx.current)
 	// Also offer flags when completing a ref position.
 	candidates = append(candidates, completeFlags(ctx)...)

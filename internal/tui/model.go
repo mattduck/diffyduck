@@ -380,6 +380,7 @@ type Model struct {
 	loadedCommentIDs    map[string]bool                    // tracks fetched comment IDs to avoid re-reads
 	commentBranchFilter CommentBranchFilter                // branch-based comment filter mode
 	currentBranch       string                             // current branch name for comment filtering
+	pr                  *PRInfo                            // the pull request being viewed, if any (tags new comments)
 	allStoreComments    []*ticketdb.Comment                // all comments from store (loaded once at startup)
 	cachedUnresolved    int                                // cached count of included unresolved comments
 	cachedResolved      int                                // cached count of included resolved comments
@@ -711,6 +712,23 @@ func WithBranch(branch string) Option {
 func WithCommentBranch(branch string) Option {
 	return func(m *Model) {
 		m.currentBranch = branch
+	}
+}
+
+// PRInfo describes the pull request being viewed (dfd log/diff/show pr:N).
+// Comments created while it is set are tagged with it.
+type PRInfo struct {
+	Repo    string // host/owner/repo, stored as the comment's PR_REMOTE
+	Number  int    // stored as PR
+	Branch  string // stored as BRANCH: the local branch if the PR is checked out, else the PR's head branch
+	HeadOID string // stored as BRANCH_HEAD: the PR head commit as fetched
+}
+
+// WithPR sets the pull request being viewed. Also used on reload (R), after
+// the PR has been refetched.
+func WithPR(pr PRInfo) Option {
+	return func(m *Model) {
+		m.pr = &pr
 	}
 }
 

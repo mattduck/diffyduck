@@ -33,8 +33,16 @@ dfd diff          # Staged + unstaged changes
 dfd diff main     # Diff vs a branch
 dfd show abc123   # Show a commit
 dfd log           # Browse commit history
+dfd log pr:123    # Browse a GitHub PR's commits (needs gh)
+dfd diff pr:      # Diff the current branch's PR
 dfd --help        # Full usage
 ```
+
+`pr:N`, bare `pr:` (the current branch's PR) or a PR URL work wherever a ref
+does in `log`, `diff` and `show`. dfd asks the GitHub CLI (`gh`) about the PR,
+fetches its head into `refs/dfd/remotes/<remote>/pull/N/head` (so merged PRs
+with deleted branches still work), and shows `<merge-base>..<head>`. Comments
+made there are tagged with the PR's branch and number.
 
 Press `C-h` inside dfd to see keybindings. Use `dfd config --init` to generate a
 config file with theme and keybinding customisation.

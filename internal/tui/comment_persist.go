@@ -336,6 +336,15 @@ func (m *Model) persistComment(key commentKey, text string) *ticketdb.Comment {
 		}
 	}
 
+	// Viewing a pull request: the comment belongs to the PR's branch, not
+	// whatever happens to be checked out.
+	if m.pr != nil {
+		c.Branch = m.pr.Branch
+		c.BranchHead = m.pr.HeadOID
+		c.PRRemote = m.pr.Repo
+		c.PR = m.pr.Number
+	}
+
 	// Write to store
 	id, err := m.commentStore.WriteComment(c)
 	if err != nil {

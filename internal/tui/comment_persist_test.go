@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/mattduck/diffyduck/pkg/git"
 	"github.com/mattduck/diffyduck/pkg/sidebyside"
 	"github.com/mattduck/diffyduck/pkg/ticketdb"
 )
@@ -781,4 +782,39 @@ func TestCommentPersistenceNoStore(t *testing.T) {
 	}
 
 	m.deletePersistedComment(key, "") // Should not panic
+}
+
+func TestPersistCommentTagsPR(t *testing.T) {
+	dir := setupTestRepo(t)
+	store := ticketdb.NewStore(dir)
+	pairs := []sidebyside.LinePair{
+		{Old: sidebyside.Line{Num: 1, Content: "a", Type: sidebyside.Context}, New: sidebyside.Line{Num: 1, Content: "a", Type: sidebyside.Context}},
+		{Old: sidebyside.Line{Num: 0, Type: sidebyside.Empty}, New: sidebyside.Line{Num: 2, Content: "b", Type: sidebyside.Added}},
+	}
+	files := []sidebyside.FilePair{{OldPath: "a/x.go", NewPath: "b/x.go", FoldLevel: sidebyside.FoldHunks, Pairs: pairs}}
+	key := commentKey{fileIndex: 0, newLineNum: 2}
+
+	pr := PRInfo{Repo: "github.com/o/r", Number: 42, Branch: "feat", HeadOID: "headsha"}
+	m := New(files, WithCommentStore(store), WithGit(&git.MockGit{}), WithPR(pr))
+	c := m.persistComment(key, "on the PR")
+	if c == nil {
+		t.Fatal("persistComment returned nil")
+	}
+	stored, err := store.ReadComment(c.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.Branch != "feat" || stored.BranchHead != "headsha" || stored.PRRemote != "github.com/o/r" || stored.PR != 42 {
+		t.Errorf("PR tagging: got branch=%q head=%q remote=%q pr=%d", stored.Branch, stored.BranchHead, stored.PRRemote, stored.PR)
+	}
+
+	// Without a PR the fields stay empty.
+	m2 := New(files, WithCommentStore(store), WithGit(&git.MockGit{}))
+	c2 := m2.persistComment(key, "not on a PR")
+	if c2 == nil {
+		t.Fatal("persistComment returned nil")
+	}
+	if c2.PR != 0 || c2.PRRemote != "" {
+		t.Errorf("non-PR comment tagged: %+v", c2)
+	}
 }

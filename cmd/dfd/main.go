@@ -17,6 +17,7 @@ import (
 	"github.com/mattduck/diffyduck/pkg/config"
 	"github.com/mattduck/diffyduck/pkg/content"
 	"github.com/mattduck/diffyduck/pkg/diff"
+	"github.com/mattduck/diffyduck/pkg/forge"
 	"github.com/mattduck/diffyduck/pkg/git"
 	"github.com/mattduck/diffyduck/pkg/highlight"
 	"github.com/mattduck/diffyduck/pkg/sidebyside"
@@ -731,6 +732,8 @@ Usage:
 With no refs, diffs HEAD against the working tree.
 With one ref, diffs that ref against the working tree.
 With two refs, diffs ref1 against ref2.
+A GitHub pull request (pr:N, bare pr: or a PR URL) as the only ref diffs
+it as GitHub's "Files changed" does; see 'dfd help log'.
 
 Flags:
       --cached     Diff staged changes (alias: --staged)
@@ -749,6 +752,7 @@ Examples:
   dfd --cached               Diff staged changes
   dfd HEAD~3                 Diff HEAD~3 vs working tree
   dfd main feature           Diff main vs feature
+  dfd diff pr:123            Diff GitHub PR #123
   dfd -e vendor/** -- src/   Only src/, excluding vendor/
 `
 
@@ -758,6 +762,7 @@ Usage:
   dfd show [flags] [<ref>] [-- <path>...]
 
 Displays the diff for a single commit. Defaults to HEAD.
+With pr:N, bare pr: or a PR URL, shows the pull request's head commit.
 
 Flags:
   -b, --branch <branch>
@@ -776,6 +781,15 @@ Usage:
 
 Browse commits interactively. Supports ref ranges (e.g. main..feature).
 
+GitHub pull requests:
+  A ref of pr:N, or a PR URL, names pull request N in this repo (the
+  current branch's upstream remote, else origin); bare pr: names the
+  current branch's PR. dfd looks it up with the gh CLI, fetches its head
+  into refs/dfd/remotes/<remote>/pull/N/head (merged PRs with deleted
+  branches included) and shows <merge-base>..<head>. Inside a range
+  (main..pr:N) it stands for the PR head. R refetches the PR. Comments
+  made while viewing a PR are recorded against its branch and number.
+
 Flags:
   -n <count>       Limit number of commits
   -b, --branch <branch>
@@ -789,6 +803,8 @@ Examples:
   dfd log                    Browse recent commits
   dfd log -n 20              Browse last 20 commits
   dfd log main..feature      Commits in feature not in main
+  dfd log pr:123             Commits in GitHub PR #123
+  dfd log pr:                Commits in the current branch's PR
   dfd log -- src/            Commits touching src/
   dfd log --since=2w         Commits from the last 2 weeks
 `
@@ -957,9 +973,15 @@ func run() error {
 		return runConfig(args)
 	}
 
+	// Expand pr:N / PR URL refs into fetched refs (looks the PR up with gh).
+	prs, err := startPRSession(&args, git.New(), forge.NewGitHub(), os.Stderr)
+	if err != nil {
+		return err
+	}
+
 	// Handle log command separately
 	if args.cmd == "log" {
-		return runLogMode(cfg, args)
+		return runLogMode(cfg, args, prs)
 	}
 
 	g := git.New()
@@ -1085,11 +1107,17 @@ func run() error {
 	if args.filterBranch != "" {
 		opts = append(opts, tui.WithCommentBranch(args.filterBranch))
 	}
+	opts = append(opts, prs.options(args.filterBranch)...)
 
 	// Build reload closure for hard reset (R key)
 	reloadFn := func() ([]sidebyside.CommitSet, []tui.Option, error) {
+		// Refetch any PR first: an open PR may have moved.
+		rArgs, prErr := prs.reload(args)
+		if prErr != nil {
+			return nil, nil, prErr
+		}
 		reloadConflicts := g.HasConflicts()
-		newCommits, rMode, rRef1, rRef2, fetchErr := fetchDiffCommits(g, args, pathspec, reloadConflicts)
+		newCommits, rMode, rRef1, rRef2, fetchErr := fetchDiffCommits(g, rArgs, pathspec, reloadConflicts)
 		if fetchErr != nil {
 			return nil, nil, fetchErr
 		}
@@ -1101,6 +1129,7 @@ func run() error {
 		if reloadConflicts {
 			reloadOpts = append(reloadOpts, tui.WithConflicts())
 		}
+		reloadOpts = append(reloadOpts, prs.options(args.filterBranch)...)
 		return newCommits, reloadOpts, nil
 	}
 	opts = append(opts, tui.WithReloadFunc(reloadFn))
@@ -1514,8 +1543,9 @@ func runClean() error {
 	return nil
 }
 
-// runLogMode handles log mode showing multiple commits.
-func runLogMode(cfg config.Config, args parsedArgs) error {
+// runLogMode handles log mode showing multiple commits. prs is non-nil when
+// the ref named a pull request; reload then refetches it.
+func runLogMode(cfg config.Config, args parsedArgs, prs *prSession) error {
 	g := git.New()
 
 	// Build extra args for git log (ref range + --since + pathspec)
@@ -1570,9 +1600,24 @@ func runLogMode(cfg config.Config, args parsedArgs) error {
 	if len(pathspec) > 0 {
 		opts = append(opts, tui.WithLogPathspec(pathspec))
 	}
+	if args.filterBranch != "" {
+		opts = append(opts, tui.WithCommentBranch(args.filterBranch))
+	}
+	opts = append(opts, prs.options(args.filterBranch)...)
 
 	// Build reload closure for hard reset (R key)
 	reloadFn := func() ([]sidebyside.CommitSet, []tui.Option, error) {
+		var prOpts []tui.Option
+		if prs != nil {
+			// Refetch the PR: an open PR may have moved, and its merge
+			// base with it. The range is always logArgs[0].
+			rArgs, prErr := prs.reload(args)
+			if prErr != nil {
+				return nil, nil, prErr
+			}
+			logArgs = append([]string{rArgs.refs[0]}, logArgs[1:]...)
+			prOpts = append([]tui.Option{tui.WithLogArgs(logArgs)}, prs.options(args.filterBranch)...)
+		}
 		newCommitSets, fetchErr := fetchLogSkeletons(g, logArgs, initialBatch)
 		if fetchErr != nil {
 			return nil, nil, fetchErr
@@ -1580,6 +1625,7 @@ func runLogMode(cfg config.Config, args parsedArgs) error {
 		reloadOpts := []tui.Option{
 			tui.WithPagination(len(newCommitSets), initialBatch),
 		}
+		reloadOpts = append(reloadOpts, prOpts...)
 		return newCommitSets, reloadOpts, nil
 	}
 	opts = append(opts, tui.WithReloadFunc(reloadFn))

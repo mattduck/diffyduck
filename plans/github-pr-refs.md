@@ -5,7 +5,7 @@ diff in the current repo, including merged PRs whose branch is deleted, and
 comments made there are tagged with the PR rather than whatever branch happens to
 be checked out.
 
-Status: design agreed, not started.
+Status: v1 implemented (branch matt/pr-refs). Follow-ups below are not started.
 
 ---
 
