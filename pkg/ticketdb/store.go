@@ -7,7 +7,6 @@ import (
 	"math/rand/v2"
 	"os"
 	"os/exec"
-	"strconv"
 	"strings"
 	"time"
 )
@@ -89,115 +88,20 @@ func (s *Store) ReadComments(ids []string) ([]*Comment, error) {
 	return comments, nil
 }
 
-// ReadCommentsBatch reads multiple comments in a single git cat-file --batch call.
-// Missing or unparseable blobs are silently skipped.
+// ReadCommentsBatch reads multiple comments from one resolved tree, through a
+// single git cat-file --batch process. Missing or unparseable blobs are
+// silently skipped.
 //
-// The comments ref is resolved once and its data tree listed, so the batch
-// is fed blob SHAs rather than "refs/dfd/comments:data/<id>" paths. With a
-// path, git re-resolves the ref and walks the data tree for every line,
-// which in a store of a few thousand comments costs over a second; by SHA
-// the same read takes around a tenth of that.
+// Comment blobs are fetched by SHA from the tree's data listing, never by
+// "refs/dfd/comments:data/<id>" path, which would make git re-resolve the ref
+// and walk the data tree for every line. Blobs held in the local comment
+// cache (see blobCache) are not fetched at all.
 func (s *Store) ReadCommentsBatch(ids []string) ([]*Comment, error) {
 	if len(ids) == 0 {
 		return nil, nil
 	}
-	treeSHA, err := s.resolveRef()
-	if err != nil {
-		return nil, err
-	}
-	if treeSHA == "" {
-		return nil, nil
-	}
-	return s.readCommentsFromTree(treeSHA, ids)
-}
-
-// readCommentsFromTree reads the given comment IDs from a pinned tree SHA.
-// IDs absent from the tree's data listing are skipped, as are blobs that
-// can't be read or parsed.
-func (s *Store) readCommentsFromTree(treeSHA string, ids []string) ([]*Comment, error) {
-	if len(ids) == 0 {
-		return nil, nil
-	}
-	entries, err := s.listDataEntriesFromTree(treeSHA)
-	if err != nil {
-		return nil, err
-	}
-
-	// Build input: one blob SHA per line, remembering which ID each line is
-	// for. IDs not in the data tree never reach git.
-	var input strings.Builder
-	batchIDs := make([]string, 0, len(ids))
-	for _, id := range ids {
-		sha, ok := entries[id]
-		if !ok {
-			continue
-		}
-		input.WriteString(sha)
-		input.WriteByte('\n')
-		batchIDs = append(batchIDs, id)
-	}
-	if len(batchIDs) == 0 {
-		return nil, nil
-	}
-
-	cmd := s.gitCmd("cat-file", "--batch")
-	cmd.Stdin = strings.NewReader(input.String())
-
-	out, err := cmd.Output()
-	if err != nil {
-		return nil, fmt.Errorf("batch read: %w", err)
-	}
-
-	// Parse batch output. Each object is either:
-	//   <sha> blob <size>\n<content>\n
-	// or for missing objects:
-	//   <sha> missing\n
-	result := make([]*Comment, 0, len(batchIDs))
-	data := out
-	idIdx := 0
-
-	for len(data) > 0 && idIdx < len(batchIDs) {
-		// Read header line.
-		nl := bytes.IndexByte(data, '\n')
-		if nl == -1 {
-			break
-		}
-		header := string(data[:nl])
-		data = data[nl+1:]
-
-		if strings.HasSuffix(header, " missing") {
-			idIdx++
-			continue
-		}
-
-		// Parse "<sha> blob <size>".
-		parts := strings.Fields(header)
-		if len(parts) < 3 || parts[1] != "blob" {
-			idIdx++
-			continue
-		}
-		size, err := strconv.Atoi(parts[2])
-		if err != nil {
-			idIdx++
-			continue
-		}
-
-		if len(data) < size+1 { // +1 for trailing newline
-			break
-		}
-		content := string(data[:size])
-		data = data[size+1:] // skip content + trailing newline
-
-		c, err := ParseComment(batchIDs[idIdx], content)
-		if err != nil {
-			idIdx++
-			continue
-		}
-		result = append(result, c)
-		idIdx++
-	}
-
-	return result, nil
+	cs, _, err := s.readComments(ids, false)
+	return cs, err
 }
 
 // WriteComment writes a comment to the git ref.
@@ -274,24 +178,14 @@ func (s *Store) CommentsForFile(filePath string) ([]*Comment, error) {
 	return s.ReadComments(ids)
 }
 
-// AllComments returns all comments in the store.
-// Uses batch reading for efficiency (single git cat-file --batch call).
+// AllComments returns all comments in the store, read like
+// ReadCommentsBatch.
 //
 // The index and the comment blobs are read from one resolved tree, so a
 // concurrent write can't leave the two out of step.
 func (s *Store) AllComments() ([]*Comment, error) {
-	treeSHA, err := s.resolveRef()
-	if err != nil {
-		return nil, err
-	}
-	if treeSHA == "" {
-		return nil, nil
-	}
-	idx, err := s.readIndexFromTree(treeSHA)
-	if err != nil {
-		return nil, err
-	}
-	return s.readCommentsFromTree(treeSHA, idx.All())
+	cs, _, err := s.readComments(nil, true)
+	return cs, err
 }
 
 // gitCmd creates an exec.Command for git with a clean environment.

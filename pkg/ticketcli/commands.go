@@ -20,11 +20,35 @@ import (
 	"golang.org/x/term"
 )
 
+// currentBranchAsync starts store.CurrentBranch in a goroutine when needed is
+// true and returns a function that waits for its result; when needed is false
+// the lookup runs on the first call instead.
+func currentBranchAsync(store *ticketdb.Store, needed bool) func() (string, error) {
+	if !needed {
+		return store.CurrentBranch
+	}
+	var (
+		branch string
+		err    error
+	)
+	done := make(chan struct{})
+	go func() {
+		branch, err = store.CurrentBranch()
+		close(done)
+	}()
+	return func() (string, error) {
+		<-done
+		return branch, err
+	}
+}
+
 // runStateList renders db entries using ListOptions. It is the shared
 // implementation for `tdb list --store db` and `tdb comment list`.
 func runStateList(o ListOptions) error {
 	cs := o.Styles
 	store := ticketdb.NewStore("")
+	// The branch lookup is its own git process; run it beside the store read.
+	currentBranch := currentBranchAsync(store, o.ID == "" && (o.Branch == "." || (o.Branch == "" && !o.AllBranches)))
 	all, err := store.AllComments()
 	if err != nil {
 		return fmt.Errorf("reading comments: %w", err)
@@ -102,7 +126,7 @@ func runStateList(o ListOptions) error {
 		if o.Branch != "" {
 			branch := o.Branch
 			if branch == "." {
-				if cb, err := store.CurrentBranch(); err == nil && cb != "" {
+				if cb, err := currentBranch(); err == nil && cb != "" {
 					branch = cb
 				} else {
 					return fmt.Errorf("could not determine current branch")
@@ -116,11 +140,11 @@ func runStateList(o ListOptions) error {
 			}
 			all = filtered
 		} else if !o.AllBranches {
-			currentBranch, _ := store.CurrentBranch()
-			if currentBranch != "" {
+			cb, _ := currentBranch()
+			if cb != "" {
 				var filtered []*ticketdb.Comment
 				for _, c := range all {
-					if c.Branch == currentBranch {
+					if c.Branch == cb {
 						filtered = append(filtered, c)
 					}
 				}

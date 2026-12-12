@@ -761,6 +761,8 @@ type listRow struct {
 
 func gatherTickets(o ListOptions) ([]listRow, error) {
 	store := ticketdb.NewStore("")
+	// The branch lookup is its own git process; run it beside the store read.
+	currentBranch := currentBranchAsync(store, o.Branch == "." || (o.Branch == "" && !o.AllBranches))
 	all, err := store.AllComments()
 	if err != nil {
 		return nil, fmt.Errorf("reading tickets: %w", err)
@@ -777,14 +779,14 @@ func gatherTickets(o ListOptions) ([]listRow, error) {
 	// unless --all-branches or an explicit --branch is given.
 	branch := o.Branch
 	if branch == "." {
-		cb, err := store.CurrentBranch()
+		cb, err := currentBranch()
 		if err != nil || cb == "" {
 			return nil, fmt.Errorf("could not determine current branch")
 		}
 		branch = cb
 	}
 	if branch == "" && !o.AllBranches {
-		if cb, _ := store.CurrentBranch(); cb != "" {
+		if cb, _ := currentBranch(); cb != "" {
 			branch = cb
 		} else {
 			fmt.Fprintln(os.Stderr, "warning: detached HEAD — showing tickets from all branches")
