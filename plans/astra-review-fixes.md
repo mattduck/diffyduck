@@ -220,7 +220,7 @@ for its `RND` items. Use a local tag such as `astra-1103`.
 - r1 — security and git environment — done
 - r2 — ticket store integrity — done
 - r3 — rpt/tdb listing and gates — done
-- r4 — snapshot ref safety — open
+- r4 — snapshot ref safety — done
 - r5 — TUI comment persistence — open
 - r6 — TUI reload and view-swap state — open
 - r7 — dfd git, log and forge — open
@@ -250,3 +250,12 @@ for its `RND` items. Use a local tag such as `astra-1103`.
 - DECISION: only rpt's diff/show listing keeps the caller's GIT_INDEX_FILE (pre-commit hooks); the scan listing still strips it. `/* a */ f()` is not a comment-only line, so a preceding NORPT applies to it.
 - Beyond the brief: plain `tdb list --grep` also matches TITLE; dfd's ListUntrackedFiles and rpt's diff/show listings use `-z`.
 - Left open, out of scope: 1797092725275 (Tab after an escaped shared prefix like `release\&` finds nothing), 1797092725570 (newline in a filename prints as two entries). Moved to r7: 1797092725866 (`--since` overflow).
+
+### r4 handover
+
+- Commits: 981f97e (snapshot ref safety), f7eb669 (sol review fixes). Review rvw-20261212-1640: 10 findings, 5 fixed, 1 judged wrong (3092: a broken loose ref holds no readable chain, so nothing is lost), 4 moved to r6.
+- Fixed 898, 491, 795, 197, 276, 194. 530 half fixed: content loads capped at 16 concurrent (FetchAllFileContent too); won't-fix the error reporting, since a failed fetch is handled like any content load and the diff still shows.
+- DECISION 898: ref writes/deletes use old-value + --no-deref; a ref moved by another session fails with ErrSnapshotRefMoved and a status-bar error. The other session's chain wins; this session keeps its snapshot in memory and stops saving, rather than rebasing (which mixes histories). On rejection it re-reads the ref and retries if the ref is gone or holds its own snapshot (new `SnapshotRefTip` on the Git interface). On git 2.44 "unable to resolve reference" is treated as ref moved. A deleted ref is recreated.
+- DECISION 197: startup turns snapshots off with a status error if the chain can't be read. 194: startup diffs the working tree against the snapshot tree, like the in-app view.
+- Not tested: startup turning snapshots off on a read failure. One full-package `-race` run of internal/tui failed TestHardReset_CursorPreservation_HunkSeparator once; it passed on every rerun (looks flaky, uninvestigated).
+- r6 note: new RND item for the four untracked-filter / temporary-snapshot findings from the r4 review.
