@@ -430,23 +430,9 @@ func runList(o ListOptions) error {
 		return runStateList(o)
 	}
 
-	var rows []listRow
-
-	if o.Store != StoreFile {
-		ticketRows, err := gatherTickets(o)
-		if err != nil {
-			return err
-		}
-		rows = append(rows, ticketRows...)
-	}
-
-	// File comments are always kind=comment, so --kind issue excludes them.
-	if o.Store != StoreDB && o.Kind != "issue" {
-		markerRows, err := gatherMarkers(o)
-		if err != nil {
-			return err
-		}
-		rows = append(rows, markerRows...)
+	rows, err := gatherRows(o, gatherTickets, gatherMarkers)
+	if err != nil {
+		return err
 	}
 
 	if o.Stats {
@@ -484,6 +470,47 @@ func runList(o ListOptions) error {
 		fmt.Println(o.Styles.Label.Render(fmt.Sprintf("%d/%d", len(rows), totalCount)))
 	}
 	return exitCodeResult(o.ExitCode, true)
+}
+
+// gatherRows collects the rows for the merged list: db entries from the comment
+// store, then code markers, as --store and --kind select. The two sources are
+// independent, so the marker scan runs in its own goroutine while the comment
+// store is read. Rows and errors come out as if the sources ran in turn: db
+// rows before marker rows, and a comment-store error wins over a scan error.
+// It always waits for the scan to finish, even after a comment-store error, so
+// the scan's cache write isn't cut off when the process exits.
+func gatherRows(o ListOptions, tickets, markers func(ListOptions) ([]listRow, error)) ([]listRow, error) {
+	type result struct {
+		rows []listRow
+		err  error
+	}
+	// File comments are always kind=comment, so --kind issue excludes them.
+	var markerCh chan result
+	if o.Store != StoreDB && o.Kind != "issue" {
+		markerCh = make(chan result, 1)
+		go func() {
+			rows, err := markers(o)
+			markerCh <- result{rows, err}
+		}()
+	}
+
+	var rows []listRow
+	var ticketErr error
+	if o.Store != StoreFile {
+		rows, ticketErr = tickets(o)
+	}
+
+	if markerCh != nil {
+		m := <-markerCh
+		if ticketErr == nil && m.err != nil {
+			return nil, m.err
+		}
+		rows = append(rows, m.rows...)
+	}
+	if ticketErr != nil {
+		return nil, ticketErr
+	}
+	return rows, nil
 }
 
 // renderRowsVerbose prints each row as a full block: db entries via

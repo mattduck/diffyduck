@@ -391,3 +391,88 @@ func TestFormatListRows(t *testing.T) {
 		assert.True(t, strings.HasPrefix(l, "comment") || strings.HasPrefix(l, "note   ") || strings.HasPrefix(l, "TODO   "))
 	}
 }
+
+// gatherFunc returns a source stub for gatherRows that records whether it ran.
+func gatherFunc(ran *bool, rows []listRow, err error) func(ListOptions) ([]listRow, error) {
+	return func(ListOptions) ([]listRow, error) {
+		*ran = true
+		return rows, err
+	}
+}
+
+func TestGatherRows_OrderAndStoreSelection(t *testing.T) {
+	db := []listRow{{id: "a"}, {id: "b"}}
+	code := []listRow{{file: "x.go", code: true}}
+
+	tests := []struct {
+		name               string
+		o                  ListOptions
+		wantDB, wantMarker bool
+		want               []listRow
+	}{
+		{"all", ListOptions{Store: StoreAll}, true, true, append(append([]listRow{}, db...), code...)},
+		{"db only", ListOptions{Store: StoreDB}, true, false, db},
+		{"file only", ListOptions{Store: StoreFile}, false, true, code},
+		{"kind issue skips markers", ListOptions{Store: StoreAll, Kind: "issue"}, true, false, db},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var dbRan, markerRan bool
+			rows, err := gatherRows(tt.o, gatherFunc(&dbRan, db, nil), gatherFunc(&markerRan, code, nil))
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, rows)
+			assert.Equal(t, tt.wantDB, dbRan)
+			assert.Equal(t, tt.wantMarker, markerRan)
+		})
+	}
+}
+
+func TestGatherRows_ErrorPrecedence(t *testing.T) {
+	dbErr := errors.New("reading tickets: boom")
+	scanErr := errors.New("scanning code markers: boom")
+	rows := []listRow{{id: "a"}}
+	o := ListOptions{Store: StoreAll}
+
+	t.Run("comment store error wins over scan error", func(t *testing.T) {
+		var dbRan, markerRan bool
+		_, err := gatherRows(o, gatherFunc(&dbRan, nil, dbErr), gatherFunc(&markerRan, nil, scanErr))
+		assert.Same(t, dbErr, err)
+		assert.True(t, markerRan, "the scan is waited for even after a comment-store error")
+	})
+	t.Run("comment store error alone", func(t *testing.T) {
+		var dbRan, markerRan bool
+		_, err := gatherRows(o, gatherFunc(&dbRan, nil, dbErr), gatherFunc(&markerRan, rows, nil))
+		assert.Same(t, dbErr, err)
+	})
+	t.Run("scan error alone", func(t *testing.T) {
+		var dbRan, markerRan bool
+		_, err := gatherRows(o, gatherFunc(&dbRan, rows, nil), gatherFunc(&markerRan, nil, scanErr))
+		assert.Same(t, scanErr, err)
+	})
+}
+
+// TestGatherRows_Concurrent fails (by timing out) if the comment store and the
+// marker scan run one after the other: each source waits for the other to start.
+func TestGatherRows_Concurrent(t *testing.T) {
+	dbStarted := make(chan struct{})
+	markerStarted := make(chan struct{})
+	wait := func(ch <-chan struct{}) error {
+		select {
+		case <-ch:
+			return nil
+		case <-time.After(5 * time.Second):
+			return errors.New("other source never started")
+		}
+	}
+	tickets := func(ListOptions) ([]listRow, error) {
+		close(dbStarted)
+		return []listRow{{id: "a"}}, wait(markerStarted)
+	}
+	markers := func(ListOptions) ([]listRow, error) {
+		close(markerStarted)
+		return []listRow{{file: "x.go", code: true}}, wait(dbStarted)
+	}
+	rows, err := gatherRows(ListOptions{Store: StoreAll}, tickets, markers)
+	require.NoError(t, err)
+	assert.Len(t, rows, 2)
+}
