@@ -29,12 +29,14 @@ type FileContentLoadedMsg struct {
 	NewTruncated     bool // true if new content was truncated
 	Err              error
 	Gen              uint64 // reload generation; stale messages are discarded
+	Prepended        int    // Model.filesPrepended when requested; see fileIndexNow
 }
 
 // AllContentLoadedMsg is sent when content for all files has been fetched.
 type AllContentLoadedMsg struct {
-	Contents []FileContent
-	Gen      uint64 // reload generation; stale messages are discarded
+	Contents  []FileContent
+	Gen       uint64 // reload generation; stale messages are discarded
+	Prepended int    // Model.filesPrepended when requested; see fileIndexNow
 }
 
 // FileContent holds the fetched content for a single file.
@@ -56,6 +58,7 @@ type HighlightReadyMsg struct {
 	OldStructure []StructureEntry // structure for old file content (for structural diff)
 	NewStructure []StructureEntry // structure for new file content (for breadcrumbs)
 	Gen          uint64           // reload generation; stale messages are discarded
+	Prepended    int              // Model.filesPrepended when requested; see fileIndexNow
 }
 
 // HighlightSpan represents a highlighted range with a category.
@@ -165,4 +168,7 @@ type SnapshotHistoryReadyMsg struct {
 	Err     error
 	Warning error  // the timeline is shown, but its working-tree entry couldn't be built
 	Gen     uint64 // view generation when the build was asked for; a later R or swap drops it
+	// ChainLen is len(Model.snapshots) when the build was asked for: a
+	// snapshot taken since is missing from Commits.
+	ChainLen int
 }

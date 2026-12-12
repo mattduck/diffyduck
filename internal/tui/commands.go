@@ -51,8 +51,8 @@ func (m *Model) loadFileContentSync(fileIndex int) bool {
 		return false
 	}
 
-	oldPath := stripPathPrefix(fp.OldPath)
-	newPath := stripPathPrefix(fp.NewPath)
+	oldPath := contentPath(fp.OldPath)
+	newPath := contentPath(fp.NewPath)
 
 	if fp.OldPath != "/dev/null" {
 		lines, wasTruncated, err := fetcher.GetOldContentLines(oldPath)
@@ -112,9 +112,10 @@ func (m Model) FetchFileContent(fileIndex int) tea.Cmd {
 	}
 
 	gen := m.reloadGen
+	prepended := m.filesPrepended
 	return func() tea.Msg {
-		oldPath := stripPathPrefix(fp.OldPath)
-		newPath := stripPathPrefix(fp.NewPath)
+		oldPath := contentPath(fp.OldPath)
+		newPath := contentPath(fp.NewPath)
 
 		var oldContent, newContent []string
 		var oldTruncated, newTruncated bool
@@ -145,6 +146,7 @@ func (m Model) FetchFileContent(fileIndex int) tea.Cmd {
 			OldTruncated:     oldTruncated,
 			NewTruncated:     newTruncated,
 			Gen:              gen,
+			Prepended:        prepended,
 		}
 	}
 }
@@ -168,6 +170,7 @@ func (m Model) FetchAllFileContent() tea.Cmd {
 	files := m.files
 	fetcher := m.fetcher
 	gen := m.reloadGen
+	prepended := m.filesPrepended
 
 	return func() tea.Msg {
 		var wg sync.WaitGroup
@@ -181,8 +184,8 @@ func (m Model) FetchAllFileContent() tea.Cmd {
 				sem <- struct{}{}
 				defer func() { <-sem }()
 
-				oldPath := stripPathPrefix(fp.oldPath)
-				newPath := stripPathPrefix(fp.newPath)
+				oldPath := contentPath(fp.oldPath)
+				newPath := contentPath(fp.newPath)
 
 				var oldContent, newContent []string
 				var oldTruncated, newTruncated bool
@@ -217,7 +220,7 @@ func (m Model) FetchAllFileContent() tea.Cmd {
 		}
 
 		wg.Wait()
-		return AllContentLoadedMsg{Contents: results, Gen: gen}
+		return AllContentLoadedMsg{Contents: results, Gen: gen, Prepended: prepended}
 	}
 }
 
@@ -228,6 +231,13 @@ type filePairInfo struct {
 }
 
 // stripPathPrefix removes common git diff prefixes (a/, b/) from paths.
+// contentPath returns the tree path of a diff header path: the a/ or b/
+// prefix stripped, and a name git C-quoted (core.quotePath) unquoted, since
+// git show takes the real name.
+func contentPath(path string) string {
+	return stripPathPrefix(unquoteDiffPath(path))
+}
+
 func stripPathPrefix(path string) string {
 	if len(path) > 2 && (path[:2] == "a/" || path[:2] == "b/") {
 		return path[2:]
@@ -249,6 +259,7 @@ func (m Model) FetchSnapshotFilesContent(oldRef, newRef string, startIdx, endIdx
 	// Create a fetcher with the snapshot refs.
 	fetcher := content.NewFetcher(m.git, content.ModeDiffRefs, oldRef, newRef)
 	gen := m.reloadGen
+	prepended := m.filesPrepended
 
 	// Capture the files to fetch
 	filesToFetch := make([]filePairInfo, endIdx-startIdx)
@@ -271,8 +282,8 @@ func (m Model) FetchSnapshotFilesContent(oldRef, newRef string, startIdx, endIdx
 				sem <- struct{}{}
 				defer func() { <-sem }()
 
-				oldPath := stripPathPrefix(fp.oldPath)
-				newPath := stripPathPrefix(fp.newPath)
+				oldPath := contentPath(fp.oldPath)
+				newPath := contentPath(fp.newPath)
 
 				var oldContent, newContent []string
 				var oldTruncated, newTruncated bool
@@ -307,6 +318,6 @@ func (m Model) FetchSnapshotFilesContent(oldRef, newRef string, startIdx, endIdx
 		}
 
 		wg.Wait()
-		return AllContentLoadedMsg{Contents: results, Gen: gen}
+		return AllContentLoadedMsg{Contents: results, Gen: gen, Prepended: prepended}
 	}
 }

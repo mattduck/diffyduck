@@ -40,7 +40,7 @@ func BuildSnapshotHistory(g git.Git, infos []git.SnapshotInfo, baseSHA string, p
 		var truncated int
 		files, truncated, err = snapshotDiffFiles(g, lastSnapshot, tempSnapshot, pathspec, untracked)
 		if err == nil && len(files) > 0 {
-			commits = append(commits, snapshotCommit(sidebyside.CommitInfo{Subject: "Working tree changes"},
+			commits = append(commits, snapshotCommit(sidebyside.CommitInfo{Subject: workingTreeSubject},
 				files, truncated, sidebyside.CommitFileHeaders, lastSnapshot, tempSnapshot))
 		}
 	}
@@ -70,6 +70,19 @@ func BuildSnapshotHistory(g git.Git, infos []git.SnapshotInfo, baseSHA string, p
 
 	return commits, wtErr
 }
+
+// workingTreeSubject is the subject of the timeline's working-tree entry.
+const workingTreeSubject = "Working tree changes"
+
+// isWorkingTreeEntry reports whether c is the timeline's working-tree entry
+// (last snapshot to a temporary snapshot of the working tree).
+func isWorkingTreeEntry(c sidebyside.CommitSet) bool {
+	return c.IsSnapshot && c.Info.SHA == "" && c.Info.Subject == workingTreeSubject
+}
+
+// maxKeptPathspecBytes bounds the literal pathspec snapshotDiffFiles passes
+// to git, well below the OS argument limit.
+const maxKeptPathspecBytes = 128 << 10
 
 // snapshotCommit returns a snapshot timeline entry for files diffed from
 // oldRef to newRef.
@@ -121,8 +134,8 @@ func untrackedSet(g git.Git, allMode bool) map[string]bool {
 // still shows as deleted) picks the paths to keep, and the diff is limited
 // to them. Filtering after parsing would let untracked files fill the
 // diff.MaxFiles cap and push tracked edits out. When more than diff.MaxFiles
-// paths remain, the diff is taken whole and filtered after parsing, which
-// keeps the command line short; the view is truncated then anyway.
+// paths remain, or their names would make a long command line
+// (maxKeptPathspecBytes), the diff is taken whole and filtered after parsing.
 func snapshotDiffFiles(g git.Git, oldRef, newRef string, pathspec []string, untracked map[string]bool) ([]sidebyside.FilePair, int, error) {
 	args := pathspec
 	if len(untracked) > 0 {
@@ -132,6 +145,7 @@ func snapshotDiffFiles(g git.Git, oldRef, newRef string, pathspec []string, untr
 			return nil, 0, err
 		}
 		var kept []string
+		keptBytes := 0
 		dropped := false
 		for _, p := range strings.Split(names, "\x00") {
 			if p == "" {
@@ -142,12 +156,13 @@ func snapshotDiffFiles(g git.Git, oldRef, newRef string, pathspec []string, untr
 				continue
 			}
 			kept = append(kept, p)
+			keptBytes += len(p) + len(":(top,literal)") + 1
 		}
 		if dropped {
 			if len(kept) == 0 {
 				return nil, 0, nil
 			}
-			if len(kept) <= diff.MaxFiles {
+			if len(kept) <= diff.MaxFiles && keptBytes <= maxKeptPathspecBytes {
 				// The names are repo-relative and taken as written, so the
 				// pathspec must be too, wherever dfd runs from.
 				args = []string{"--"}

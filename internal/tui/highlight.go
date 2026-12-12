@@ -14,6 +14,7 @@ import (
 // Also extracts code structure for breadcrumbs.
 func (m Model) RequestHighlight(fileIndex int) tea.Cmd {
 	gen := m.reloadGen
+	prepended := m.filesPrepended
 	return func() tea.Msg {
 		if fileIndex < 0 || fileIndex >= len(m.files) {
 			return nil
@@ -58,6 +59,7 @@ func (m Model) RequestHighlight(fileIndex int) tea.Cmd {
 			OldStructure: convertStructure(oldStructure),
 			NewStructure: convertStructure(newStructure),
 			Gen:          gen,
+			Prepended:    prepended,
 		}
 		return msg
 	}

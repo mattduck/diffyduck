@@ -6277,14 +6277,19 @@ func TestHardReset_CursorPreservation_HunkSeparator(t *testing.T) {
 		}
 	}
 
-	// We need a block with all three parts (the second separator)
+	// We need a block with all three parts, and the last one, so matching
+	// the file's first separator instead would land elsewhere.
 	var fullBlock *sepBlock
+	fullBlocks := 0
 	for _, b := range blocks {
 		if b.top >= 0 && b.mid >= 0 && b.bot >= 0 {
-			fullBlock = b
-			break
+			fullBlocks++
+			if fullBlock == nil || b.top > fullBlock.top {
+				fullBlock = b
+			}
 		}
 	}
+	require.GreaterOrEqual(t, fullBlocks, 2, "the fixture needs two full separator blocks")
 	require.NotNil(t, fullBlock, "should find a 3-part separator block (SeparatorTop+Separator+SeparatorBottom)")
 
 	tests := []struct {

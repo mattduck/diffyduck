@@ -454,6 +454,11 @@ type Model struct {
 	// by file, or meant for one view, carries the generation it was asked
 	// for in and is dropped when it no longer matches.
 	reloadGen uint64
+	// filesPrepended counts the files a new snapshot has put ahead of the
+	// existing ones (insertSnapshotCommit) since the last generation bump.
+	// A file-indexed result carries the count it was asked under, and
+	// fileIndexNow moves its index past the files prepended since.
+	filesPrepended int
 
 	// Snapshot state (diff mode only)
 	autoSnapshots bool     // true when snapshot-taking is enabled
@@ -2779,8 +2784,14 @@ func (m *Model) insertSnapshotCommit(commit sidebyside.CommitSet) {
 	}
 	m.commitFileStarts = newStarts
 
-	// Shift file-indexed maps to account for prepended files
+	// Shift file-indexed maps to account for prepended files, and the
+	// state of loads still in flight: the startup queue holds indices, and
+	// a result carries the prepend count it was asked under (fileIndexNow).
 	m.shiftFileIndexMaps(newFileCount)
+	for i := range m.startupQueue {
+		m.startupQueue[i] += newFileCount
+	}
+	m.filesPrepended += newFileCount
 
 	// Match persisted comments for the new snapshot files
 	if m.commentIndex != nil {
@@ -2809,6 +2820,13 @@ func (m *Model) rebuildFilesFromCommits() {
 	}
 }
 
+// fileIndexNow maps a file index from an async result, asked for when
+// prepended files had been inserted, to the file's index now: a snapshot
+// inserted since then has moved every existing file down by its file count.
+func (m *Model) fileIndexNow(index, prepended int) int {
+	return index + m.filesPrepended - prepended
+}
+
 // resetViewState clears everything derived from the current file list, for
 // a change that renumbers every file (R, a view swap). It bumps the view
 // generation so async results asked for under the old numbering are dropped,
@@ -2818,6 +2836,7 @@ func (m *Model) rebuildFilesFromCommits() {
 // including an open comment or visual selection, whose key is a file index.
 func (m *Model) resetViewState() {
 	m.reloadGen++
+	m.filesPrepended = 0
 
 	m.highlightSpans = make(map[int]*FileHighlight)
 	m.structureMaps = make(map[int]*FileStructure)
@@ -2860,6 +2879,12 @@ func (m *Model) swapToView(commits []sidebyside.CommitSet) tea.Cmd {
 	m.commits = commits
 	m.rebuildFilesFromCommits()
 
+	// Match persisted comments for the new file set before anything below
+	// builds a row cache, so the cached rows include them.
+	if m.commentIndex != nil {
+		m.matchCommentsForFiles(0, len(m.files))
+	}
+
 	for _, w := range m.windows {
 		w.scroll = 0
 	}
@@ -2877,11 +2902,6 @@ func (m *Model) swapToView(commits []sidebyside.CommitSet) tea.Cmd {
 	}
 
 	m.calculateTotalLines()
-
-	// Re-match persisted comments for the new file set
-	if m.commentIndex != nil {
-		m.matchCommentsForFiles(0, len(m.files))
-	}
 
 	return m.queueFilesForAllCommits()
 }
@@ -3388,23 +3408,42 @@ func (m *Model) buildSnapshotHistoryCmd() tea.Cmd {
 		infos, err := gitClient.ListSnapshotRefs(branch, baseSHA)
 		if err != nil {
 			logf("buildSnapshotHistoryCmd: ListSnapshotRefs error: %v", err)
-			return SnapshotHistoryReadyMsg{Err: err, Gen: gen}
+			return SnapshotHistoryReadyMsg{Err: err, Gen: gen, ChainLen: len(snapshots)}
 		}
 		// Fall back to in-memory snapshots if git refs not found
 		// (handles race with initial snapshot or ref persistence failure)
 		if len(infos) == 0 {
 			if len(snapshots) == 0 {
-				return SnapshotHistoryReadyMsg{Gen: gen}
+				return SnapshotHistoryReadyMsg{Gen: gen, ChainLen: len(snapshots)}
 			}
 			infos = make([]git.SnapshotInfo, len(snapshots))
 			for i, sha := range snapshots {
 				infos[i] = git.SnapshotInfo{SHA: sha}
 			}
+		} else {
+			infos = appendUnsavedSnapshots(infos, snapshots)
 		}
 		commits, warn := BuildSnapshotHistory(gitClient, infos, baseSHA, pathspec, allMode)
 		logf("buildSnapshotHistoryCmd: returning %d commits (warning: %v)", len(commits), warn)
-		return SnapshotHistoryReadyMsg{Commits: commits, Warning: warn, Gen: gen}
+		return SnapshotHistoryReadyMsg{Commits: commits, Warning: warn, Gen: gen, ChainLen: len(snapshots)}
 	}
+}
+
+// appendUnsavedSnapshots adds to the saved chain (infos) the snapshots this
+// session took after its tip whose ref write failed: they are in memory
+// (snapshots) but not in the refs. A tip this session doesn't hold (another
+// session moved the ref) adds nothing.
+func appendUnsavedSnapshots(infos []git.SnapshotInfo, snapshots []string) []git.SnapshotInfo {
+	tip := infos[len(infos)-1].SHA
+	for i := len(snapshots) - 1; i >= 0; i-- {
+		if snapshots[i] == tip {
+			for _, sha := range snapshots[i+1:] {
+				infos = append(infos, git.SnapshotInfo{SHA: sha})
+			}
+			break
+		}
+	}
+	return infos
 }
 
 // shiftFileIndexMapsFrom shifts file-indexed map keys >= fromIdx by delta.

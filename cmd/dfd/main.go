@@ -1233,8 +1233,14 @@ func run() error {
 		rBase, rBranch := snapshotKey(g, rArgs)
 		reloadOpts = append(reloadOpts, tui.WithBaseSHA(rBase), tui.WithBranch(rBranch))
 		if rBase != baseSHA || rBranch != branch {
-			reloadOpts = append(reloadOpts, snapshotChainOptions(g, snapshotsEligible, rBranch, rBase)...)
+			chainOpts, chainRead := snapshotChainOptions(g, snapshotsEligible, rBranch, rBase)
+			reloadOpts = append(reloadOpts, chainOpts...)
 			baseSHA, branch = rBase, rBranch
+			if !chainRead {
+				// Read the chain again on the next R, rather than keep
+				// snapshots off for this key after a passing failure.
+				baseSHA, branch = "", ""
+			}
 		}
 		if args.filterBranch != "" {
 			reloadOpts = append(reloadOpts, tui.WithCommentBranch(args.filterBranch))
@@ -1835,10 +1841,11 @@ func snapshotKey(g git.Git, args parsedArgs) (baseSHA, branch string) {
 // snapshotChainOptions returns the reload options for a new snapshot key
 // (the checkout moved to another branch or base): that key's chain, read as
 // at startup. A chain that can't be read turns snapshots off, since one
-// taken now would replace it.
-func snapshotChainOptions(g git.Git, eligible bool, branch, baseSHA string) []tui.Option {
+// taken now would replace it, and reports false so the caller reads it
+// again on the next reload.
+func snapshotChainOptions(g git.Git, eligible bool, branch, baseSHA string) ([]tui.Option, bool) {
 	if !eligible || baseSHA == "" {
-		return []tui.Option{tui.WithAutoSnapshots(false), tui.WithPersistedSnapshots(nil)}
+		return []tui.Option{tui.WithAutoSnapshots(false), tui.WithPersistedSnapshots(nil)}, true
 	}
 	infos, err := g.ListSnapshotRefs(branch, baseSHA)
 	if err != nil {
@@ -1846,13 +1853,13 @@ func snapshotChainOptions(g git.Git, eligible bool, branch, baseSHA string) []tu
 			tui.WithAutoSnapshots(false),
 			tui.WithPersistedSnapshots(nil),
 			tui.WithStatusError("Snapshots off: reading snapshot history failed: " + err.Error()),
-		}
+		}, false
 	}
 	chain := make([]string, len(infos))
 	for i, info := range infos {
 		chain[i] = info.SHA
 	}
-	return []tui.Option{tui.WithAutoSnapshots(true), tui.WithPersistedSnapshots(chain)}
+	return []tui.Option{tui.WithAutoSnapshots(true), tui.WithPersistedSnapshots(chain)}, true
 }
 
 // getDiffAll generates a diff that includes all changes: staged, unstaged, and untracked files.

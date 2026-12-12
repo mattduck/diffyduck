@@ -102,6 +102,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.Gen != m.reloadGen {
 			return m, nil // stale message from before reload
 		}
+		msg.FileIndex = m.fileIndexNow(msg.FileIndex, msg.Prepended)
 		if msg.FileIndex >= 0 && msg.FileIndex < len(m.files) {
 			// Check if loading this file's content affects visible rows.
 			// In full-file view, content arrival changes the row layout directly.
@@ -147,6 +148,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.Gen != m.reloadGen {
 			return m, nil // stale message from before reload
 		}
+		msg.FileIndex = m.fileIndexNow(msg.FileIndex, msg.Prepended)
 		// Capture cursor identity before highlight changes the row layout.
 		// (expandSemanticContext adds context lines, structural diff adds rows)
 		identity := m.getCursorRowIdentity()
@@ -299,6 +301,11 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			// since S (toggled out and back to a cached timeline): build
 			// it from the chain, which now ends with this snapshot.
 			return m, m.buildSnapshotHistoryCmd()
+		case len(m.commits) > 0 && isWorkingTreeEntry(m.commits[0]):
+			// The timeline's working-tree entry holds the edits this
+			// snapshot just took: build the timeline again, rather than
+			// show them twice.
+			return m, m.buildSnapshotHistoryCmd()
 		}
 
 		// Check for "no changes" case (a persist warning takes the status bar)
@@ -363,6 +370,11 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, tea.Batch(m.clearStatusAfter(now), m.leaveSnapshotView())
 		}
 		if len(msg.Commits) == 0 {
+			if msg.Warning != nil {
+				// No entries because the working-tree one failed: say so.
+				m.setStatusError(msg.Warning.Error())
+				return m, m.leaveSnapshotView()
+			}
 			now := time.Now()
 			m.statusMessage = "No snapshot history"
 			m.statusMessageTime = now
@@ -373,6 +385,12 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.logf("SnapshotHistoryReadyMsg: swapped to %d commits, %d files", len(m.commits), len(m.files))
 		if msg.Warning != nil {
 			m.setStatusError(msg.Warning.Error())
+		}
+		if msg.ChainLen < len(m.snapshots) {
+			// A snapshot taken while this was built is missing from it,
+			// and the build S asked for was dropped by this swap: build
+			// again.
+			return m, tea.Batch(cmd, m.buildSnapshotHistoryCmd())
 		}
 		return m, cmd
 
@@ -389,6 +407,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			identity := m.getCursorRowIdentity()
 
 			for _, fc := range msg.Contents {
+				fc.FileIndex = m.fileIndexNow(fc.FileIndex, msg.Prepended)
 				if fc.FileIndex >= 0 && fc.FileIndex < len(m.files) {
 					m.files[fc.FileIndex].OldContent = fc.OldContent
 					m.files[fc.FileIndex].NewContent = fc.NewContent

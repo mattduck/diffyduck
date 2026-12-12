@@ -24,7 +24,10 @@ type historyGit struct {
 	diffs     map[string]string // "old..new" -> diff output
 	diffArgs  [][]string
 	createSHA string
+	untracked []string
 }
+
+func (g *historyGit) ListUntrackedFiles() ([]string, error) { return g.untracked, nil }
 
 func (g *historyGit) ListSnapshotRefs(branch, baseSHA string) ([]git.SnapshotInfo, error) {
 	return g.infos, nil
@@ -180,7 +183,7 @@ func TestHandleSnapshot_EmptyIncrementalDiffStillShowsTimeline(t *testing.T) {
 // 762: the in-app timeline and S's diff are limited to the CLI's pathspec.
 func TestSnapshotDiffs_HonourPathspec(t *testing.T) {
 	g := &historyGit{MockGit: &git.MockGit{}, infos: []git.SnapshotInfo{{SHA: "s1"}},
-		diffs: map[string]string{"base..s1": genTestDiff}, createSHA: "s2"}
+		diffs: map[string]string{"base..s1": genTestDiff}, createSHA: "s2", untracked: []string{"u.go"}}
 	m := NewWithCommits([]sidebyside.CommitSet{fileCommit("normal", "n.go")},
 		WithAutoSnapshots(true), WithBaseSHA("base"), WithBranch("main"),
 		WithPersistedSnapshots([]string{"s1"}), WithGit(g),
@@ -196,9 +199,15 @@ func TestSnapshotDiffs_HonourPathspec(t *testing.T) {
 	cmd()
 
 	require.NotEmpty(t, g.diffArgs)
+	nameQueries := 0
 	for _, args := range g.diffArgs {
-		assert.Equal(t, []string{"--", "src/"}, args)
+		if len(args) > 0 && args[0] == "--name-only" {
+			nameQueries++
+		}
+		require.GreaterOrEqual(t, len(args), 2)
+		assert.Equal(t, []string{"--", "src/"}, args[len(args)-2:], "every diff, the untracked-file name query too")
 	}
+	assert.Positive(t, nameQueries, "an untracked file makes the build list names first")
 }
 
 // 116: a snapshot entry's full-file content comes from its snapshot trees,
@@ -393,4 +402,123 @@ func TestFilterUntrackedFiles_QuotedPath(t *testing.T) {
 	got := FilterUntrackedFiles(files, map[string]bool{"café.txt": true})
 	require.Len(t, got, 1)
 	assert.Equal(t, "b/t.txt", got[0].NewPath)
+}
+
+// A load asked for before a snapshot is inserted lands on the file it was
+// asked for, which the insert moved down by the snapshot's file count.
+func TestInsertSnapshotCommit_InFlightLoadFollowsItsFile(t *testing.T) {
+	m := NewWithCommits([]sidebyside.CommitSet{fileCommit("snap 1", "a.go", "b.go")})
+	m.startupQueue = []int{1}
+	content := FileContentLoadedMsg{FileIndex: 1, NewContent: []string{"b.go content"}, Gen: m.reloadGen, Prepended: m.filesPrepended}
+	all := AllContentLoadedMsg{Gen: m.reloadGen, Prepended: m.filesPrepended,
+		Contents: []FileContent{{FileIndex: 0, NewContent: []string{"a.go content"}}}}
+	hl := HighlightReadyMsg{FileIndex: 1, Gen: m.reloadGen, Prepended: m.filesPrepended,
+		NewSpans: []HighlightSpan{{Start: 0, End: 1}}}
+
+	m.insertSnapshotCommit(fileCommit("snap 2", "c.go"))
+	require.Equal(t, []int{2}, m.startupQueue, "queued indices move with their files")
+
+	m, _ = updateModel(t, m, content)
+	m, _ = updateModel(t, m, all)
+	m, _ = updateModel(t, m, hl)
+
+	assert.Empty(t, m.files[0].NewContent, "c.go gets no other file's content")
+	assert.Equal(t, []string{"a.go content"}, m.files[1].NewContent)
+	assert.Equal(t, []string{"b.go content"}, m.files[2].NewContent)
+	assert.Nil(t, m.highlightSpans[1], "the highlight is not stored on a.go")
+	assert.NotNil(t, m.highlightSpans[2], "the highlight is stored on b.go")
+}
+
+// S in a timeline that shows a working-tree entry builds the timeline again:
+// inserting the new snapshot would show its edits twice.
+func TestSnapshotDiffReady_RebuildsOverWorkingTreeEntry(t *testing.T) {
+	g := &historyGit{MockGit: &git.MockGit{}, infos: []git.SnapshotInfo{{SHA: "s1"}},
+		diffs: map[string]string{"base..s1": genTestDiff, "s1..tmp": genTestDiff}, createSHA: "tmp"}
+	m := NewWithCommits([]sidebyside.CommitSet{fileCommit("normal", "n.go")},
+		WithAutoSnapshots(true), WithBaseSHA("base"), WithBranch("main"),
+		WithPersistedSnapshots([]string{"s1"}), WithGit(g))
+	m.keys = DefaultKeyMap()
+	m, cmd := updateModel(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("s")})
+	m, _ = updateModel(t, m, cmd())
+	require.True(t, isWorkingTreeEntry(m.commits[0]))
+	entries := len(m.commits)
+
+	wt := m.commits[0]
+	m, cmd = updateModel(t, m, SnapshotDiffReadyMsg{CommitSet: fileCommit("Diff 1", "f.go"), SnapshotSHA: "s2",
+		PrevRef: "s1", Branch: "main", BaseSHA: "base", Gen: m.reloadGen})
+	assert.Len(t, m.commits, entries, "the new snapshot is not inserted above the stale entry")
+	assert.Equal(t, wt.Info.Subject, m.commits[0].Info.Subject)
+	require.NotNil(t, cmd)
+	_, ok := cmd().(SnapshotHistoryReadyMsg)
+	assert.True(t, ok, "the timeline is built again")
+}
+
+// A timeline built before a snapshot was taken is shown, and built again
+// so it includes that snapshot.
+func TestSnapshotHistoryReady_RebuildsWhenChainGrew(t *testing.T) {
+	g := &historyGit{MockGit: &git.MockGit{}, infos: []git.SnapshotInfo{{SHA: "s1"}},
+		diffs: map[string]string{"base..s1": genTestDiff}, createSHA: "tmp"}
+	m := NewWithCommits([]sidebyside.CommitSet{fileCommit("normal", "n.go")},
+		WithAutoSnapshots(true), WithBaseSHA("base"), WithBranch("main"),
+		WithPersistedSnapshots([]string{"s1"}), WithGit(g))
+	m.keys = DefaultKeyMap()
+	m, build := updateModel(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("s")})
+	early := build().(SnapshotHistoryReadyMsg)
+	m.snapshots = append(m.snapshots, "s2")
+
+	m, cmd := updateModel(t, m, early)
+	require.NotNil(t, m.snapshotViewCommits)
+	require.NotNil(t, cmd)
+	assert.Equal(t, 2, findHistoryMsg(cmd).ChainLen, "a build for the longer chain is asked for")
+}
+
+// findHistoryMsg runs cmd, unpacking a batch, and returns the
+// SnapshotHistoryReadyMsg it produces.
+func findHistoryMsg(cmd tea.Cmd) SnapshotHistoryReadyMsg {
+	switch msg := cmd().(type) {
+	case SnapshotHistoryReadyMsg:
+		return msg
+	case tea.BatchMsg:
+		for _, c := range msg {
+			if c == nil {
+				continue
+			}
+			if h, ok := c().(SnapshotHistoryReadyMsg); ok {
+				return h
+			}
+		}
+	}
+	return SnapshotHistoryReadyMsg{}
+}
+
+// A snapshot whose ref write failed is still in the timeline when the refs
+// hold an earlier tip.
+func TestBuildSnapshotHistoryCmd_IncludesUnsavedSnapshots(t *testing.T) {
+	g := &historyGit{MockGit: &git.MockGit{}, infos: []git.SnapshotInfo{{SHA: "s1"}},
+		diffs: map[string]string{"base..s1": genTestDiff, "s1..s2": genTestDiff}, createSHA: "tmp"}
+	m := NewWithCommits([]sidebyside.CommitSet{fileCommit("normal", "n.go")},
+		WithAutoSnapshots(true), WithBaseSHA("base"), WithBranch("main"),
+		WithPersistedSnapshots([]string{"s1", "s2"}), WithGit(g))
+
+	msg := m.buildSnapshotHistoryCmd()().(SnapshotHistoryReadyMsg)
+	require.NoError(t, msg.Err)
+	var newRefs []string
+	for _, c := range msg.Commits {
+		newRefs = append(newRefs, c.SnapshotNewRef)
+	}
+	assert.Contains(t, newRefs, "s2")
+}
+
+// An empty timeline whose working-tree entry failed shows that failure, not
+// "No snapshot history".
+func TestSnapshotHistoryReady_EmptyWithWarningShowsIt(t *testing.T) {
+	m := NewWithCommits([]sidebyside.CommitSet{fileCommit("normal", "n.go")},
+		WithAutoSnapshots(true), WithBaseSHA("base"), WithBranch("main"))
+	m.showSnapshots = true
+	m.normalViewCommits = m.commits
+
+	m, _ = updateModel(t, m, SnapshotHistoryReadyMsg{Gen: m.reloadGen,
+		Warning: errors.New("working tree changes not shown: boom")})
+	assert.Contains(t, m.statusError, "boom")
+	assert.False(t, m.showSnapshots)
 }

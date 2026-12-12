@@ -41,6 +41,8 @@ func filePaths(c sidebyside.CommitSet) []string {
 func TestBuildSnapshotHistory_UntrackedFileUnchanged(t *testing.T) {
 	dir := t.TempDir()
 	runTestGit(t, dir, "init")
+	runTestGit(t, dir, "config", "user.name", "Test")
+	runTestGit(t, dir, "config", "user.email", "test@test.com")
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "test.txt"), []byte("hello\n"), 0o644))
 	runTestGit(t, dir, "add", "test.txt")
 	runTestGit(t, dir, "commit", "--no-verify", "-m", "initial")
@@ -85,6 +87,8 @@ func newSnapshotRepo(t *testing.T) (dir, base string, g git.Git, infos []git.Sna
 	t.Helper()
 	dir = t.TempDir()
 	runTestGit(t, dir, "init")
+	runTestGit(t, dir, "config", "user.name", "Test")
+	runTestGit(t, dir, "config", "user.email", "test@test.com")
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "test.txt"), []byte("hello\n"), 0o644))
 	runTestGit(t, dir, "add", "test.txt")
 	runTestGit(t, dir, "commit", "--no-verify", "-m", "initial")
