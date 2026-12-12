@@ -1,6 +1,7 @@
 package scanner
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -14,13 +15,13 @@ import (
 	"testing"
 )
 
-// cleanGitEnv returns os.Environ() without GIT_DIR, GIT_WORK_TREE and
-// GIT_INDEX_FILE, so test git commands cannot reach the project repo when run
-// from a hook.
+// cleanGitEnv returns os.Environ() without any GIT_* variable (GIT_DIR,
+// GIT_INDEX_FILE, GIT_OBJECT_DIRECTORY, ...), so test git commands cannot reach
+// the project repo when run from a hook.
 func cleanGitEnv() []string {
 	var env []string
 	for _, e := range os.Environ() {
-		if strings.HasPrefix(e, "GIT_DIR=") || strings.HasPrefix(e, "GIT_WORK_TREE=") || strings.HasPrefix(e, "GIT_INDEX_FILE=") {
+		if strings.HasPrefix(e, "GIT_") {
 			continue
 		}
 		env = append(env, e)
@@ -109,7 +110,7 @@ func messages(ms []Match) []string {
 
 func TestRepoCache_CleanFilesHit(t *testing.T) {
 	root := newRepo(t, map[string]string{
-		"a.go":  "// TODO: one\n",
+		"a.go":  "// TODO: ABC-123 one\n",
 		"b.py":  "x = 1\n",
 		"c.txt": "TODO not scanned\n",
 	})
@@ -121,8 +122,8 @@ func TestRepoCache_CleanFilesHit(t *testing.T) {
 	if c.hits != 2 || c.reads != 0 {
 		t.Fatalf("second run: hits=%d reads=%d, want 2/0", c.hits, c.reads)
 	}
-	if got := messages(ms); !reflect.DeepEqual(got, []string{"one"}) {
-		t.Fatalf("messages = %v", got)
+	if got := messages(ms); !reflect.DeepEqual(got, []string{"one"}) || ms[0].Ticket != "ABC-123" {
+		t.Fatalf("messages = %v, ticket = %q", got, ms[0].Ticket)
 	}
 }
 
@@ -291,6 +292,34 @@ func TestRepoCache_ConcurrentWriters(t *testing.T) {
 		rels = append(rels, name)
 	}
 	root := newRepo(t, files)
+	probe, err := OpenRepoCache(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A reader running alongside the writers must only ever see a whole file:
+	// a writer that truncated and rewrote the file in place would show it
+	// empty or partial.
+	stop := make(chan struct{})
+	readerDone := make(chan struct{})
+	go func() {
+		defer close(readerDone)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			raw, err := os.ReadFile(probe.path)
+			if err != nil {
+				continue
+			}
+			var d cacheData
+			if err := json.Unmarshal(raw, &d); err != nil {
+				t.Errorf("reader saw a partial cache file (%d bytes): %v", len(raw), err)
+				return
+			}
+		}
+	}()
 	var wg sync.WaitGroup
 	for range 8 {
 		wg.Add(1)
@@ -314,6 +343,8 @@ func TestRepoCache_ConcurrentWriters(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+	close(stop)
+	<-readerDone
 	ms, c := scanOnce(t, root, rels...)
 	if c.hits != len(rels) || len(ms) != len(rels) {
 		t.Fatalf("after concurrent writers: hits=%d matches=%d, want %d", c.hits, len(ms), len(rels))
@@ -349,6 +380,9 @@ func TestRepoCache_ConflictedFileRead(t *testing.T) {
 	cmd.Env = append(cleanGitEnv(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1")
 	_ = cmd.Run() // conflicts, exit 1
 	_, c := scanOnce(t, root, "a.go")
+	if f, ok := c.index["a.go"]; !ok || f.sha != "" || f.cacheable {
+		t.Fatalf("a.go index entry = %+v (present %v), want an unmerged entry", f, ok)
+	}
 	if c.hits != 0 || c.reads != 1 {
 		t.Fatalf("hits=%d reads=%d, want 0/1", c.hits, c.reads)
 	}
@@ -374,7 +408,7 @@ func TestRepoCache_NilScansWithoutCache(t *testing.T) {
 // languages.go. If this test fails you changed the scanning code: if the
 // change can alter what any file scans to, bump markerCacheVersion; either way,
 // update the pinned hash.
-const pinnedScannerSource = "1:f03062565509841212e15e74e09119fad3b5408036df952ddec17ff879cce69e"
+const pinnedScannerSource = "2:874265412983a9b3fba42a3de9daf92b902d873c125fa7bb178e4638c9d54b15"
 
 func TestMarkerCacheVersionPinned(t *testing.T) {
 	h := sha256.New()
@@ -383,7 +417,8 @@ func TestMarkerCacheVersionPinned(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		h.Write(raw)
+		// Hash the committed (LF) form, so a CRLF checkout still matches.
+		h.Write(bytes.ReplaceAll(raw, []byte("\r\n"), []byte("\n")))
 	}
 	got := fmt.Sprintf("%d:%s", markerCacheVersion, hex.EncodeToString(h.Sum(nil)))
 	if got != pinnedScannerSource {
@@ -416,5 +451,133 @@ func TestScanFilesMarkers_ParallelKeepsOrderAndFirstError(t *testing.T) {
 	_, err = ScanFilesMarkers(bad, DefaultMarkers())
 	if err == nil || !strings.Contains(err.Error(), "missing-a.go") {
 		t.Fatalf("err = %v, want the earliest missing file", err)
+	}
+}
+
+func TestRepoCache_DiffRelativeConfig(t *testing.T) {
+	root := newRepo(t, map[string]string{"src/a.go": "// TODO: old\n"})
+	runGit(t, root, "config", "diff.relative", "true")
+	src := filepath.Join(root, "src")
+	scan := func() []Match {
+		t.Helper()
+		c, err := OpenRepoCache(src)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ms, err := c.ScanFiles([]string{filepath.Join(src, "a.go")}, DefaultMarkers())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := c.Save(); err != nil {
+			t.Fatal(err)
+		}
+		return ms
+	}
+	scan()
+	write(t, root, "src/a.go", "// TODO: new\n")
+	if got := messages(scan()); !reflect.DeepEqual(got, []string{"new"}) {
+		t.Fatalf("messages = %v, want the unstaged edit", got)
+	}
+}
+
+func TestRepoCache_ContentNotMatchingBlobNotStored(t *testing.T) {
+	root := newRepo(t, map[string]string{"a.go": "// TODO: committed\n"})
+	p := filepath.Join(root, "a.go")
+	// The file is clean when git runs, then edited before it is read.
+	c, err := OpenRepoCache(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(t, root, "a.go", "// TODO: edited\n")
+	ms, err := c.ScanFiles([]string{p}, DefaultMarkers())
+	if err != nil || !reflect.DeepEqual(messages(ms), []string{"edited"}) {
+		t.Fatalf("ms=%v err=%v", messages(ms), err)
+	}
+	if err := c.Save(); err != nil {
+		t.Fatal(err)
+	}
+	// Back to the committed content: the edit must not have been stored under
+	// the committed blob.
+	write(t, root, "a.go", "// TODO: committed\n")
+	ms, c = scanOnce(t, root, "a.go")
+	if c.hits != 0 || c.reads != 1 || !reflect.DeepEqual(messages(ms), []string{"committed"}) {
+		t.Fatalf("hits=%d reads=%d messages=%v", c.hits, c.reads, messages(ms))
+	}
+}
+
+func TestRepoCache_ConvertedCheckoutNotStored(t *testing.T) {
+	root := newRepo(t, map[string]string{
+		".gitattributes": "*.go text eol=crlf\n",
+		"a.go":           "// TODO: x\n",
+	})
+	if err := os.Remove(filepath.Join(root, "a.go")); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, root, "checkout", "--", "a.go") // written with CRLF; the blob has LF
+	scanOnce(t, root, "a.go")
+	_, c := scanOnce(t, root, "a.go")
+	if c.hits != 0 || c.reads != 1 {
+		t.Fatalf("hits=%d reads=%d, want the converted file read every time", c.hits, c.reads)
+	}
+}
+
+func TestRepoCache_DotDotAfterSymlinkNotLookedUp(t *testing.T) {
+	root := newRepo(t, map[string]string{
+		"target.go":           "// nothing\n",
+		"nested/target.go":    "// TODO: nested\n",
+		"nested/deep/keep.go": "\n",
+	})
+	if err := os.Symlink(filepath.Join("nested", "deep"), filepath.Join(root, "alias")); err != nil {
+		t.Fatal(err)
+	}
+	scanOnce(t, root, "target.go") // caches the root file's empty result
+	c, err := OpenRepoCache(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// alias/.. is nested on disk, so this names nested/target.go.
+	ms, err := c.ScanFiles([]string{root + "/alias/../target.go"}, DefaultMarkers())
+	if err != nil || c.hits != 0 || !reflect.DeepEqual(messages(ms), []string{"nested"}) {
+		t.Fatalf("hits=%d messages=%v err=%v", c.hits, messages(ms), err)
+	}
+}
+
+func TestRepoCache_NullEntriesIgnored(t *testing.T) {
+	root := newRepo(t, map[string]string{"a.go": "// TODO: a\n"})
+	_, c := scanOnce(t, root, "a.go")
+	raw := fmt.Sprintf(`{"version":%d,"sets":{"x":{"go:abc":null},"y":null}}`, markerCacheVersion)
+	if err := os.WriteFile(c.path, []byte(raw), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ms, _ := scanOnce(t, root, "a.go")
+	if !reflect.DeepEqual(messages(ms), []string{"a"}) {
+		t.Fatalf("messages = %v", messages(ms))
+	}
+}
+
+func TestRepoCache_NonUTF8MessageNotStored(t *testing.T) {
+	root := newRepo(t, map[string]string{"a.py": "# TODO: caf\xe9\n"})
+	scanOnce(t, root, "a.py")
+	ms, c := scanOnce(t, root, "a.py")
+	if c.hits != 0 || c.reads != 1 || messages(ms)[0] != "caf\xe9" {
+		t.Fatalf("hits=%d reads=%d messages=%q", c.hits, c.reads, messages(ms))
+	}
+}
+
+func TestRepoCache_GitlinkReplacedByFileRead(t *testing.T) {
+	root := newRepo(t, map[string]string{"a.go": "\n"})
+	runGit(t, root, "update-index", "--add", "--cacheinfo", "160000,"+shaOf(t, root, "a.go")+",module.go")
+	write(t, root, "module.go", "// TODO: replaced\n")
+	ms, _ := scanOnce(t, root, "module.go")
+	if !reflect.DeepEqual(messages(ms), []string{"replaced"}) {
+		t.Fatalf("messages = %v", messages(ms))
+	}
+}
+
+func TestMarkerSetKey_Unambiguous(t *testing.T) {
+	two := []Marker{{Keyword: "TODO"}, {Keyword: "FIXME"}}
+	one := []Marker{{Keyword: "TODO", Suppress: ",FIXME/false/"}}
+	if markerSetKey(two) == markerSetKey(one) {
+		t.Fatalf("distinct marker sets share key %q", markerSetKey(one))
 	}
 }

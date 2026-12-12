@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 // markerCacheVersion is written into the marker cache file. A file written
@@ -18,7 +19,7 @@ import (
 // the scanning rules (scanner.go, languages.go) could change what a file
 // scans to; TestMarkerCacheVersionPinned fails on any edit to those files
 // until its pinned hash is updated, as a prompt to decide.
-const markerCacheVersion = 1
+const markerCacheVersion = 2
 
 // markerCacheTTLDays is how long an entry may go unused before Save prunes it.
 // Pruning is by age rather than by the current index, because worktrees share
@@ -36,8 +37,14 @@ const markerCacheFile = "diffyduck/marker-cache.json"
 // unchanged from the index: a regular file at stage 0, absent from `git diff
 // --name-only`, and not flagged assume-unchanged or skip-worktree (git does not
 // compare those against the working file). Everything else (modified,
-// untracked, conflicted, flagged and symlinked files) is read from disk, and
-// only clean files' results are stored. Gitlinks (submodules) are skipped.
+// untracked, conflicted, flagged and symlinked files) is read from disk. A
+// clean file's result is stored only if the bytes read hash to its index blob,
+// so a file edited after git ran, or checked out through a filter, encoding or
+// line-ending conversion, is never stored under that blob; nor is a result
+// whose text JSON cannot hold byte for byte (invalid UTF-8). A path with a
+// ".." after another element is never looked up, since a symlink before the
+// ".." makes the lexical repo path differ from the file read. Gitlinks
+// (submodules) are skipped unless a regular file has replaced the directory.
 //
 // The cache is one JSON file in the common git dir, so a repository's
 // worktrees share it. Results are keyed by marker set, file extension and
@@ -117,7 +124,9 @@ func OpenRepoCache(dir string) (*RepoCache, error) {
 	}()
 	go func() {
 		defer wg.Done()
-		diffOut, diffErr = gitOutput(dir, "diff", "--name-only", "-z", "--no-ext-diff", "--ignore-submodules")
+		// --no-relative: diff.relative=true would otherwise print paths relative
+		// to dir, which would not match the index's repo-relative paths.
+		diffOut, diffErr = gitOutput(dir, "diff", "--name-only", "-z", "--no-relative", "--no-ext-diff", "--ignore-submodules")
 	}()
 	wg.Wait()
 	if err := errors.Join(revErr, lsErr, diffErr); err != nil {
@@ -221,22 +230,51 @@ func (c *RepoCache) load() {
 		c.changed = true // rewrite the stale file on Save
 		return
 	}
+	// A hand-edited or damaged file can hold null sets or entries; drop them.
+	for name, set := range d.Sets {
+		for k, e := range set {
+			if e == nil {
+				delete(set, k)
+				c.changed = true
+			}
+		}
+		if set == nil {
+			delete(d.Sets, name)
+			c.changed = true
+		}
+	}
 	c.data = d
 }
 
 // markerSetKey identifies a marker set in the cache, so results for one set
-// are never returned for another.
+// are never returned for another. Keyword and Suppress are quoted so no
+// separator inside them can make two sets encode alike.
 func markerSetKey(markers []Marker) string {
 	parts := make([]string, len(markers))
 	for i, m := range markers {
-		parts[i] = m.Keyword + "/" + strconv.FormatBool(m.Strict) + "/" + m.Suppress
+		parts[i] = strconv.Quote(m.Keyword) + "/" + strconv.FormatBool(m.Strict) + "/" + strconv.Quote(m.Suppress)
 	}
 	return strings.Join(parts, ",")
 }
 
 // relPath returns path relative to the repository root with forward slashes,
-// and false if it lies outside the root.
+// and false if it lies outside the root or has a ".." element after another
+// element: cleaning "link/../a.go" to "a.go" is lexical, but the OS resolves
+// it through the symlink, so the file read need not be the one at "a.go".
+// Leading ".." elements are fine, as cwd has its symlinks resolved.
 func (c *RepoCache) relPath(path string) (string, bool) {
+	seenName := false
+	for _, el := range strings.Split(filepath.ToSlash(path), "/") {
+		switch el {
+		case "", ".":
+		case "..":
+			if seenName {
+				return "", false
+			}
+		default:
+			seenName = true
+		}
+	}
 	if !filepath.IsAbs(path) {
 		path = filepath.Join(c.cwd, path)
 	}
@@ -271,14 +309,19 @@ func (c *RepoCache) ScanFiles(paths []string, markers []Marker) ([]Match, error)
 		if !ok {
 			continue
 		}
-		key := ""
+		key, sha := "", ""
 		if rel, ok := c.relPath(path); ok {
 			if f, ok := c.index[rel]; ok {
 				if f.gitlink {
-					continue
+					// A submodule's directory is skipped; a regular file that
+					// replaced it is read, uncached.
+					if info, err := os.Lstat(path); err != nil || !info.Mode().IsRegular() {
+						continue
+					}
 				}
 				if f.cacheable && !c.dirty[rel] {
 					key = fileExt(name) + ":" + f.sha
+					sha = f.sha
 				}
 			}
 		}
@@ -293,19 +336,19 @@ func (c *RepoCache) ScanFiles(paths []string, markers []Marker) ([]Match, error)
 				continue
 			}
 		}
-		jobs = append(jobs, scanJob{path: path, lang: lang})
+		jobs = append(jobs, scanJob{path: path, lang: lang, blobSHA: sha})
 		jobIdx = append(jobIdx, i)
 		jobKeys = append(jobKeys, key)
 	}
 
 	c.reads += len(jobs)
-	scanned, err := scanJobs(jobs, markers)
+	scanned, verified, err := scanJobs(jobs, markers)
 	if err != nil {
 		return nil, err
 	}
 	for j, ms := range scanned {
 		results[jobIdx[j]] = ms
-		if jobKeys[j] != "" {
+		if jobKeys[j] != "" && verified[j] && validUTF8(ms) {
 			set[jobKeys[j]] = newCacheEntry(ms, c.today)
 			c.changed = true
 		}
@@ -326,6 +369,20 @@ func (c *RepoCache) ScanFilesRPT(paths []string) ([]Violation, error) {
 		return nil, err
 	}
 	return toViolations(ms), nil
+}
+
+// validUTF8 reports whether every string in ms is valid UTF-8, which JSON
+// round-trips unchanged; json.Marshal would replace an invalid byte with U+FFFD,
+// so a later hit would differ from reading the file.
+func validUTF8(ms []Match) bool {
+	for _, m := range ms {
+		for _, s := range []string{m.Keyword, m.Type, m.Scope, m.Ticket, m.Message} {
+			if !utf8.ValidString(s) {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func newCacheEntry(ms []Match, today int64) *cacheEntry {

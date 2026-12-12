@@ -6,8 +6,13 @@ package scanner
 
 import (
 	"bufio"
+	"crypto/sha1"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"hash"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -201,11 +206,51 @@ func ScanFileMarkers(path string, markers []Marker) ([]Match, error) {
 }
 
 func scanFileMarkers(path string, lang language, markers []Marker) ([]Match, error) {
+	ms, _, err := scanFile(path, lang, markers, "")
+	return ms, err
+}
+
+// blobHasher returns a hash for git object IDs of blobSHA's length (SHA-1 or
+// SHA-256) primed with the blob header for size bytes, or nil for any other
+// length.
+func blobHasher(blobSHA string, size int64) hash.Hash {
+	var h hash.Hash
+	switch len(blobSHA) {
+	case 2 * sha1.Size:
+		h = sha1.New()
+	case 2 * sha256.Size:
+		h = sha256.New()
+	default:
+		return nil
+	}
+	fmt.Fprintf(h, "blob %d\x00", size)
+	return h
+}
+
+// scanFile scans one file. When blobSHA is set it also hashes the bytes it
+// reads as a git blob, and verified reports whether they hash to blobSHA, so a
+// caller caching the result under blobSHA knows the content it scanned is that
+// blob: not a file edited since git was asked, nor a checkout that a filter,
+// working-tree-encoding or line-ending conversion made differ from the blob.
+func scanFile(path string, lang language, markers []Marker, blobSHA string) (out []Match, verified bool, err error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	defer f.Close()
+
+	var r io.Reader = f
+	var h hash.Hash
+	var size int64
+	if blobSHA != "" {
+		if info, err := f.Stat(); err == nil && info.Mode().IsRegular() {
+			size = info.Size()
+			h = blobHasher(blobSHA, size)
+		}
+		if h != nil {
+			r = io.TeeReader(f, h)
+		}
+	}
 
 	type rawMatch struct {
 		line     int
@@ -227,7 +272,7 @@ func scanFileMarkers(path string, lang language, markers []Marker) ([]Match, err
 
 	bufp := scanBufPool.Get().(*[]byte)
 	defer scanBufPool.Put(bufp)
-	sc := bufio.NewScanner(f)
+	sc := bufio.NewScanner(r)
 	// Allow lines well past bufio's 64KB default so ordinary long lines
 	// (minified JS, bundled assets, big JSON blobs) don't trip the scanner.
 	sc.Buffer(*bufp, maxScanLine)
@@ -284,8 +329,17 @@ func scanFileMarkers(path string, lang language, markers []Marker) ([]Match, err
 		// whole scan, treat it as end-of-file for this file and keep the matches
 		// found before it. Other read errors are still fatal.
 		if !errors.Is(err, bufio.ErrTooLong) {
-			return nil, err
+			return nil, false, err
 		}
+	}
+	if h != nil {
+		// Hash whatever the scanner left unread (after an over-long line), then
+		// compare. The header carries the size from Stat, so a file that grew or
+		// shrank while being read cannot verify.
+		if _, err := io.Copy(io.Discard, r); err != nil {
+			return nil, false, err
+		}
+		verified = hex.EncodeToString(h.Sum(nil)) == blobSHA
 	}
 
 	// Build suppression lookup: (line, keyword) -> set of suppressed codes
@@ -303,14 +357,13 @@ func scanFileMarkers(path string, lang language, markers []Marker) ([]Match, err
 		suppressed[k][s.code] = true
 	}
 
-	var out []Match
 	for _, m := range matches {
 		if isSuppressed(suppressed[supKey{m.line, m.keyword}], m.scope) {
 			continue
 		}
 		out = append(out, Match{File: path, Line: m.line, Keyword: m.keyword, Type: m.typeName, Scope: m.scope, Ticket: m.ticket, Message: m.msg})
 	}
-	return out, nil
+	return out, verified, nil
 }
 
 // isSuppressed returns true if the given code is suppressed by the set of
@@ -525,7 +578,7 @@ func ScanFilesMarkers(paths []string, markers []Marker) ([]Match, error) {
 			jobs = append(jobs, scanJob{path: path, lang: lang})
 		}
 	}
-	results, err := scanJobs(jobs, markers)
+	results, _, err := scanJobs(jobs, markers)
 	if err != nil {
 		return nil, err
 	}
@@ -536,40 +589,51 @@ func ScanFilesMarkers(paths []string, markers []Marker) ([]Match, error) {
 	return out, nil
 }
 
-// scanJob is one file to read and scan.
+// scanJob is one file to read and scan. A job with a blobSHA also checks the
+// content it reads against that git blob (see scanFile).
 type scanJob struct {
-	path string
-	lang language
+	path    string
+	lang    language
+	blobSHA string
 }
 
 // scanJobs scans each job's file with a pool of workers and returns the
-// matches per job, indexed like jobs. If any file fails, it returns the error
-// for the lowest-indexed failing job, wrapped with its path, which is the error
-// a sequential scan would have stopped at.
-func scanJobs(jobs []scanJob, markers []Marker) ([][]Match, error) {
+// matches per job, indexed like jobs, and per job whether its content verified
+// against its blobSHA. If any file fails, it returns the error for the
+// lowest-indexed failing job, wrapped with its path, which is the error a
+// sequential scan would have stopped at. After a failure, workers take no new
+// jobs: every lower-indexed job was already taken, so the earliest error is
+// still found.
+func scanJobs(jobs []scanJob, markers []Marker) ([][]Match, []bool, error) {
 	results := make([][]Match, len(jobs))
+	verified := make([]bool, len(jobs))
 	errs := make([]error, len(jobs))
 	workers := min(scanWorkers(), len(jobs))
 	if workers <= 1 {
 		for i, j := range jobs {
-			results[i], errs[i] = scanFileMarkers(j.path, j.lang, markers)
+			results[i], verified[i], errs[i] = scanFile(j.path, j.lang, markers, j.blobSHA)
 			if errs[i] != nil {
 				break
 			}
 		}
 	} else {
 		var next atomic.Int64
+		var failed atomic.Bool
 		var wg sync.WaitGroup
 		for range workers {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				for {
+				for !failed.Load() {
 					i := int(next.Add(1) - 1)
 					if i >= len(jobs) {
 						return
 					}
-					results[i], errs[i] = scanFileMarkers(jobs[i].path, jobs[i].lang, markers)
+					j := jobs[i]
+					results[i], verified[i], errs[i] = scanFile(j.path, j.lang, markers, j.blobSHA)
+					if errs[i] != nil {
+						failed.Store(true)
+					}
 				}
 			}()
 		}
@@ -577,10 +641,10 @@ func scanJobs(jobs []scanJob, markers []Marker) ([][]Match, error) {
 	}
 	for i, err := range errs {
 		if err != nil {
-			return nil, fmt.Errorf("scanning %s: %w", jobs[i].path, err)
+			return nil, nil, fmt.Errorf("scanning %s: %w", jobs[i].path, err)
 		}
 	}
-	return results, nil
+	return results, verified, nil
 }
 
 // ScanDirMarkers recursively scans files under dir for the given markers,
