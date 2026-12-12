@@ -2,9 +2,11 @@ package ticketdb
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -147,6 +149,7 @@ func TestCommentCacheCorruptFileFallsBack(t *testing.T) {
 		"garbage":    "not a cache at all",
 		"truncated":  string(raw[:len(raw)-5]),
 		"bad record": strings.Replace(string(raw), commentCacheHeader(), commentCacheHeader()+"zz\n", 1),
+		"huge size":  commentCacheHeader() + "abc 1 " + strconv.Itoa(math.MaxInt) + "\nxyz\n",
 	} {
 		t.Run(name, func(t *testing.T) {
 			if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
@@ -258,5 +261,19 @@ func TestParseTreeMatchesLsTree(t *testing.T) {
 	}
 	if fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Fatalf("parseTree %v, ls-tree %v", got, want)
+	}
+}
+
+func TestCommentCacheFileIsPrivate(t *testing.T) {
+	dir := setupTestRepo(t)
+	s := NewStore(dir)
+	writeTestComments(t, s, 1)
+	readAll(t, s)
+	info, err := os.Stat(commentCachePath(t, dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("cache mode %o, want 600", perm)
 	}
 }

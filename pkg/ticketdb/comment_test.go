@@ -903,9 +903,15 @@ func TestShortSuffixesMatchesPairwise(t *testing.T) {
 	cases = append(cases, gen)
 	for i, ids := range cases {
 		if got, want := ShortSuffixes(ids), shortSuffixesQuadratic(ids); !reflect.DeepEqual(got, want) {
+			t.Errorf("case %d: ShortSuffixes differs from the pairwise version", i)
 			for id := range want {
-				if got[id] != want[id] {
-					t.Errorf("case %d: %q -> %q, want %q", i, id, got[id], want[id])
+				if g, ok := got[id]; !ok || g != want[id] {
+					t.Errorf("case %d: %q -> %q (present %v), want %q", i, id, g, ok, want[id])
+				}
+			}
+			for id := range got {
+				if _, ok := want[id]; !ok {
+					t.Errorf("case %d: unexpected key %q", i, id)
 				}
 			}
 		}

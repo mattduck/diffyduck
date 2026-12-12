@@ -114,7 +114,9 @@ func parseBlobCache(raw []byte) (map[string]*blobCacheEntry, bool) {
 			return nil, false
 		}
 		data = data[nl+1:]
-		if len(data) < size+1 || data[size] != '\n' {
+		// size >= len(data), not len(data) < size+1, which overflows for a
+		// size near the largest int.
+		if size >= len(data) || data[size] != '\n' {
 			return nil, false
 		}
 		entries[string(fields[0])] = &blobCacheEntry{seen: seen, data: data[:size:size]}
@@ -219,9 +221,9 @@ func (c *blobCache) save() error {
 	if err != nil {
 		return err
 	}
+	// The file stays 0600, as CreateTemp makes it: it holds comment bodies,
+	// whose loose objects git may have written private under the umask.
 	_, werr := tmp.Write(buf)
-	// CreateTemp makes the file 0600; match an ordinary file in the git dir.
-	werr = errors.Join(werr, tmp.Chmod(0o644))
 	cerr := tmp.Close()
 	if err := errors.Join(werr, cerr); err != nil {
 		os.Remove(tmp.Name())

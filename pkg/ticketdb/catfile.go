@@ -192,11 +192,15 @@ func (s *Store) resolveRefAndCommonDir() (treeSHA, commonDir string, err error) 
 		}
 		return "", "", fmt.Errorf("resolving %s: %s: %w", RefPath, strings.TrimSpace(stderr.String()), err)
 	}
-	lines := strings.Split(strings.TrimRight(stdout.String(), "\n"), "\n")
-	if len(lines) != 2 {
+	// The SHA is the last line; everything before it is the dir, which may
+	// itself contain a newline.
+	out := strings.TrimSuffix(stdout.String(), "\n")
+	nl := strings.LastIndexByte(out, '\n')
+	if nl < 0 {
 		return "", "", fmt.Errorf("resolving %s: unexpected rev-parse output %q", RefPath, stdout.String())
 	}
-	commonDir = lines[0]
+	commonDir = out[:nl]
+	sha := strings.TrimSpace(out[nl+1:])
 	if !filepath.IsAbs(commonDir) {
 		// Relative to the directory git ran in.
 		base := cmd.Dir
@@ -209,7 +213,7 @@ func (s *Store) resolveRefAndCommonDir() (treeSHA, commonDir string, err error) 
 			commonDir = ""
 		}
 	}
-	return strings.TrimSpace(lines[1]), commonDir, nil
+	return sha, commonDir, nil
 }
 
 // readStats counts where a read's comment blobs came from, for tests.
