@@ -1,6 +1,7 @@
 package git
 
 import (
+	"context"
 	"errors"
 	"os"
 	"os/exec"
@@ -1616,12 +1617,12 @@ func TestRemoteURLsUpstreamFetch(t *testing.T) {
 	assert.Empty(t, m)
 
 	assert.False(t, g.HasCommit(sha))
-	require.NoError(t, g.Fetch("origin", "+refs/pull/3/head:refs/dfd/remotes/origin/pull/3/head"))
+	require.NoError(t, g.Fetch(context.Background(), "origin", "+refs/pull/3/head:refs/dfd/remotes/origin/pull/3/head"))
 	assert.True(t, g.HasCommit(sha))
 	got, err := g.RevParse("refs/dfd/remotes/origin/pull/3/head")
 	require.NoError(t, err)
 	assert.Equal(t, sha, got)
 
-	err = g.Fetch("origin", "refs/pull/999/head")
+	err = g.Fetch(context.Background(), "origin", "refs/pull/999/head")
 	assert.Error(t, err)
 }

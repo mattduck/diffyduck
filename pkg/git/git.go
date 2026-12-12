@@ -1,6 +1,7 @@
 package git
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"os"
@@ -1570,10 +1571,21 @@ func (g *RealGit) BranchUpstream(branch string) (remote, merge string, err error
 }
 
 // Fetch runs `git fetch --no-tags <remote> <refspec>...`. A refspec may be a
-// full src:dst mapping or a bare object ID.
-func (g *RealGit) Fetch(remote string, refspecs ...string) error {
+// full src:dst mapping or a bare object ID. The fetch is killed when ctx ends.
+func (g *RealGit) Fetch(ctx context.Context, remote string, refspecs ...string) error {
 	args := append([]string{"fetch", "--quiet", "--no-tags", remote}, refspecs...)
-	if out, err := g.command(args...).CombinedOutput(); err != nil {
+	cmd := exec.CommandContext(ctx, "git", args...)
+	if g.Dir != "" {
+		cmd.Dir = g.Dir
+		cmd.Env = cleanGitEnv(os.Environ())
+	}
+	// git fetch spawns helpers (remote-https, credential helpers) that can
+	// hold the output pipe open after git itself is killed.
+	cmd.WaitDelay = 5 * time.Second
+	if out, err := cmd.CombinedOutput(); err != nil {
+		if ctx.Err() != nil {
+			return &GitError{Command: "git fetch " + remote, Stderr: ctx.Err().Error()}
+		}
 		return &GitError{Command: "git fetch " + remote, Stderr: strings.TrimSpace(string(out))}
 	}
 	return nil

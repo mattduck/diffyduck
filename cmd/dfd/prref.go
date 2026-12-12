@@ -33,8 +33,12 @@ func newPRResolver(g *git.RealGit, f forge.Forge, progress io.Writer) prResolver
 }
 
 // splitRange splits a revision range "a..b" or "a...b" into its sides. op is
-// empty when ref is not a range.
+// empty when ref is not a range. A ref that is itself a well-formed PR spec is
+// never split, so a PR URL with ".." in its query or fragment stays whole.
 func splitRange(ref string) (left, op, right string) {
+	if _, ok, err := forge.ParseSpec(ref); ok && err == nil {
+		return ref, "", ""
+	}
 	if i := strings.Index(ref, "..."); i >= 0 {
 		return ref[:i], "...", ref[i+3:]
 	}
@@ -71,11 +75,13 @@ func hasPRRefs(refs []string) bool {
 //     for show;
 //   - a spec inside a range or next to another ref becomes the head ref.
 //
-// It returns the new refs and the distinct PRs resolved, in order.
+// It returns the new refs and the distinct PRs whose commits are shown, in
+// order: a PR named only on the excluded (left) side of a ".." range, as in
+// pr:N..main, is resolved but not returned, so comments are not tagged with it.
 func expandPRRefs(cmd string, refs []string, resolve prResolver) ([]string, []*forge.Resolved, error) {
 	cache := map[string]*forge.Resolved{}
 	var prs []*forge.Resolved
-	get := func(s string) (*forge.Resolved, bool, error) {
+	get := func(s string, shown bool) (*forge.Resolved, bool, error) {
 		spec, ok, err := forge.ParseSpec(s)
 		if !ok {
 			return nil, false, nil
@@ -84,14 +90,17 @@ func expandPRRefs(cmd string, refs []string, resolve prResolver) ([]string, []*f
 			return nil, true, err
 		}
 		key := fmt.Sprintf("%t|%s|%d", spec.Current, spec.URLRepo, spec.Number)
-		if r, seen := cache[key]; seen {
+		r, seen := cache[key]
+		if !seen {
+			r, err = resolve(spec)
+			if err != nil {
+				return nil, true, fmt.Errorf("%s: %w", s, err)
+			}
+			cache[key] = r
+		}
+		if !shown {
 			return r, true, nil
 		}
-		r, err := resolve(spec)
-		if err != nil {
-			return nil, true, fmt.Errorf("%s: %w", s, err)
-		}
-		cache[key] = r
 		dup := false
 		for _, p := range prs {
 			if p.PR.Repo.Same(r.PR.Repo) && p.PR.Number == r.PR.Number {
@@ -105,7 +114,7 @@ func expandPRRefs(cmd string, refs []string, resolve prResolver) ([]string, []*f
 	}
 
 	if _, op, _ := splitRange(firstOr(refs)); len(refs) == 1 && op == "" {
-		r, ok, err := get(refs[0])
+		r, ok, err := get(refs[0], true)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -129,7 +138,9 @@ func expandPRRefs(cmd string, refs []string, resolve prResolver) ([]string, []*f
 			sides = append(sides, right)
 		}
 		for j, side := range sides {
-			r, ok, err := get(side)
+			// The left side of a ".." range is excluded from what is shown
+			// ("..." shows both sides).
+			r, ok, err := get(side, op != ".." || j == 1)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -209,6 +220,11 @@ func startPRSession(args *parsedArgs, g *git.RealGit, f forge.Forge, progress io
 	}
 	if !hasPRRefs(args.refs) {
 		return nil, nil
+	}
+	if args.unstaged || args.allMode {
+		// These diff the working tree and ignore the refs, so comments
+		// would be tagged with a PR whose commits are not on screen.
+		return nil, fmt.Errorf("--unstaged and --all cannot be used with a pull request ref")
 	}
 	s := &prSession{
 		orig:    append([]string(nil), args.refs...),

@@ -13,7 +13,7 @@ type Git interface {
 	CurrentBranch() (string, error)
 	BranchUpstream(branch string) (remote, merge string, err error)
 	RemoteURLs() (map[string]string, error)
-	Fetch(remote string, refspecs ...string) error
+	Fetch(ctx context.Context, remote string, refspecs ...string) error
 	HasCommit(oid string) bool
 	RevParse(ref string) (string, error)
 	MergeBase(a, b string) (string, error)
@@ -96,7 +96,7 @@ func Resolve(ctx context.Context, g Git, f Forge, spec Spec) (*Resolved, error) 
 	if !g.HasCommit(pr.BaseOID) {
 		refspecs = append(refspecs, pr.BaseOID)
 	}
-	if err := g.Fetch(remote, refspecs...); err != nil {
+	if err := g.Fetch(ctx, remote, refspecs...); err != nil {
 		return nil, fmt.Errorf("fetch PR #%d from %s: %w", pr.Number, remote, err)
 	}
 	head, err := g.RevParse(localRef)

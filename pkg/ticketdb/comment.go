@@ -198,7 +198,7 @@ func isKnownMetadataField(s string) bool {
 		strings.HasPrefix(s, "BRANCH_HEAD:") ||
 		strings.HasPrefix(s, "HEAD:") ||
 		strings.HasPrefix(s, "PR_REMOTE:") ||
-		strings.HasPrefix(s, "PR:") ||
+		isPRNumberField(s) ||
 		strings.HasPrefix(s, "FILE:") ||
 		strings.HasPrefix(s, "LINE:") ||
 		strings.HasPrefix(s, "ANCHOR:") ||
@@ -211,6 +211,22 @@ func isKnownMetadataField(s string) bool {
 		strings.HasPrefix(s, "SCOPE:") ||
 		strings.HasPrefix(s, "TICKET:") ||
 		strings.HasPrefix(s, "RESOLVED:")
+}
+
+// isPRNumberField reports whether s is a "PR: <number>" metadata line. It is
+// matched exactly, not by prefix, so legacy comment text starting "PR: ..."
+// does not end the comment section.
+func isPRNumberField(s string) bool {
+	v, ok := strings.CutPrefix(s, "PR: ")
+	if !ok || v == "" {
+		return false
+	}
+	for _, r := range v {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 // looksLikeMetadataField reports whether s looks like an unknown metadata

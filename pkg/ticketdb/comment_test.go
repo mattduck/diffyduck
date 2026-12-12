@@ -826,3 +826,27 @@ func TestCommentPRFieldsRoundTrip(t *testing.T) {
 		t.Errorf("PR fields written for a non-PR comment:\n%s", plain)
 	}
 }
+
+func TestParseOldFormatPRTextNotMetadata(t *testing.T) {
+	// Legacy blob whose comment text has a line starting "PR:"; it must stay
+	// comment text rather than end the comment section.
+	data := `--- a/test.go
++++ b/test.go
+@@ -1,1 +1,1 @@
++code
+# ID: 701
+# COMMENT:
+# PR: check the rollout
+# It needs a migration
+# FILE: test.go
+# LINE: 3
+# CREATED: 2026-01-01T00:00:00Z
+`
+	c, err := ParseComment("701", data)
+	if err != nil {
+		t.Fatalf("ParseComment failed: %v", err)
+	}
+	assert.Equal(t, "PR: check the rollout\nIt needs a migration", c.Text)
+	assert.Equal(t, 0, c.PR)
+	assert.Equal(t, 3, c.Line)
+}

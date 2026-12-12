@@ -818,3 +818,36 @@ func TestPersistCommentTagsPR(t *testing.T) {
 		t.Errorf("non-PR comment tagged: %+v", c2)
 	}
 }
+
+func TestPersistCommentEditKeepsPRProvenance(t *testing.T) {
+	dir := setupTestRepo(t)
+	store := ticketdb.NewStore(dir)
+	pairs := []sidebyside.LinePair{
+		{Old: sidebyside.Line{Num: 1, Content: "a", Type: sidebyside.Context}, New: sidebyside.Line{Num: 1, Content: "a", Type: sidebyside.Context}},
+	}
+	files := []sidebyside.FilePair{{OldPath: "a/x.go", NewPath: "b/x.go", FoldLevel: sidebyside.FoldHunks, Pairs: pairs}}
+	key := commentKey{fileIndex: 0, newLineNum: 1}
+
+	pr := PRInfo{Repo: "github.com/o/r", Number: 42, Branch: "feat", HeadOID: "headsha"}
+	m := New(files, WithCommentStore(store), WithGit(&git.MockGit{}), WithPR(pr))
+	c := m.persistComment(key, "on the PR")
+	if c == nil {
+		t.Fatal("persistComment returned nil")
+	}
+
+	// Edit it from a view with no PR.
+	m2 := New(files, WithCommentStore(store), WithGit(&git.MockGit{}))
+	m2.comments[key] = []*ticketdb.Comment{c}
+	m2.w().commentEditID = c.ID
+	edited := m2.persistComment(key, "edited")
+	if edited == nil {
+		t.Fatal("persistComment returned nil on edit")
+	}
+	stored, err := store.ReadComment(c.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.Text != "edited" || stored.PR != 42 || stored.PRRemote != "github.com/o/r" || stored.Branch != "feat" || stored.BranchHead != "headsha" {
+		t.Errorf("edit lost PR provenance: %+v", stored)
+	}
+}

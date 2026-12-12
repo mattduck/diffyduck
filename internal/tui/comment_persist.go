@@ -311,9 +311,10 @@ func (m *Model) persistComment(key commentKey, text string) *ticketdb.Comment {
 	}
 
 	// Preserve created time from existing comment, or set for new
+	var existing *ticketdb.Comment
 	if existingID == "" {
 		c.Created = now
-	} else if existing := m.findCommentInThread(key, existingID); existing != nil {
+	} else if existing = m.findCommentInThread(key, existingID); existing != nil {
 		c.Created = existing.Created
 	}
 
@@ -343,6 +344,12 @@ func (m *Model) persistComment(key commentKey, text string) *ticketdb.Comment {
 		c.BranchHead = m.pr.HeadOID
 		c.PRRemote = m.pr.Repo
 		c.PR = m.pr.Number
+	} else if existing != nil && existing.PR > 0 {
+		// Editing a PR comment outside a PR view keeps its PR provenance.
+		c.Branch = existing.Branch
+		c.BranchHead = existing.BranchHead
+		c.PRRemote = existing.PRRemote
+		c.PR = existing.PR
 	}
 
 	// Write to store

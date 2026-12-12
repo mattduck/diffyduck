@@ -24,7 +24,9 @@ func TestGitHubPR(t *testing.T) {
 	pr, err := gh.PR(context.Background(), repo, 12)
 	require.NoError(t, err)
 
-	assert.Equal(t, []string{"pr", "view", "12", "-R", "github.com/owner/repo", "--json", prJSONFields}, gotArgs)
+	// Spelled out rather than prJSONFields, so dropping a field PR needs fails.
+	assert.Equal(t, []string{"pr", "view", "12", "-R", "github.com/owner/repo", "--json",
+		"number,url,baseRefName,baseRefOid,headRefName,headRefOid"}, gotArgs)
 	assert.Equal(t, &PR{
 		Repo:          Repo{Host: "github.com", Owner: "Owner", Name: "Repo"}, // canonical, from the URL
 		Number:        12,

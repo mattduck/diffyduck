@@ -101,3 +101,18 @@ func TestRepoSame(t *testing.T) {
 	assert.True(t, a.Same(Repo{Host: "GitHub.com", Owner: "owner", Name: "repo"}))
 	assert.False(t, a.Same(Repo{Host: "github.com", Owner: "owner", Name: "other"}))
 }
+
+func TestParseRemoteURLRedactsCredentials(t *testing.T) {
+	for _, u := range []string{
+		"https://user:s3cret@github.com/o/r/extra",
+		"https://s3cret@github.com/o/r/extra",
+		"ftp://user:s3cret@github.com/o/r",
+		"https://user:s3cret@github.com/o/r%zz",
+	} {
+		_, err := ParseRemoteURL(u)
+		require.Error(t, err, u)
+		assert.NotContains(t, err.Error(), "s3cret", u)
+	}
+	assert.Equal(t, "https://github.com/o/r", redactUserinfo("https://u:p@github.com/o/r"))
+	assert.Equal(t, "git@github.com:o/r.git", redactUserinfo("git@github.com:o/r.git"))
+}

@@ -1,6 +1,7 @@
 package forge
 
 import (
+	"errors"
 	"fmt"
 	"net/url"
 	"strconv"
@@ -17,16 +18,21 @@ import (
 // The host is lower-cased; owner and name keep their case.
 func ParseRemoteURL(raw string) (Repo, error) {
 	s := strings.TrimSpace(raw)
+	shown := redactUserinfo(s) // never put credentials in an error
 	var host, path string
 	if strings.Contains(s, "://") {
 		u, err := url.Parse(s)
 		if err != nil {
-			return Repo{}, fmt.Errorf("parse remote URL %q: %w", raw, err)
+			var ue *url.Error
+			if errors.As(err, &ue) {
+				err = ue.Err // url.Error repeats the raw URL
+			}
+			return Repo{}, fmt.Errorf("parse remote URL %q: %w", shown, err)
 		}
 		switch u.Scheme {
 		case "https", "http", "ssh", "git", "git+ssh", "ssh+git":
 		default:
-			return Repo{}, fmt.Errorf("remote URL %q: unsupported scheme %q", raw, u.Scheme)
+			return Repo{}, fmt.Errorf("remote URL %q: unsupported scheme %q", shown, u.Scheme)
 		}
 		host, path = u.Hostname(), u.Path
 	} else if at := strings.Index(s, ":"); at > 0 && !strings.Contains(s[:at], "/") {
@@ -36,16 +42,35 @@ func ParseRemoteURL(raw string) (Repo, error) {
 			host = host[i+1:]
 		}
 	} else {
-		return Repo{}, fmt.Errorf("remote URL %q is not a hosted repo URL", raw)
+		return Repo{}, fmt.Errorf("remote URL %q is not a hosted repo URL", shown)
 	}
 
 	path = strings.Trim(path, "/")
 	path = strings.TrimSuffix(path, ".git")
 	parts := strings.Split(path, "/")
 	if host == "" || len(parts) != 2 || parts[0] == "" || parts[1] == "" {
-		return Repo{}, fmt.Errorf("remote URL %q is not of the form host/owner/repo", raw)
+		return Repo{}, fmt.Errorf("remote URL %q is not of the form host/owner/repo", shown)
 	}
 	return Repo{Host: strings.ToLower(host), Owner: parts[0], Name: parts[1]}, nil
+}
+
+// redactUserinfo drops any user[:password]@ from a scheme://authority URL,
+// where a remote URL may carry a token. Other forms are returned unchanged.
+func redactUserinfo(s string) string {
+	i := strings.Index(s, "://")
+	if i < 0 {
+		return s
+	}
+	rest := s[i+3:]
+	end := strings.IndexAny(rest, "/?#")
+	if end < 0 {
+		end = len(rest)
+	}
+	at := strings.LastIndex(rest[:end], "@")
+	if at < 0 {
+		return s
+	}
+	return s[:i+3] + rest[at+1:]
 }
 
 // ParsePRURL parses a pull request web URL such as

@@ -51,6 +51,8 @@ func TestSplitRange(t *testing.T) {
 		{"pr:12...main", "pr:12", "...", "main"},
 		{"pr:12..", "pr:12", "..", ""},
 		{"https://github.com/o/r/pull/3", "https://github.com/o/r/pull/3", "", ""},
+		{"https://github.com/o/r/pull/3?label=a..b", "https://github.com/o/r/pull/3?label=a..b", "", ""},
+		{"main..https://github.com/o/r/pull/3", "main", "..", "https://github.com/o/r/pull/3"},
 	}
 	for _, c := range cases {
 		l, op, r := splitRange(c.in)
@@ -99,6 +101,36 @@ func TestExpandPRRefs(t *testing.T) {
 			assert.Empty(t, f.calls)
 		}
 	}
+}
+
+func TestExpandPRRefsExcludedSideNotTagged(t *testing.T) {
+	f := &fakeResolver{}
+	got, prs, err := expandPRRefs("log", []string{"pr:12..main"}, f.resolve)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"refs/dfd/remotes/origin/pull/12/head..main"}, got)
+	assert.Empty(t, prs, "a PR only on the excluded side is not the one being viewed")
+
+	got, prs, err = expandPRRefs("log", []string{"pr:12..pr:13"}, f.resolve)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"refs/dfd/remotes/origin/pull/12/head..refs/dfd/remotes/origin/pull/13/head"}, got)
+	require.Len(t, prs, 1)
+	assert.Equal(t, 13, prs[0].PR.Number)
+}
+
+func TestStartPRSessionRejectsWorkingTreeFlags(t *testing.T) {
+	for _, flag := range []string{"--unstaged", "--all"} {
+		args, err := parseArgs([]string{"diff", flag, "pr:12"})
+		require.NoError(t, err, flag)
+		_, err = startPRSession(&args, nil, &forge.Mock{}, nil)
+		assert.ErrorContains(t, err, "pull request", flag)
+	}
+}
+
+func TestExpandPRRefsURLWithDotsInQuery(t *testing.T) {
+	f := &fakeResolver{}
+	got, _, err := expandPRRefs("log", []string{"https://github.com/o/r/pull/12?label=a..b"}, f.resolve)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"mb12..refs/dfd/remotes/origin/pull/12/head"}, got)
 }
 
 func TestExpandPRRefsTwoPRs(t *testing.T) {
