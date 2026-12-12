@@ -4,6 +4,7 @@ import (
 	"time"
 
 	"github.com/mattduck/diffyduck/pkg/sidebyside"
+	"github.com/mattduck/diffyduck/pkg/ticketdb"
 )
 
 // ClearStatusMsg is sent to clear the status message after a delay.
@@ -75,6 +76,14 @@ type StructureEntry struct {
 	Receiver   string   // Go only: e.g., "(m *Model)"
 	Params     []string // Function parameters
 	ReturnType string   // Return type annotation
+}
+
+// StoreCommentsLoadedMsg carries every comment in the store, read after first
+// paint for the top-bar resolved/unresolved count.
+type StoreCommentsLoadedMsg struct {
+	Comments []*ticketdb.Comment
+	Err      error
+	Gen      uint64 // storeCommentsLoad.gen when issued; a result from before a reload is dropped
 }
 
 // CommitStatsLoadedMsg is sent when stats for commits have been fetched asynchronously.

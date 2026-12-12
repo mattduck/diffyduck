@@ -4,6 +4,8 @@ import (
 	"strings"
 	"time"
 
+	tea "github.com/charmbracelet/bubbletea"
+
 	"github.com/mattduck/diffyduck/pkg/sidebyside"
 	"github.com/mattduck/diffyduck/pkg/ticketdb"
 )
@@ -21,8 +23,82 @@ func cleanFilePath(path string) string {
 	return path
 }
 
-// loadAllStoreComments fetches every comment from the store once and caches
-// them for the top-bar count. Call recomputeCommentCounts after this (and
+// storeCommentsLoad tracks the read of allStoreComments that runs after first
+// paint. While pending, allStoreComments stays nil and in-TUI mutations are
+// queued in ops, then replayed over the result: the read may have resolved
+// the ref before a mutation's write landed, and replaying an upsert or a
+// remove that the read already saw is harmless.
+type storeCommentsLoad struct {
+	pending bool
+	gen     uint64           // bumped by reloadComments so an older result is dropped
+	ops     []storeCommentOp // mutations made while pending, in order
+}
+
+// storeCommentOp is one queued mutation of allStoreComments: an upsert when
+// upsert is set, otherwise a removal of removeID.
+type storeCommentOp struct {
+	upsert   *ticketdb.Comment
+	removeID string
+}
+
+// startStoreCommentsLoad marks allStoreComments for loading after first paint.
+// An empty index needs no read, so it's settled here. Requires
+// loadCommentIndex to have been called first.
+func (m *Model) startStoreCommentsLoad() {
+	if m.commentStore == nil || m.commentIndex == nil || m.allStoreComments != nil {
+		return
+	}
+	if len(m.commentIndex.All()) == 0 {
+		m.allStoreComments = []*ticketdb.Comment{}
+		m.recomputeCommentCounts()
+		return
+	}
+	m.storeCommentsLoad.pending = true
+}
+
+// loadStoreCommentsCmd returns the command that reads every comment in the
+// index, or nil when no load is pending.
+func (m Model) loadStoreCommentsCmd() tea.Cmd {
+	if !m.storeCommentsLoad.pending || m.commentStore == nil || m.commentIndex == nil {
+		return nil
+	}
+	store := m.commentStore
+	ids := m.commentIndex.All()
+	gen := m.storeCommentsLoad.gen
+	return func() tea.Msg {
+		all, err := store.ReadCommentsBatch(ids)
+		return StoreCommentsLoadedMsg{Comments: all, Err: err, Gen: gen}
+	}
+}
+
+// applyStoreCommentsLoaded installs the result of loadStoreCommentsCmd,
+// replays mutations made while it ran, and recounts. A result from before a
+// reloadComments is dropped: the reload read the store itself.
+func (m *Model) applyStoreCommentsLoaded(msg StoreCommentsLoadedMsg) {
+	if !m.storeCommentsLoad.pending || msg.Gen != m.storeCommentsLoad.gen {
+		return
+	}
+	ops := m.storeCommentsLoad.ops
+	m.storeCommentsLoad.pending = false
+	m.storeCommentsLoad.ops = nil
+	if msg.Err != nil || msg.Comments == nil {
+		m.allStoreComments = []*ticketdb.Comment{} // don't retry on error
+	} else {
+		m.allStoreComments = msg.Comments
+	}
+	for _, op := range ops {
+		if op.upsert != nil {
+			m.upsertStoreComment(op.upsert)
+		} else {
+			m.removeStoreComment(op.removeID)
+		}
+	}
+	m.recomputeCommentCounts()
+}
+
+// loadAllStoreComments fetches every comment from the store synchronously and
+// caches them for the top-bar count. Startup uses the async path instead
+// (startStoreCommentsLoad); this serves reloadComments. Call recomputeCommentCounts after this (and
 // after any mutation or filter change) to update the cached totals.
 // Requires loadCommentIndex to have been called first (reuses the cached index
 // to avoid a redundant git call).
@@ -70,7 +146,13 @@ func (m *Model) recomputeCommentCounts() {
 }
 
 // upsertStoreComment updates or appends a comment in allStoreComments.
+// While the startup load is pending, the change is queued and replayed over
+// its result.
 func (m *Model) upsertStoreComment(c *ticketdb.Comment) {
+	if m.storeCommentsLoad.pending {
+		m.storeCommentsLoad.ops = append(m.storeCommentsLoad.ops, storeCommentOp{upsert: c})
+		return
+	}
 	for i, sc := range m.allStoreComments {
 		if sc.ID == c.ID {
 			m.allStoreComments[i] = c
@@ -81,7 +163,12 @@ func (m *Model) upsertStoreComment(c *ticketdb.Comment) {
 }
 
 // removeStoreComment removes a comment from allStoreComments by ID.
+// While the startup load is pending, the change is queued as for upsertStoreComment.
 func (m *Model) removeStoreComment(id string) {
+	if m.storeCommentsLoad.pending {
+		m.storeCommentsLoad.ops = append(m.storeCommentsLoad.ops, storeCommentOp{removeID: id})
+		return
+	}
 	for i, sc := range m.allStoreComments {
 		if sc.ID == id {
 			m.allStoreComments = append(m.allStoreComments[:i], m.allStoreComments[i+1:]...)
@@ -238,6 +325,9 @@ func (m *Model) reloadComments() int {
 	m.comments = make(map[commentKey][]*ticketdb.Comment)
 	m.loadedCommentIDs = make(map[string]bool)
 	m.allStoreComments = nil // force re-fetch from store
+	// The synchronous read below supersedes any pending startup load and
+	// already holds the mutations queued for it, so drop both.
+	m.storeCommentsLoad = storeCommentsLoad{gen: m.storeCommentsLoad.gen + 1}
 	m.loadCommentIndex()
 	m.loadAllStoreComments()
 	// Keep collapsedComments — user's UI toggle state shouldn't reset.

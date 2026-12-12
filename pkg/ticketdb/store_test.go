@@ -1221,3 +1221,83 @@ func TestStoreWritesReflog(t *testing.T) {
 		t.Errorf("reflog @{1} tree has %d data entries, want 2", len(entries))
 	}
 }
+
+// ReadCommentsBatch reads by blob SHA from a listing of the data tree, so the
+// ID attached to each parsed comment must come from the line it was fed on,
+// even when IDs missing from the tree sit between present ones.
+func TestStoreReadCommentsBatchMissingInterleaved(t *testing.T) {
+	dir := setupTestRepo(t)
+	store := NewStore(dir)
+
+	var ids []string
+	for i := 0; i < 3; i++ {
+		id, err := store.WriteComment(&Comment{Text: fmt.Sprintf("c%d", i), File: "foo.go", Line: i + 1})
+		if err != nil {
+			t.Fatalf("WriteComment %d: %v", i, err)
+		}
+		ids = append(ids, id)
+	}
+
+	results, err := store.ReadCommentsBatch([]string{"missing-a", ids[2], "missing-b", ids[0], ids[1]})
+	if err != nil {
+		t.Fatalf("ReadCommentsBatch failed: %v", err)
+	}
+	if len(results) != 3 {
+		t.Fatalf("expected 3 comments, got %d", len(results))
+	}
+	want := map[string]string{ids[0]: "c0", ids[1]: "c1", ids[2]: "c2"}
+	for _, c := range results {
+		if want[c.ID] != c.Text {
+			t.Errorf("comment %s has text %q, want %q", c.ID, c.Text, want[c.ID])
+		}
+	}
+}
+
+func TestStoreReadCommentsBatchNoRef(t *testing.T) {
+	dir := setupTestRepo(t)
+	store := NewStore(dir)
+
+	results, err := store.ReadCommentsBatch([]string{"some-id"})
+	if err != nil {
+		t.Fatalf("ReadCommentsBatch failed: %v", err)
+	}
+	if len(results) != 0 {
+		t.Errorf("expected no comments, got %d", len(results))
+	}
+}
+
+// The batch read lists the data tree with ls-tree, which applies the cwd
+// prefix as a pathspec without --full-tree. A store rooted in a subdirectory
+// must still read every comment.
+func TestStoreReadCommentsBatchFromSubdirectory(t *testing.T) {
+	dir := setupTestRepo(t)
+	subdir := filepath.Join(dir, "apps", "studio")
+	if err := os.MkdirAll(subdir, 0755); err != nil {
+		t.Fatalf("failed to create subdir: %v", err)
+	}
+	rootStore := NewStore(dir)
+	var ids []string
+	for i := 0; i < 3; i++ {
+		id, err := rootStore.WriteComment(&Comment{Text: fmt.Sprintf("c%d", i), File: "foo.go", Line: i + 1})
+		if err != nil {
+			t.Fatalf("WriteComment %d: %v", i, err)
+		}
+		ids = append(ids, id)
+	}
+
+	subStore := NewStore(subdir)
+	results, err := subStore.ReadCommentsBatch(ids)
+	if err != nil {
+		t.Fatalf("ReadCommentsBatch failed: %v", err)
+	}
+	if len(results) != 3 {
+		t.Errorf("expected 3 comments from subdirectory, got %d", len(results))
+	}
+	all, err := subStore.AllComments()
+	if err != nil {
+		t.Fatalf("AllComments failed: %v", err)
+	}
+	if len(all) != 3 {
+		t.Errorf("expected 3 comments from AllComments in subdirectory, got %d", len(all))
+	}
+}

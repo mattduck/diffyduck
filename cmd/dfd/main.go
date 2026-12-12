@@ -24,7 +24,6 @@ import (
 	"github.com/mattduck/diffyduck/pkg/status"
 	"github.com/mattduck/diffyduck/pkg/ticketcli"
 	"github.com/mattduck/diffyduck/pkg/ticketdb"
-	"golang.org/x/term"
 )
 
 // version is set at build time via -ldflags "-X main.version=...".
@@ -1743,6 +1742,10 @@ func runLogMode(cfg config.Config, args parsedArgs, prs *prSession) error {
 
 // fetchLogSkeletons fetches skeleton commits for log mode.
 // This is used both for initial load and for the reload closure.
+//
+// The skeletons carry file paths but no line counts: git log --numstat is
+// slow enough in a large repo to delay first paint, so the TUI reads the
+// stats asynchronously from Init (and after a reload).
 func fetchLogSkeletons(g *git.RealGit, logArgs []string, initialBatch int) ([]sidebyside.CommitSet, error) {
 	commits, err := g.LogPathsOnly(initialBatch, logArgs...)
 	if err != nil {
@@ -1752,46 +1755,15 @@ func fetchLogSkeletons(g *git.RealGit, logArgs []string, initialBatch int) ([]si
 		return nil, nil
 	}
 
-	// Fetch stats for the first page
-	initialStatsCount := 30
-	if _, height, err := term.GetSize(int(os.Stdout.Fd())); err == nil && height > 0 {
-		initialStatsCount = height
-	}
-	initialLimit := initialStatsCount
-	if initialLimit > len(commits) {
-		initialLimit = len(commits)
-	}
-	initialStats, _ := g.LogMetaOnlyRange(0, initialLimit, logArgs...)
-
-	statsMap := make(map[string]*git.CommitWithStats)
-	for i := range initialStats {
-		statsMap[initialStats[i].Meta.SHA] = &initialStats[i]
-	}
-
 	var commitSets []sidebyside.CommitSet
-	for i, c := range commits {
+	for _, c := range commits {
 		var files []sidebyside.FilePair
-		var totalAdded, totalRemoved int
-		statsLoaded := false
 		parentCount := c.Meta.ParentCount()
 		isMerge := parentCount >= 2
 
 		if !isMerge {
-			if stats, ok := statsMap[c.Meta.SHA]; ok && i < initialLimit {
-				for _, f := range stats.Files {
-					files = append(files, sidebyside.SkeletonFilePair(f.Path, f.Added, f.Removed))
-					if f.Added > 0 {
-						totalAdded += f.Added
-					}
-					if f.Removed > 0 {
-						totalRemoved += f.Removed
-					}
-				}
-				statsLoaded = true
-			} else {
-				for _, f := range c.Files {
-					files = append(files, sidebyside.SkeletonFilePairNoStats(f.Path))
-				}
+			for _, f := range c.Files {
+				files = append(files, sidebyside.SkeletonFilePairNoStats(f.Path))
 			}
 		}
 
@@ -1806,12 +1778,9 @@ func fetchLogSkeletons(g *git.RealGit, logArgs []string, initialBatch int) ([]si
 				Refs:        sidebyside.ParseRefs(c.Meta.Refs),
 				ParentCount: parentCount,
 			},
-			Files:        files,
-			FoldLevel:    sidebyside.CommitFolded,
-			FilesLoaded:  isMerge && parentCount >= 3,
-			StatsLoaded:  statsLoaded,
-			TotalAdded:   totalAdded,
-			TotalRemoved: totalRemoved,
+			Files:       files,
+			FoldLevel:   sidebyside.CommitFolded,
+			FilesLoaded: isMerge && parentCount >= 3,
 		}
 		commitSets = append(commitSets, commitSet)
 	}

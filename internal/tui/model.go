@@ -381,7 +381,8 @@ type Model struct {
 	commentBranchFilter CommentBranchFilter                // branch-based comment filter mode
 	currentBranch       string                             // current branch name for comment filtering
 	pr                  *PRInfo                            // the pull request being viewed, if any (tags new comments)
-	allStoreComments    []*ticketdb.Comment                // all comments from store (loaded once at startup)
+	allStoreComments    []*ticketdb.Comment                // all comments from store (nil until loaded; loaded after first paint)
+	storeCommentsLoad   storeCommentsLoad                  // the after-first-paint load of allStoreComments
 	cachedUnresolved    int                                // cached count of included unresolved comments
 	cachedResolved      int                                // cached count of included resolved comments
 
@@ -900,7 +901,9 @@ func NewWithCommits(commits []sidebyside.CommitSet, opts ...Option) Model {
 	// Load comment index early (before Init, which has a value receiver).
 	// The index is a pointer field, so it must be set here on the real model.
 	m.loadCommentIndex()
-	m.loadAllStoreComments()
+	// Reading every comment for the top-bar count is slow in a large store,
+	// so it runs after first paint: mark it here and Init issues the read.
+	m.startStoreCommentsLoad()
 
 	m.calculateTotalLines()
 
@@ -993,9 +996,14 @@ func (m Model) Init() tea.Cmd {
 		cmds = append(cmds, m.fetchTotalCommitCount())
 	}
 
+	// Read every stored comment for the top-bar count (see startStoreCommentsLoad).
+	if cmd := m.loadStoreCommentsCmd(); cmd != nil {
+		cmds = append(cmds, cmd)
+	}
+
 	// Check if we need to load stats asynchronously
 	if m.needsStatsLoad() {
-		cmds = append(cmds, m.fetchCommitStats())
+		cmds = append(cmds, m.fetchInitialCommitStats()...)
 	}
 
 	// Cache the normal view commits (base→WT diff) for toggle
@@ -1065,35 +1073,67 @@ func (m Model) needsStatsLoad() bool {
 	return false
 }
 
-// fetchCommitStats returns a command that fetches all remaining commit stats asynchronously.
-// The first page of stats is loaded synchronously in main.go, this handles the rest.
+// statsFirstPageSize is how many commits the first startup stats read covers,
+// so the screenful of commit rows gets its line counts without waiting for
+// the read of the whole loaded batch. A terminal taller than this sees the
+// rows below fill in with the second read.
+const statsFirstPageSize = 60
+
+// firstCommitNeedingStats returns the index of the first commit whose stats
+// aren't loaded, or len(m.commits) when all are.
+func (m Model) firstCommitNeedingStats() int {
+	for i, commit := range m.commits {
+		if !commit.StatsLoaded {
+			return i
+		}
+	}
+	return len(m.commits)
+}
+
+// fetchInitialCommitStats returns the startup stats reads. Log mode starts
+// with no stats loaded (main.go builds skeletons without them so the first
+// frame isn't held up by git log --numstat), so the first screenful is read
+// on its own, alongside a read of the rest.
+func (m Model) fetchInitialCommitStats() []tea.Cmd {
+	if m.git == nil {
+		return nil
+	}
+	start := m.firstCommitNeedingStats()
+	remaining := len(m.commits) - start
+	if remaining <= 0 {
+		return nil
+	}
+	if remaining <= statsFirstPageSize {
+		return []tea.Cmd{m.fetchCommitStatsRange(start, remaining)}
+	}
+	return []tea.Cmd{
+		m.fetchCommitStatsRange(start, statsFirstPageSize),
+		m.fetchCommitStatsRange(start+statsFirstPageSize, remaining-statsFirstPageSize),
+	}
+}
+
+// fetchCommitStats returns a command that fetches stats for every commit from
+// the first one without them to the end, asynchronously.
 func (m Model) fetchCommitStats() tea.Cmd {
 	if m.git == nil {
 		return nil
 	}
-
-	// Find the first commit that needs stats
-	startOffset := 0
-	for i, commit := range m.commits {
-		if !commit.StatsLoaded {
-			startOffset = i
-			break
-		}
-	}
-
-	if startOffset >= len(m.commits) {
+	start := m.firstCommitNeedingStats()
+	if start >= len(m.commits) {
 		return nil // All stats already loaded
 	}
+	return m.fetchCommitStatsRange(start, len(m.commits)-start)
+}
 
+// fetchCommitStatsRange returns a command that fetches stats for count
+// commits starting at startOffset, asynchronously.
+func (m Model) fetchCommitStatsRange(startOffset, count int) tea.Cmd {
 	// Capture git interface for closure
 	gitClient := m.git
 	logArgs := m.logArgs
-	totalCommits := len(m.commits)
 
 	return func() tea.Msg {
-		// Fetch stats for remaining commits
-		remaining := totalCommits - startOffset
-		commits, err := gitClient.LogMetaOnlyRange(startOffset, remaining, logArgs...)
+		commits, err := gitClient.LogMetaOnlyRange(startOffset, count, logArgs...)
 		if err != nil {
 			return CommitStatsLoadedMsg{Stats: nil}
 		}
@@ -3145,12 +3185,19 @@ func (m *Model) handleHardReset() tea.Cmd {
 	// 15. Queue remaining files for async preloading
 	cmd := m.queueFilesForAllCommits()
 
+	// The reloaded log skeletons carry no stats (main.go reads them after
+	// first paint), so read them as at startup.
+	var statsCmds []tea.Cmd
+	if m.needsStatsLoad() {
+		statsCmds = m.fetchInitialCommitStats()
+	}
+
 	// 16. Status message
 	now := time.Now()
 	m.statusMessage = "Reloaded"
 	m.statusMessageTime = now
 
-	return tea.Batch(cmd, m.clearStatusAfter(now))
+	return tea.Batch(append([]tea.Cmd{cmd, m.clearStatusAfter(now)}, statsCmds...)...)
 }
 
 // handleSnapshotToggle handles the S key to toggle between normal and snapshot view.

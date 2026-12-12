@@ -162,6 +162,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, tea.Batch(cmds...)
 
+	case StoreCommentsLoadedMsg:
+		m.applyStoreCommentsLoaded(msg)
+		return m, nil
+
 	case CommitStatsLoadedMsg:
 		if msg.Stats != nil {
 			// Apply stats to commits

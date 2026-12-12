@@ -256,12 +256,17 @@ func (m Model) renderBreadcrumbLine(info StatusInfo) string {
 
 // renderCommentStats returns a styled comment count and its display width.
 // Format: "¶ N M" where N is unresolved (yellow) and M is resolved (grey).
-// Uses cached counts from allStoreComments (loaded once at startup).
+// Uses cached counts from allStoreComments. Until the after-first-paint load
+// of those comments lands, it shows "¶ …" rather than a count of zero.
 func (m Model) renderCommentStats() (string, int) {
 	unresolved := m.cachedUnresolved
 	resolved := m.cachedResolved
 
 	dimStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("8"))
+	if m.storeCommentsLoad.pending {
+		// ¶ + space + … (each 1 display column).
+		return dimStyle.Render("¶ …"), 3
+	}
 	unresolvedText := fmt.Sprintf("%d", unresolved)
 	resolvedText := fmt.Sprintf("%d", resolved)
 	// ¶ is 1 display column wide (pilcrow sign, U+00B6).
