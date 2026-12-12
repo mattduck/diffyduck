@@ -1301,3 +1301,39 @@ func TestStoreReadCommentsBatchFromSubdirectory(t *testing.T) {
 		t.Errorf("expected 3 comments from AllComments in subdirectory, got %d", len(all))
 	}
 }
+
+// The data tree is listed with ls-tree -z, so an ID with a space (or bytes git
+// would quote) is read back rather than skipped.
+func TestStoreReadCommentsBatchIDWithSpace(t *testing.T) {
+	dir := setupTestRepo(t)
+	store := NewStore(dir)
+	id, err := store.WriteComment(&Comment{ID: "review one", Text: "spaced", File: "foo.go", Line: 1})
+	if err != nil {
+		t.Fatalf("WriteComment: %v", err)
+	}
+	results, err := store.ReadCommentsBatch([]string{id})
+	if err != nil {
+		t.Fatalf("ReadCommentsBatch failed: %v", err)
+	}
+	if len(results) != 1 || results[0].ID != "review one" || results[0].Text != "spaced" {
+		t.Fatalf("expected the spaced comment, got %+v", results)
+	}
+	all, err := store.AllComments()
+	if err != nil {
+		t.Fatalf("AllComments failed: %v", err)
+	}
+	if len(all) != 1 {
+		t.Errorf("expected 1 comment from AllComments, got %d", len(all))
+	}
+}
+
+// A git that can't start isn't a missing ref: the read must error rather than
+// report an empty store.
+func TestStoreReadCommentsBatchGitMissing(t *testing.T) {
+	dir := setupTestRepo(t)
+	store := NewStore(dir)
+	t.Setenv("PATH", t.TempDir())
+	if _, err := store.ReadCommentsBatch([]string{"some-id"}); err == nil {
+		t.Fatal("expected an error when git can't run")
+	}
+}

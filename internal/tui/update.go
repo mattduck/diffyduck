@@ -185,8 +185,17 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					for j, fs := range stats.FileStats {
 						fileIdx := startIdx + j
 						if fileIdx < endIdx {
-							m.files[fileIdx].TotalAdded = fs.Added
-							m.files[fileIdx].TotalRemoved = fs.Removed
+							// numstat reports a binary file as -1/-1; decode it as
+							// SkeletonFilePair does, so the file keeps its binary
+							// change indicator.
+							if fs.Added < 0 || fs.Removed < 0 {
+								m.files[fileIdx].IsBinary = true
+								m.files[fileIdx].TotalAdded = 0
+								m.files[fileIdx].TotalRemoved = 0
+							} else {
+								m.files[fileIdx].TotalAdded = fs.Added
+								m.files[fileIdx].TotalRemoved = fs.Removed
+							}
 						}
 					}
 				}

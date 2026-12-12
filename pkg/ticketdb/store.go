@@ -343,9 +343,12 @@ func (s *Store) resolveRef() (string, error) {
 	cmd.Stderr = &stderr
 	err := cmd.Run()
 	if err != nil {
-		if stderr.Len() == 0 {
-			// --quiet swallows the "not a valid object" message; empty
-			// stderr means the ref simply doesn't exist.
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) && stderr.Len() == 0 {
+			// --quiet swallows the "not a valid object" message; git
+			// exiting non-zero with empty stderr means the ref simply
+			// doesn't exist. A git that couldn't start at all isn't an
+			// ExitError, and is reported below.
 			return "", nil
 		}
 		return "", fmt.Errorf("resolving %s: %s: %w", RefPath, strings.TrimSpace(stderr.String()), err)
@@ -375,7 +378,7 @@ func (s *Store) readIndexFromTree(treeSHA string) (*Index, error) {
 // the tree from that empty map and drop every existing comment. --full-tree
 // pins the listing to the tree root regardless of the caller's cwd.
 func (s *Store) listDataEntriesFromTree(treeSHA string) (map[string]string, error) {
-	cmd := s.gitCmd("ls-tree", "--full-tree", treeSHA+":data")
+	cmd := s.gitCmd("ls-tree", "-z", "--full-tree", treeSHA+":data")
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -383,18 +386,18 @@ func (s *Store) listDataEntriesFromTree(treeSHA string) (map[string]string, erro
 		return nil, fmt.Errorf("listing data entries from tree %s: %s: %w", treeSHA, strings.TrimSpace(stderr.String()), err)
 	}
 
+	// -z: records are NUL-terminated and names are not quoted, so a name
+	// with spaces or unusual bytes comes back as written. Each record is
+	// "<mode> <type> <sha>\t<name>"; the name is everything after the tab.
 	entries := make(map[string]string)
-	for _, line := range strings.Split(stdout.String(), "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" {
+	for _, rec := range strings.Split(stdout.String(), "\x00") {
+		meta, name, ok := strings.Cut(rec, "\t")
+		if !ok || name == "" {
 			continue
 		}
-		// Format: <mode> <type> <sha>\t<name>
-		parts := strings.Fields(line)
-		if len(parts) >= 4 {
-			sha := parts[2]
-			name := parts[3]
-			entries[name] = sha
+		parts := strings.Fields(meta)
+		if len(parts) >= 3 {
+			entries[name] = parts[2]
 		}
 	}
 

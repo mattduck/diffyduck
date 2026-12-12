@@ -96,6 +96,12 @@ func TestStoreCommentsLoadReplaysMutations(t *testing.T) {
 
 	newM, _ := m.Update(msg)
 	m = newM.(Model)
+	var gotIDs []string
+	for _, c := range m.allStoreComments {
+		gotIDs = append(gotIDs, c.ID)
+	}
+	assert.Contains(t, gotIDs, added.ID, "queued upsert replayed")
+	assert.NotContains(t, gotIDs, open.ID, "queued remove replayed")
 	assert.Len(t, m.allStoreComments, 2)
 	assert.Equal(t, 1, m.cachedUnresolved, "the added comment counts, the removed one doesn't")
 	assert.Equal(t, 1, m.cachedResolved)
@@ -120,14 +126,65 @@ func TestStoreCommentsLoadDroppedAfterReload(t *testing.T) {
 	assert.Equal(t, 1, m.cachedResolved)
 }
 
-func TestStoreCommentsLoadErrorSettlesEmpty(t *testing.T) {
+// A failed read settles the load (no retry) but shows the count as unknown,
+// not as zero.
+func TestStoreCommentsLoadErrorShowsUnknown(t *testing.T) {
 	store, _ := seedStore(t)
 	m := New(storeTestFiles(), WithCommentStore(store))
 	newM, _ := m.Update(StoreCommentsLoadedMsg{Err: fmt.Errorf("boom"), Gen: m.storeCommentsLoad.gen})
 	m = newM.(Model)
 	assert.False(t, m.storeCommentsLoad.pending)
 	assert.NotNil(t, m.allStoreComments)
-	assert.Equal(t, 0, m.cachedUnresolved)
+	stats, width := m.renderCommentStats()
+	assert.Contains(t, stats, "?")
+	assert.NotContains(t, stats, "0")
+	assert.Equal(t, 3, width)
+
+	// A reload that reads the store successfully shows the count again.
+	m.reloadComments()
+	stats, _ = m.renderCommentStats()
+	assert.NotContains(t, stats, "?")
+	assert.Equal(t, 1, m.cachedUnresolved)
+}
+
+// collectMsgs runs cmd and every command a tea.BatchMsg it returns holds,
+// and returns the non-batch messages.
+func collectMsgs(cmd tea.Cmd) []tea.Msg {
+	if cmd == nil {
+		return nil
+	}
+	switch msg := cmd().(type) {
+	case tea.BatchMsg:
+		var out []tea.Msg
+		for _, c := range msg {
+			out = append(out, collectMsgs(c)...)
+		}
+		return out
+	case nil:
+		return nil
+	default:
+		return []tea.Msg{msg}
+	}
+}
+
+// Init is what issues the after-first-paint read, and its result settles the count.
+func TestInitIssuesStoreCommentsLoad(t *testing.T) {
+	store, _ := seedStore(t)
+	m := New(storeTestFiles(), WithCommentStore(store))
+	require.True(t, m.storeCommentsLoad.pending)
+
+	var loaded *StoreCommentsLoadedMsg
+	for _, msg := range collectMsgs(m.Init()) {
+		if l, ok := msg.(StoreCommentsLoadedMsg); ok {
+			loaded = &l
+		}
+	}
+	require.NotNil(t, loaded, "Init should issue the store comments load")
+	newM, _ := m.Update(*loaded)
+	m = newM.(Model)
+	assert.False(t, m.storeCommentsLoad.pending)
+	assert.Equal(t, 1, m.cachedUnresolved)
+	assert.Equal(t, 1, m.cachedResolved)
 }
 
 // statsTestCommits builds n log-mode skeleton commits without stats, as
@@ -201,4 +258,47 @@ func TestLogFirstFrameWithoutStats(t *testing.T) {
 	view := m.View()
 	assert.Contains(t, view, "+?", "stats placeholder shown")
 	assert.Contains(t, view, "commit 0")
+}
+
+// R replaces the log with skeletons that carry no stats, so the reset itself
+// must queue the stats reads, as Init does at startup.
+func TestHardResetQueuesStats(t *testing.T) {
+	commits, mock := statsTestCommits(3)
+	m := NewWithCommits(commits[:1], WithGit(mock))
+	m.width = 80
+	m.height = 40
+	replacement, _ := statsTestCommits(3)
+	m.reloadFn = func() ([]sidebyside.CommitSet, []Option, error) {
+		return replacement, nil, nil
+	}
+
+	cmd := m.handleHardReset()
+	require.True(t, m.needsStatsLoad())
+	for _, msg := range collectMsgs(cmd) {
+		if stats, ok := msg.(CommitStatsLoadedMsg); ok {
+			newM, _ := m.Update(stats)
+			m = newM.(Model)
+		}
+	}
+	assert.False(t, m.needsStatsLoad(), "stats for the reloaded commits were read")
+	for i, c := range m.commits {
+		assert.Equal(t, i+1, c.TotalAdded, "commit %d", i)
+	}
+}
+
+// numstat reports a binary file as -1/-1; the async stats must mark it binary
+// (as SkeletonFilePair does) so it keeps its change indicator.
+func TestCommitStatsMarksBinaryFile(t *testing.T) {
+	commits, mock := statsTestCommits(1)
+	mock.LogStats[0].Files = []git.FileStats{{Path: "f.go", Added: -1, Removed: -1}}
+	m := NewWithCommits(commits, WithGit(mock))
+	m = applyStatsCmds(t, m, m.fetchInitialCommitStats())
+
+	fp := m.files[m.commitFileStarts[0]]
+	assert.True(t, fp.IsBinary)
+	assert.Equal(t, 0, fp.TotalAdded)
+	assert.Equal(t, 0, fp.TotalRemoved)
+	added, removed := countFileStats(fp)
+	assert.Equal(t, 1, added)
+	assert.Equal(t, 1, removed)
 }

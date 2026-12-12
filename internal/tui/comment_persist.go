@@ -30,6 +30,7 @@ func cleanFilePath(path string) string {
 // remove that the read already saw is harmless.
 type storeCommentsLoad struct {
 	pending bool
+	failed  bool             // the read errored: the count is unknown, not zero
 	gen     uint64           // bumped by reloadComments so an older result is dropped
 	ops     []storeCommentOp // mutations made while pending, in order
 }
@@ -81,8 +82,11 @@ func (m *Model) applyStoreCommentsLoaded(msg StoreCommentsLoadedMsg) {
 	ops := m.storeCommentsLoad.ops
 	m.storeCommentsLoad.pending = false
 	m.storeCommentsLoad.ops = nil
-	if msg.Err != nil || msg.Comments == nil {
+	if msg.Err != nil {
 		m.allStoreComments = []*ticketdb.Comment{} // don't retry on error
+		m.storeCommentsLoad.failed = true
+	} else if msg.Comments == nil {
+		m.allStoreComments = []*ticketdb.Comment{}
 	} else {
 		m.allStoreComments = msg.Comments
 	}
@@ -118,6 +122,7 @@ func (m *Model) loadAllStoreComments() {
 	all, err := m.commentStore.ReadCommentsBatch(ids)
 	if err != nil {
 		m.allStoreComments = []*ticketdb.Comment{} // don't retry on error
+		m.storeCommentsLoad.failed = true
 		return
 	}
 	m.allStoreComments = all
