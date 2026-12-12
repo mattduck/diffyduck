@@ -1,6 +1,9 @@
 package ticketdb
 
 import (
+	"math/rand/v2"
+	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -849,4 +852,62 @@ func TestParseOldFormatPRTextNotMetadata(t *testing.T) {
 	assert.Equal(t, "PR: check the rollout\nIt needs a migration", c.Text)
 	assert.Equal(t, 0, c.PR)
 	assert.Equal(t, 3, c.Line)
+}
+
+// shortSuffixesQuadratic is the original pairwise ShortSuffixes, kept as the
+// reference the counting version must match.
+func shortSuffixesQuadratic(ids []string) map[string]string {
+	result := make(map[string]string, len(ids))
+	for _, id := range ids {
+		maxN := len(id)
+		minN := 3
+		if minN > maxN {
+			minN = maxN
+		}
+		var suffix string
+		for n := minN; n <= maxN; n++ {
+			suffix = id[maxN-n:]
+			unique := true
+			for _, other := range ids {
+				if other != id && strings.HasSuffix(other, suffix) {
+					unique = false
+					break
+				}
+			}
+			if unique {
+				break
+			}
+		}
+		result[id] = suffix
+	}
+	return result
+}
+
+func TestShortSuffixesMatchesPairwise(t *testing.T) {
+	cases := [][]string{
+		{"", "a", "ab", "abc", "xabc", "yabc", "abc"},
+		{"1770968997415", "1770881757415", "1770000000000", "57415", "7415"},
+		{"review one", "one", "e one", "1770968997415"},
+	}
+	// Millisecond IDs close together, as NewID makes them, plus duplicates
+	// and IDs that are suffixes of others.
+	rng := rand.New(rand.NewPCG(1, 2))
+	var gen []string
+	for i := 0; i < 2000; i++ {
+		id := strconv.FormatInt(1770000000000+rng.Int64N(5_000_000), 10)
+		if i%97 == 0 {
+			id = id[rng.IntN(len(id)):]
+		}
+		gen = append(gen, id)
+	}
+	cases = append(cases, gen)
+	for i, ids := range cases {
+		if got, want := ShortSuffixes(ids), shortSuffixesQuadratic(ids); !reflect.DeepEqual(got, want) {
+			for id := range want {
+				if got[id] != want[id] {
+					t.Errorf("case %d: %q -> %q, want %q", i, id, got[id], want[id])
+				}
+			}
+		}
+	}
 }

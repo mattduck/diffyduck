@@ -152,10 +152,27 @@ func (c *Comment) IsStandalone() bool {
 
 // ShortSuffixes computes the shortest unique suffix for each comment ID.
 // The minimum suffix length is 3 characters (or the full ID if shorter).
+// A suffix is unique when no other distinct ID ends with it; an ID that no
+// suffix makes unique (one that is a suffix of another) gets the whole ID.
+//
+// It counts, for every suffix of every distinct ID, how many distinct IDs end
+// with it, so the work is linear in the IDs' total length rather than
+// quadratic in their number.
 func ShortSuffixes(ids []string) map[string]string {
 	result := make(map[string]string, len(ids))
 	if len(ids) == 0 {
 		return result
+	}
+
+	distinct := make(map[string]struct{}, len(ids))
+	for _, id := range ids {
+		distinct[id] = struct{}{}
+	}
+	owners := make(map[string]int, len(distinct)*8)
+	for id := range distinct {
+		for start := 0; start < len(id); start++ {
+			owners[id[start:]]++
+		}
 	}
 
 	for _, id := range ids {
@@ -164,26 +181,13 @@ func ShortSuffixes(ids []string) map[string]string {
 		if minN > maxN {
 			minN = maxN
 		}
-		var suffix string
-
+		suffix := id
 		for n := minN; n <= maxN; n++ {
-			start := maxN - n
-			suffix = id[start:]
-			unique := true
-			for _, other := range ids {
-				if other == id {
-					continue
-				}
-				if strings.HasSuffix(other, suffix) {
-					unique = false
-					break
-				}
-			}
-			if unique {
+			if s := id[maxN-n:]; owners[s] <= 1 {
+				suffix = s
 				break
 			}
 		}
-
 		result[id] = suffix
 	}
 	return result
