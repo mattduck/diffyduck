@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -21,9 +22,9 @@ import (
 // CLI's paths, with its leading "--"), and outside allMode files untracked
 // now are left out of every diff. An entry with no files is left out.
 //
-// The returned error is non-nil when the working-tree entry couldn't be
-// built: the historical entries are still returned, and the caller shows the
-// error, since the timeline is then missing the current edits.
+// The returned error is non-nil when the working-tree entry or a historical
+// entry couldn't be built: the other entries are still returned, and the
+// caller shows the error, since the timeline is then missing changes.
 func BuildSnapshotHistory(g git.Git, infos []git.SnapshotInfo, baseSHA string, pathspec []string, allMode bool) ([]sidebyside.CommitSet, error) {
 	if len(infos) == 0 {
 		return nil, nil
@@ -49,7 +50,10 @@ func BuildSnapshotHistory(g git.Git, infos []git.SnapshotInfo, baseSHA string, p
 	}
 
 	// S(n-1)→S(n), newest first, then base→S0. A diff that fails is left
-	// out, as the history is still useful without it.
+	// out, as the history is still useful without it, and reported, so it
+	// isn't taken for an entry with no changes.
+	failed := 0
+	var firstFailure error
 	for i := len(infos) - 1; i >= 0; i-- {
 		oldRef := baseSHA
 		if i > 0 {
@@ -57,7 +61,14 @@ func BuildSnapshotHistory(g git.Git, infos []git.SnapshotInfo, baseSHA string, p
 		}
 		info := infos[i]
 		files, truncated, err := snapshotDiffFiles(g, oldRef, info.SHA, pathspec, untracked)
-		if err != nil || len(files) == 0 {
+		if err != nil {
+			failed++
+			if firstFailure == nil {
+				firstFailure = err
+			}
+			continue
+		}
+		if len(files) == 0 {
 			continue
 		}
 		short := info.SHA
@@ -66,6 +77,9 @@ func BuildSnapshotHistory(g git.Git, infos []git.SnapshotInfo, baseSHA string, p
 		}
 		commits = append(commits, snapshotCommit(sidebyside.CommitInfo{SHA: short, Date: info.Date, Subject: info.Subject},
 			files, truncated, sidebyside.CommitFolded, oldRef, info.SHA))
+	}
+	if failed > 0 {
+		wtErr = errors.Join(wtErr, fmt.Errorf("%d snapshot entries not shown: %w", failed, firstFailure))
 	}
 
 	return commits, wtErr

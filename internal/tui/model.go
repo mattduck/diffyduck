@@ -193,6 +193,11 @@ func (m *Model) statusErrorSetSince(t time.Time) bool {
 // appendCommentToThread appends a comment to the thread and keeps it sorted by Created ascending.
 func (m *Model) appendCommentToThread(key commentKey, c *ticketdb.Comment) {
 	thread := m.comments[key]
+	for _, existing := range thread {
+		if existing.ID != "" && existing.ID == c.ID {
+			return // already shown here (saved locally, then rematched)
+		}
+	}
 	thread = append(thread, c)
 	// Insertion sort to maintain Created order
 	sort.Slice(thread, func(i, j int) bool {
@@ -461,13 +466,16 @@ type Model struct {
 	filesPrepended int
 
 	// Snapshot state (diff mode only)
-	autoSnapshots bool     // true when snapshot-taking is enabled
-	showSnapshots bool     // true when snapshot view is currently displayed
-	snapshots     []string // list of snapshot commit SHAs (index 0 is initial snapshot)
-	snapshotCount int      // counter for "Diff N" naming
-	allMode       bool     // true if --all flag was used (include untracked files in snapshots)
-	baseSHA       string   // SHA of the base ref we're diffing against (for keying snapshot refs)
-	branch        string   // current branch name (for scoping snapshot refs)
+	autoSnapshots bool // true when snapshot-taking is enabled
+	// snapshotChainSupplied is set by WithPersistedSnapshots, so a reload
+	// can tell a chain read for it from one kept from before.
+	snapshotChainSupplied bool
+	showSnapshots         bool     // true when snapshot view is currently displayed
+	snapshots             []string // list of snapshot commit SHAs (index 0 is initial snapshot)
+	snapshotCount         int      // counter for "Diff N" naming
+	allMode               bool     // true if --all flag was used (include untracked files in snapshots)
+	baseSHA               string   // SHA of the base ref we're diffing against (for keying snapshot refs)
+	branch                string   // current branch name (for scoping snapshot refs)
 	// snapshotPathspec limits the snapshot timeline and S's diffs to the
 	// CLI's paths ("--" first), as the normal diff is.
 	snapshotPathspec []string
@@ -826,6 +834,7 @@ func WithPersistedSnapshots(snapshots []string) Option {
 	return func(m *Model) {
 		m.snapshots = snapshots
 		m.snapshotCount = len(snapshots)
+		m.snapshotChainSupplied = true
 	}
 }
 
@@ -2788,6 +2797,7 @@ func (m *Model) insertSnapshotCommit(commit sidebyside.CommitSet) {
 	// state of loads still in flight: the startup queue holds indices, and
 	// a result carries the prepend count it was asked under (fileIndexNow).
 	m.shiftFileIndexMaps(newFileCount)
+	m.truncatedFileCount += commit.TruncatedFileCount
 	for i := range m.startupQueue {
 		m.startupQueue[i] += newFileCount
 	}
@@ -2876,6 +2886,9 @@ func (m *Model) resetViewState() {
 // content loads start for the new view.
 func (m *Model) swapToView(commits []sidebyside.CommitSet) tea.Cmd {
 	m.resetViewState()
+	// Move detection is enabled per commit index, which names another
+	// commit in the new view.
+	m.moveDetectCommits = make(map[int]bool)
 	m.commits = commits
 	m.rebuildFilesFromCommits()
 
@@ -3231,17 +3244,23 @@ func (m *Model) handleHardReset() tea.Cmd {
 	// first so the reload derives it again: the comment branch filter (an
 	// option re-pins it for -b or a PR), and the snapshot chain, which
 	// belongs to the branch and base it was taken on.
+	// The conflict state too: an option sets it again while the repo is
+	// still in conflict.
 	oldBranch, oldBase := m.branch, m.baseSHA
 	oldSnapshots, oldSnapshotCount := m.snapshots, m.snapshotCount
 	m.snapshots, m.snapshotCount = nil, 0
+	m.snapshotChainSupplied = false
 	m.currentBranch = ""
+	m.hasConflicts = false
 	for _, opt := range opts {
 		opt(m)
 	}
 	var snapshotCmd tea.Cmd
-	if m.branch == oldBranch && m.baseSHA == oldBase {
+	if m.branch == oldBranch && m.baseSHA == oldBase && !m.snapshotChainSupplied {
 		m.snapshots, m.snapshotCount = oldSnapshots, oldSnapshotCount
 	} else if m.autoSnapshots && m.git != nil {
+		// A chain supplied for the same key is a re-read after a failed
+		// one (snapshots were off), so it starts again as at startup too.
 		// A new branch or base: its chain (WithPersistedSnapshots) carries
 		// on from a snapshot of the working tree, as at startup.
 		snapshotCmd = m.createSnapshot()

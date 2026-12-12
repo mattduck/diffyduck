@@ -15,12 +15,13 @@ import (
 func (m Model) RequestHighlight(fileIndex int) tea.Cmd {
 	gen := m.reloadGen
 	prepended := m.filesPrepended
+	// The file is read here, not in the command: Update writes m.files'
+	// backing array while the command runs on another goroutine.
+	if fileIndex < 0 || fileIndex >= len(m.files) {
+		return nil
+	}
+	fp := m.files[fileIndex]
 	return func() tea.Msg {
-		if fileIndex < 0 || fileIndex >= len(m.files) {
-			return nil
-		}
-
-		fp := m.files[fileIndex]
 
 		// Determine filename for language detection
 		filename := fp.NewPath

@@ -167,6 +167,10 @@ func (s *Store) WriteComment(c *Comment) (string, error) {
 		return sha, nil
 	}
 	if _, err := blobFor(baseID); err != nil {
+		// As below: a fresh comment must not keep an ID it never claimed.
+		if fresh {
+			c.ID = ""
+		}
 		return "", err
 	}
 
@@ -346,9 +350,31 @@ func (s *Store) UpdateComment(id string, fn func(*Comment) error) (*Comment, err
 
 // DeleteComment removes a comment from the git ref.
 func (s *Store) DeleteComment(id string) error {
+	return s.DeleteCommentIf(id, nil)
+}
+
+// DeleteCommentIf removes a comment from the git ref if check, given the
+// stored comment, returns nil. The check and the delete happen in one locked
+// cycle, so a change made elsewhere can't land between them. A nil check
+// always deletes.
+func (s *Store) DeleteCommentIf(id string, check func(*Comment) error) error {
 	return s.update(func(idx *Index, dataEntries map[string]string) error {
-		if _, ok := dataEntries[id]; !ok {
+		cur, ok := dataEntries[id]
+		if !ok {
 			return fmt.Errorf("comment %s: %w", id, ErrCommentNotFound)
+		}
+		if check != nil {
+			data, err := s.readBlob(cur)
+			if err != nil {
+				return fmt.Errorf("reading comment %s: %w", id, err)
+			}
+			c, err := ParseComment(id, data)
+			if err != nil {
+				return fmt.Errorf("parsing comment %s: %w", id, err)
+			}
+			if err := check(c); err != nil {
+				return err
+			}
 		}
 		// Clear every bucket, not just the comment's current file: an
 		// index written before WriteComment moved IDs between buckets can
@@ -726,9 +752,10 @@ func (s *Store) CurrentBranch() (string, error) {
 
 // Clear removes all comments by deleting the ref. Deleting a ref that
 // doesn't exist succeeds, so any failure (a held ref lock, a read-only ref
-// directory) means the comments are still there and is returned.
+// directory) means the comments are still there and is returned. A symbolic
+// ref is deleted itself (--no-deref), never the ref it points at.
 func (s *Store) Clear() error {
-	cmd := s.gitCmd("update-ref", "-d", RefPath)
+	cmd := s.gitCmd("update-ref", "--no-deref", "-d", RefPath)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {

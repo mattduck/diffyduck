@@ -149,7 +149,8 @@ func TestRealGit_MergeConflictFiles_Pathspec(t *testing.T) {
 	runGit(t, dir, "checkout", "-q", "main")
 	writeFile(t, dir, "a.go", "a-main\n")
 	commitFile(t, dir, "b.go", "b-main\n", "main")
-	runGitAllowFail(dir, "merge", "-q", "side")
+	// --no-ff: a merge.ff=only config would refuse the merge outright.
+	runGitAllowFail(dir, "merge", "-q", "--no-ff", "side")
 	writeFile(t, dir, "a.go", "a-merged\n")
 	writeFile(t, dir, "b.go", "b-merged\n")
 	runGit(t, dir, "add", "a.go", "b.go")

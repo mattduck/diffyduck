@@ -16,6 +16,9 @@ import (
 // Diff format uses "a/path" for old and "b/path" for new, but we want
 // clean paths for storage so comments are portable across diff views.
 func cleanFilePath(path string) string {
+	// git quotes a header path under core.quotePath ("b/caf\303\251.go"),
+	// and the store keys comments by the real name.
+	path = unquoteDiffPath(path)
 	if strings.HasPrefix(path, "a/") {
 		return strings.TrimPrefix(path, "a/")
 	}
@@ -529,10 +532,27 @@ func (m *Model) persistCommentText(id, shown, text string) (*ticketdb.Comment, e
 // deletePersistedComment removes a comment from the git store by ID, and from
 // the in-memory index once the store has dropped it.
 func (m *Model) deletePersistedComment(commentID string) error {
+	return m.deletePersistedCommentIfUnchanged(commentID, "")
+}
+
+// deletePersistedCommentIfUnchanged is deletePersistedComment for an edit
+// emptied to delete: shown is the text the TUI displayed when the edit began,
+// and if the stored text has since changed the delete is refused, as an edit
+// would be ("" skips the check).
+func (m *Model) deletePersistedCommentIfUnchanged(commentID, shown string) error {
 	if m.commentStore == nil || commentID == "" {
 		return nil
 	}
-	if err := m.commentStore.DeleteComment(commentID); err != nil {
+	var check func(*ticketdb.Comment) error
+	if shown != "" {
+		check = func(c *ticketdb.Comment) error {
+			if c.Text != shown {
+				return errCommentTextChanged
+			}
+			return nil
+		}
+	}
+	if err := m.commentStore.DeleteCommentIf(commentID, check); err != nil {
 		return err
 	}
 	if m.commentIndex != nil {

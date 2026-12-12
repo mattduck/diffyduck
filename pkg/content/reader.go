@@ -71,8 +71,16 @@ type limitedReader struct {
 func (lr *limitedReader) Read(p []byte) (n int, err error) {
 	if lr.remaining <= 0 {
 		if !lr.hitLimit {
+			// io.Reader allows (0, nil), which is neither data nor
+			// EOF, so the probe reads until it gets one or the other.
 			var probe [1]byte
-			pn, perr := lr.r.Read(probe[:])
+			pn, perr := 0, error(nil)
+			for tries := 0; pn == 0 && perr == nil && tries < 100; tries++ {
+				pn, perr = lr.r.Read(probe[:])
+			}
+			if pn == 0 && perr == nil {
+				return 0, io.ErrNoProgress
+			}
 			if pn > 0 {
 				lr.hitLimit = true
 			} else if perr != nil && perr != io.EOF {

@@ -267,7 +267,11 @@ func (m *Model) submitComment() {
 			// Empty text = delete this specific comment, every copy of it
 			// (a comment can show on several revisions of a file).
 			// Already deleted elsewhere is what was asked for.
-			if err := m.deletePersistedComment(editID); err != nil && !errors.Is(err, ticketdb.ErrCommentNotFound) {
+			var shown string
+			if c := m.findCommentInThread(key, editID); c != nil {
+				shown = c.Text
+			}
+			if err := m.deletePersistedCommentIfUnchanged(editID, shown); err != nil && !errors.Is(err, ticketdb.ErrCommentNotFound) {
 				m.commentWriteFailed("deleted", err)
 				return
 			}

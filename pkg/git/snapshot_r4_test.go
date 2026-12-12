@@ -14,6 +14,14 @@ import (
 // commit's SHA.
 func newSnapshotTestRepo(t *testing.T) (*RealGit, string, string) {
 	t.Helper()
+	// CreateSnapshot's commit-tree needs an identity too, which a config
+	// with user.useConfigOnly and no user set doesn't give.
+	for _, kv := range [][2]string{
+		{"GIT_AUTHOR_NAME", "Test"}, {"GIT_AUTHOR_EMAIL", "test@test.com"},
+		{"GIT_COMMITTER_NAME", "Test"}, {"GIT_COMMITTER_EMAIL", "test@test.com"},
+	} {
+		t.Setenv(kv[0], kv[1])
+	}
 	dir := t.TempDir()
 	runGit(t, dir, "init")
 	writeFile(t, dir, "test.txt", "hello")

@@ -245,7 +245,9 @@ func blobHasher(blobSHA string, size int64) hash.Hash {
 func scanFile(path string, lang language, markers []Marker, blobSHA string) (out []Match, verified bool, err error) {
 	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
-		if gitls.Absent(err) {
+		// Opening a socket fails (ENXIO on Linux, EOPNOTSUPP on macOS)
+		// before the regular-file check below can skip it.
+		if gitls.Absent(err) || errors.Is(err, syscall.ENXIO) || errors.Is(err, syscall.EOPNOTSUPP) {
 			return nil, false, nil
 		}
 		return nil, false, err
@@ -306,7 +308,8 @@ func scanFile(path string, lang language, markers []Marker, blobSHA string) (out
 		// with code around them ("f() // RPT ...", "/* a */ f() // RPT ..."),
 		// so a trailing annotation there is suppressed. A blank or
 		// comment-only line keeps them pending.
-		if len(pending) > 0 && hasCode(text, segments) {
+		lineHasCode := hasCode(text, segments)
+		if len(pending) > 0 && lineHasCode {
 			for _, p := range pending {
 				p.line = lineNum
 				suppressions = append(suppressions, p)
@@ -334,7 +337,9 @@ func scanFile(path string, lang language, markers []Marker, blobSHA string) (out
 					continue
 				}
 				if code, ok := parseSuppress(m.Suppress, seg.body); ok {
-					if seg.isWholeLine {
+					// A suppression leading a line that also holds code
+					// ("/* NORPT(x) */ f()") is for that line.
+					if seg.isWholeLine && !lineHasCode {
 						pending = append(pending, suppress{keyword: m.Keyword, code: code})
 					} else {
 						suppressions = append(suppressions, suppress{line: lineNum, keyword: m.Keyword, code: code})

@@ -1440,8 +1440,14 @@ func diffedFiles(gitRoot string, refs []string, showMode, cached, includeUntrack
 		// Working-tree mode: staged + unstaged vs HEAD. With no commit yet
 		// (an unborn HEAD) there is nothing to diff against, so list what is
 		// staged: git diff --cached compares the index with the empty tree.
+		// rev-parse -q --verify exits 1 for a missing HEAD; any other
+		// failure is an error, not an unborn repo.
 		args := []string{"diff", "--name-only", "-z", "HEAD"}
-		if git("rev-parse", "-q", "--verify", "HEAD^{commit}").Run() != nil {
+		if err := git("rev-parse", "-q", "--verify", "HEAD^{commit}").Run(); err != nil {
+			var exitErr *exec.ExitError
+			if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 {
+				return nil, gitErr("git rev-parse HEAD", err)
+			}
 			args = []string{"diff", "--name-only", "-z", "--cached"}
 		}
 		out, err := git(args...).Output()

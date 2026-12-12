@@ -1,6 +1,7 @@
 package git
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -906,12 +907,24 @@ func (g *RealGit) ListFiles() ([]string, error) {
 // file and the diff header names it from the root.
 func (g *RealGit) DiffNewFile(path string) (string, error) {
 	cmd := g.command("diff", "--no-index", "--", "/dev/null", path)
+	dir := ""
 	if !filepath.IsAbs(path) {
 		root, err := g.repoRoot()
 		if err != nil {
 			return "", err
 		}
 		cmd.Dir = root
+		dir = root
+	}
+	// git reads a path of "-" as stdin, even after "--", so a file named
+	// "-" is passed on stdin, keeping its name in the diff header.
+	if path == "-" {
+		f, err := os.Open(filepath.Join(dir, path))
+		if err != nil {
+			return "", err
+		}
+		defer f.Close()
+		cmd.Stdin = f
 	}
 
 	out, err := cmd.Output()
@@ -1016,7 +1029,9 @@ func (g *RealGit) CreateSnapshot(parentSHA string, message string) (string, erro
 
 // DiffSnapshots returns the diff between two snapshot commits.
 func (g *RealGit) DiffSnapshots(sha1, sha2 string, args ...string) (string, error) {
-	allArgs := []string{sha1, sha2}
+	// --no-relative: snapshot paths are matched against repo-relative
+	// listings, which diff.relative=true would shorten from a subdirectory.
+	allArgs := []string{"--no-relative", sha1, sha2}
 	allArgs = append(allArgs, args...)
 	return g.Diff(allArgs...)
 }
@@ -1209,9 +1224,14 @@ func (g *RealGit) DeleteSnapshotRefs(branch, baseSHA string) error {
 	if branch != "" && baseSHA != "" {
 		// Delete single ref for this branch+base
 		refName := snapshotRefName(branch, baseSHA)
+		// Deleting a ref that doesn't exist succeeds, so a failure (a held
+		// lock, a permissions error) leaves the ref in place.
 		cmd := g.command("update-ref", "--no-deref", "-d", refName)
-		// Ignore error if ref doesn't exist
-		_ = cmd.Run()
+		var stderr bytes.Buffer
+		cmd.Stderr = &stderr
+		if err := cmd.Run(); err != nil {
+			return &GitError{Command: "git update-ref -d " + refName, Stderr: strings.TrimSpace(stderr.String())}
+		}
 		return nil
 	}
 

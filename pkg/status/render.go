@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/mattduck/diffyduck/pkg/diff"
@@ -334,7 +335,7 @@ func Render(branchTree string, repoOp, repoDetail string, staged, unstaged []Fil
 		}
 		b.WriteString(untrackedBar + bold + "Untracked:" + reset + "\n")
 		for _, path := range untracked {
-			b.WriteString(untrackedBar + "  " + fgGray + path + reset + "\n")
+			b.WriteString(untrackedBar + "  " + fgGray + displayPath(path) + reset + "\n")
 		}
 		needsGap = true
 	}
@@ -659,4 +660,16 @@ func ReadWorkingFile(workDir string) func(path string) (string, error) {
 		}
 		return string(data), nil
 	}
+}
+
+// displayPath returns path as it can be printed to a terminal: unchanged,
+// or Go-quoted when it holds a control character (an escape sequence in a
+// filename would otherwise reach the terminal), as git C-quotes such names.
+func displayPath(path string) string {
+	for _, r := range path {
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r < 0xa0) {
+			return strconv.Quote(path)
+		}
+	}
+	return path
 }

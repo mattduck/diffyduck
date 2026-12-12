@@ -1006,7 +1006,11 @@ func runCommentAddFile(opts Options) error {
 
 		// git show on a tree prints its listing, which would read as file
 		// lines, so the path must name a file at that commit.
-		if typ, err := g.ObjectType(sha, relPath); err == nil && typ != "blob" {
+		typ, err := g.ObjectType(sha, relPath)
+		if err != nil {
+			return fmt.Errorf("cannot read %s at %s: %w", relPath, opts.AddCommit, err)
+		}
+		if typ != "blob" {
 			return fmt.Errorf("%s is not a file at %s", relPath, opts.AddCommit)
 		}
 
@@ -1211,6 +1215,12 @@ func runCommentEdit(id string, resolved *bool) error {
 	}
 	if parsed.File != "" && parsed.Line <= 0 {
 		return fmt.Errorf("invalid edit: LINE metadata must be positive when FILE is set")
+	}
+
+	// A RESOLVED changed by hand with STATUS left alone gets the same
+	// reconciliation as tdb resolve, so the two can't contradict.
+	if parsed.Resolved != original.Resolved && parsed.Status == original.Status {
+		parsed.SetResolved(parsed.Resolved)
 	}
 
 	// Update timestamp and write back, unless the comment changed meanwhile.

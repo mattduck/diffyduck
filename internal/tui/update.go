@@ -422,8 +422,16 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			newRowIdx := m.findRowOrNearestAbove(identity)
 			m.adjustScrollToRow(newRowIdx)
 
-			// Trigger syntax highlighting for all files
-			return m, m.RequestHighlightAll()
+			// Highlight the files this batch filled. Not every file: one
+			// whose content hasn't loaded would get an empty highlight,
+			// which then stops its full content from being fetched.
+			var cmds []tea.Cmd
+			for _, fc := range msg.Contents {
+				if fc.FileIndex >= 0 && fc.FileIndex < len(m.files) {
+					cmds = append(cmds, m.RequestHighlight(fc.FileIndex))
+				}
+			}
+			return m, tea.Batch(cmds...)
 		}
 		return m, nil
 
@@ -2741,8 +2749,10 @@ func (m Model) handleCommitFoldCycle() (tea.Model, tea.Cmd) {
 		newLevel = newLevel.NextLevel()
 	}
 
-	// Load diff content on demand when expanding from folded
-	if effective == sidebyside.CommitFolded && !commit.FilesLoaded && m.git != nil {
+	// Load diff content on demand when expanding. Not only from folded: a
+	// load that failed earlier left the commit unloaded at a later level,
+	// and is retried here.
+	if newLevel != sidebyside.CommitFolded && !commit.FilesLoaded && m.git != nil {
 		m.loadCommitDiff(commitIdx)
 	}
 

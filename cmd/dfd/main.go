@@ -1604,7 +1604,10 @@ func runStatus(untrackedMode string, maxSymbols int, showBranches bool) error {
 		if untrackedMode == "all" && len(untracked) > 0 {
 			for _, path := range untracked {
 				newDiff, err := g.DiffNewFile(path)
-				if err != nil || newDiff == "" {
+				if err != nil {
+					return fmt.Errorf("diff untracked file %s: %w", path, err)
+				}
+				if newDiff == "" {
 					continue
 				}
 				parsed, _ := diff.Parse(newDiff)
@@ -1942,7 +1945,7 @@ func getDiffAll(g *git.RealGit, baseRef string, paths, excludes []string) (strin
 	for _, file := range untrackedFiles {
 		newFileDiff, err := g.DiffNewFile(file)
 		if err != nil {
-			continue
+			return "", fmt.Errorf("diff untracked file %s: %w", file, err)
 		}
 		if newFileDiff != "" {
 			output += newFileDiff
