@@ -223,7 +223,7 @@ for its `RND` items. Use a local tag such as `astra-1103`.
 - r4 — snapshot ref safety — done
 - r5 — TUI comment persistence — done
 - r6 — TUI reload and view-swap state — done
-- r7 — dfd git, log and forge — open
+- r7 — dfd git, log and forge — done
 
 ### r1 handover
 
@@ -275,3 +275,10 @@ for its `RND` items. Use a local tag such as `astra-1103`.
 - DECISION: one view generation bumped on R and view swaps, checked by async results; R re-derives checkout state. S builds the timeline only after the snapshot is saved; S on a working-tree timeline entry rebuilds it (resets folds/scroll); a build that missed a newer snapshot is shown and a second build requested. A failed temporary snapshot warns and keeps the history. Snapshot insertion carries an "inserted ahead" count on content/highlight results instead of bumping the generation (a bump would strand in-flight loads).
 - TestHardReset_CursorPreservation_HunkSeparator flake was a real bug: separator cursor identity didn't say which separator; fixed by ordinal (40/40 under -race).
 - Left open for Matt: 1797096314627 (A→B→A with two R's while the startup snapshot is pending lets an old snapshot overwrite the newer; needs an R counter), 1797096315361 (over the file cap, untracked files can push out every tracked edit and the entry disappears with no truncation notice; disagrees with r6's cap decision), 1797096395754 (a new hunk above the cursor shifts separator ordinals, so R lands on the wrong separator; proper fix keys separators by hunk line numbers).
+
+### r7 handover
+
+- Commits: fb514fc (dfd git, log, content and forge), 45c8edb (sol review fixes). Review rvw-20261212-1745: 14 findings, 8 fixed, 6 left open.
+- Fixed 14 RVW items (7310, 936, 627, 242, 833, 611, 297, 901, 6237, 938, 389, 094, 6988, and 1797092725866 from r3's review). Won't-fix: 947 (pinning the log tip means resolving every log revision to a SHA; only wrong if the repo changes mid-session, and R fixes it), 681 (the race leaves a stale entry that Load treats as a miss; one refetch, self-repairing).
+- DECISION: `diff --all <ref>` compares against the ref; two refs are an error, and a ref containing ".." is treated as a range. 389: a gh PR on another branch means "no PR" (no fallback search); a cached branch mapping whose PR has another head is a miss. 6988: optional lookup_repo field in the PR cache, no version bump. Status diffs use --no-relative. A single line longer than the byte cap comes back cut and marked truncated (was dropped).
+- Left open for Matt: 2564 (`diff --all <ref>` shows a file tracked in the ref but untracked here as both deleted and added; reachable since r7, needs design), 2861 (merge conflict filenames used relative to cwd; pre-existing, fix is `:(top,literal)` + -z), 4065/5203 (marker text in a commit message still breaks parsing; MISSING in fb514fc), 4363 (PR lookup via two remotes refetches each; speed only), 4974 (`dfd status -S` follows a symlink to a FIFO and can hang; MISSING in fb514fc). IDs are suffixes in scope rvw-20261212-1745.
