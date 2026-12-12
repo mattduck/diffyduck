@@ -255,13 +255,19 @@ func (m *Model) submitComment() {
 	editID := m.w().commentEditID
 
 	// A failed write leaves comment mode open with the draft intact, and
-	// changes nothing in memory, so the TUI shows what the store holds.
+	// changes nothing in memory, so the TUI shows what the store holds. The
+	// error of an earlier failed attempt is cleared first, so a retry that
+	// succeeds doesn't leave it showing.
+	if m.statusMessage != "" && m.statusMessage == m.statusError {
+		m.statusMessage = ""
+	}
 	if editID != "" {
 		// Editing an existing comment
 		if text == "" {
 			// Empty text = delete this specific comment, every copy of it
 			// (a comment can show on several revisions of a file).
-			if err := m.deletePersistedComment(editID); err != nil {
+			// Already deleted elsewhere is what was asked for.
+			if err := m.deletePersistedComment(editID); err != nil && !errors.Is(err, ticketdb.ErrCommentNotFound) {
 				m.commentWriteFailed("deleted", err)
 				return
 			}
@@ -272,6 +278,7 @@ func (m *Model) submitComment() {
 			if errors.Is(err, ticketdb.ErrCommentNotFound) {
 				m.forgetComment(editID)
 				m.commentWriteFailed("saved", errors.New("it was deleted elsewhere"))
+				m.recomputeCommentCounts()
 				m.rebuildAllRowCachesPreservingCursor()
 				return
 			}

@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
 	runewidth "github.com/mattn/go-runewidth"
 )
 
@@ -701,9 +702,14 @@ func (m Model) renderCommentPrompt() string {
 		result = append(result, indicatorStyle.Render(indicator)+strings.Repeat(" ", indicatorPadding))
 	}
 
-	// Add help line at the bottom
+	// Add help line at the bottom. A failed save shows its error there: the
+	// prompt replaces the status bar, so it would otherwise go unseen.
 	help := " (C-j to submit, C-c to cancel)"
 	helpStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("8"))
+	if m.statusMessage != "" && m.statusMessage == m.statusError {
+		help = ansi.Truncate(" "+m.statusMessage+" (C-j to retry, C-c to cancel)", m.width, "…")
+		helpStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("1"))
+	}
 	helpPadding := m.width - lipgloss.Width(help)
 	if helpPadding < 0 {
 		helpPadding = 0

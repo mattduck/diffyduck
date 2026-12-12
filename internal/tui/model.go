@@ -143,13 +143,15 @@ func (m Model) findCommentInThread(key commentKey, id string) *ticketdb.Comment 
 // removeCommentFromThread removes a comment by ID from the thread.
 // If the thread becomes empty, the map entry is deleted.
 func (m *Model) removeCommentFromThread(key commentKey, id string) {
-	thread := m.comments[key]
-	for i, c := range thread {
-		if c.ID == id {
-			m.comments[key] = append(thread[:i], thread[i+1:]...)
-			break
+	// Remove every occurrence: a comment can be matched into the same thread
+	// twice (say, a new comment matched again after a snapshot swap).
+	kept := m.comments[key][:0]
+	for _, c := range m.comments[key] {
+		if c.ID != id {
+			kept = append(kept, c)
 		}
 	}
+	m.comments[key] = kept
 	if len(m.comments[key]) == 0 {
 		delete(m.comments, key)
 	}
@@ -180,6 +182,13 @@ func (m *Model) setStatusError(msg string) {
 	m.statusMessage = msg
 	m.statusError = msg
 	m.statusMessageTime = time.Now()
+}
+
+// statusErrorSetSince reports whether an error was put in the status bar
+// at or after t and is still showing, so a later success message ("Refreshed")
+// doesn't hide it.
+func (m *Model) statusErrorSetSince(t time.Time) bool {
+	return m.statusMessage != "" && m.statusMessage == m.statusError && !m.statusMessageTime.Before(t)
 }
 
 // appendCommentToThread appends a comment to the thread and keeps it sorted by Created ascending.
@@ -3106,6 +3115,7 @@ func (m *Model) restoreFoldState(snap foldSnapshot) {
 // handleHardReset reloads the diff/log data from git using the same invocation args.
 // Preserves cursor position and fold state across the reload.
 func (m *Model) handleHardReset() tea.Cmd {
+	reloadStart := time.Now()
 	if m.reloadFn == nil {
 		now := time.Now()
 		m.statusMessage = "Reload not available"
@@ -3232,10 +3242,13 @@ func (m *Model) handleHardReset() tea.Cmd {
 		statsCmds = m.fetchInitialCommitStats()
 	}
 
-	// 16. Status message
+	// 16. Status message, unless the reload reported an error (an unreadable
+	// comment index, say), which stays showing.
 	now := time.Now()
-	m.statusMessage = "Reloaded"
-	m.statusMessageTime = now
+	if !m.statusErrorSetSince(reloadStart) {
+		m.statusMessage = "Reloaded"
+		m.statusMessageTime = now
+	}
 
 	return tea.Batch(append([]tea.Cmd{cmd, m.clearStatusAfter(now)}, statsCmds...)...)
 }

@@ -120,12 +120,19 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.files[msg.FileIndex].ContentTruncated = msg.ContentTruncated
 			m.files[msg.FileIndex].OldContentTruncated = msg.OldTruncated
 			m.files[msg.FileIndex].NewContentTruncated = msg.NewTruncated
+			matched := m.matchCommentsForLoadedContent(msg.FileIndex)
 			m.calculateTotalLines()
 
 			// Preserve scroll position only if the loaded file affects visible rows.
 			if affectsVisibleRows {
 				newRowIdx := m.findRowOrNearestAbove(identity)
 				m.adjustScrollToRow(newRowIdx)
+			}
+
+			// Comments that matched only once the full content arrived add
+			// rows to every window that shows the file.
+			if matched > 0 {
+				m.rebuildAllRowCachesPreservingCursor()
 			}
 
 			// File content loaded, but still loading until highlight is ready.
@@ -689,9 +696,12 @@ func (m Model) dispatchAction(action Action) (tea.Model, tea.Cmd) {
 		return m.handleYankComments(true)
 
 	case ActionRefreshLayout:
+		refreshStart := time.Now()
 		m.RefreshLayout()
-		m.statusMessage = "Refreshed"
-		m.statusMessageTime = time.Now()
+		if !m.statusErrorSetSince(refreshStart) {
+			m.statusMessage = "Refreshed"
+			m.statusMessageTime = time.Now()
+		}
 
 	case ActionHardReset:
 		cmd := m.handleHardReset()

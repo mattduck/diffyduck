@@ -348,7 +348,7 @@ func (s *Store) UpdateComment(id string, fn func(*Comment) error) (*Comment, err
 func (s *Store) DeleteComment(id string) error {
 	return s.update(func(idx *Index, dataEntries map[string]string) error {
 		if _, ok := dataEntries[id]; !ok {
-			return fmt.Errorf("comment %s not found", id)
+			return fmt.Errorf("comment %s: %w", id, ErrCommentNotFound)
 		}
 		// Clear every bucket, not just the comment's current file: an
 		// index written before WriteComment moved IDs between buckets can

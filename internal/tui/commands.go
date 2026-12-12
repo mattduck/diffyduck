@@ -64,6 +64,11 @@ func (m *Model) loadFileContentSync(fileIndex int) bool {
 		}
 	}
 	fp.ContentTruncated = fp.OldContentTruncated || fp.NewContentTruncated
+	if m.matchCommentsForLoadedContent(fileIndex) > 0 {
+		for _, w := range m.windows {
+			w.rowsCacheValid = false
+		}
+	}
 	return true
 }
 

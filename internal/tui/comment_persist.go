@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -356,14 +357,37 @@ func (m *Model) reloadComments() int {
 	return m.loadPersistedComments()
 }
 
+// matchCommentsForLoadedContent matches a file's still-unmatched comments
+// once its full new-side content has been fetched: a comment on a line past
+// the last hunk can only match against the full content. Returns the number
+// of comments newly matched.
+func (m *Model) matchCommentsForLoadedContent(fileIdx int) int {
+	if fileIdx < 0 || fileIdx >= len(m.files) || len(m.files[fileIdx].NewContent) == 0 {
+		return 0
+	}
+	return m.matchCommentsForFiles(fileIdx, fileIdx+1)
+}
+
 // getFileLinesForMatching extracts file lines suitable for comment matching.
 // It uses the full new-side content when it has been fetched (the full-file
-// view shows lines past the last hunk, and they can be commented on),
-// otherwise the new/left side line content from the file pairs.
+// view shows lines past the last hunk, and they can be commented on), and
+// the new/left side line content from the file pairs past its end (the
+// content fetch stops at a line limit, but a hunk beyond it is still shown).
 func getFileLinesForMatching(file sidebyside.FilePair) []string {
-	if len(file.NewContent) > 0 {
-		return file.NewContent
+	lines := pairLinesForMatching(file)
+	if len(file.NewContent) >= len(lines) {
+		if len(file.NewContent) > 0 {
+			return file.NewContent
+		}
+		return lines
 	}
+	copy(lines, file.NewContent)
+	return lines
+}
+
+// pairLinesForMatching returns the new-side lines the file's pairs hold, by
+// line number, with gaps (lines no hunk shows) left empty.
+func pairLinesForMatching(file sidebyside.FilePair) []string {
 	// Build a map of line number -> content from the pairs
 	lineMap := make(map[int]string)
 	maxLine := 0
@@ -402,7 +426,11 @@ func (m *Model) persistComment(key commentKey, text string) (*ticketdb.Comment, 
 		return nil, nil
 	}
 	if id := m.w().commentEditID; id != "" {
-		return m.persistCommentText(id, text)
+		var shown string
+		if c := m.findCommentInThread(key, id); c != nil {
+			shown = c.Text
+		}
+		return m.persistCommentText(id, shown, text)
 	}
 
 	// Get file info
@@ -475,13 +503,23 @@ func (m *Model) persistComment(key commentKey, text string) (*ticketdb.Comment, 
 	return c, nil
 }
 
+// errCommentTextChanged is returned when a comment's stored text no longer
+// matches the text the TUI showed when its edit began.
+var errCommentTextChanged = errors.New("its text was changed elsewhere; cancel and reload (R) to see it")
+
 // persistCommentText changes the text of a stored comment and nothing else.
 // It reads the stored comment and writes it back in one locked cycle, so the
 // rest of the record (resolved state, status, ticket fields, anchor, PR
 // provenance) and any change made elsewhere since the TUI loaded it survive.
-func (m *Model) persistCommentText(id, text string) (*ticketdb.Comment, error) {
+// shown is the text the TUI displayed when the edit began; if the stored text
+// has since changed to something other than text, the edit is refused rather
+// than overwriting that change ("" skips the check).
+func (m *Model) persistCommentText(id, shown, text string) (*ticketdb.Comment, error) {
 	now := time.Now()
 	return m.commentStore.UpdateComment(id, func(c *ticketdb.Comment) error {
+		if shown != "" && c.Text != shown && c.Text != text {
+			return errCommentTextChanged
+		}
 		c.Text = text
 		c.Updated = now
 		return nil

@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/charmbracelet/x/ansi"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -34,6 +35,9 @@ func contextPairs(lines ...string) []sidebyside.LinePair {
 // lock file would fail too, but only after the store's 32 retries).
 func lockCommentsRef(t *testing.T, dir string) func() {
 	t.Helper()
+	if os.Geteuid() == 0 {
+		t.Skip("root can write to a read-only directory, so the write can't be made to fail this way")
+	}
 	refDir := filepath.Dir(filepath.Join(dir, ".git", filepath.FromSlash(ticketdb.RefPath)))
 	require.NoError(t, os.MkdirAll(refDir, 0o755))
 	require.NoError(t, os.Chmod(refDir, 0o555))
@@ -336,4 +340,165 @@ func TestCommentMoveUpDownByRune(t *testing.T) {
 	m.w().commentCursor = len("ab\néx") // end of "éx"
 	m.commentMoveUp()
 	assert.Equal(t, 2, m.w().commentCursor, "column 2 on the line above is its end")
+}
+
+func TestDeleteOfCommentDeletedElsewhereRemovesIt(t *testing.T) {
+	dir := setupTestRepo(t)
+	store := ticketdb.NewStore(dir)
+	m, key := storedCommentModel(t, store, &ticketdb.Comment{Text: "gone soon"}, "line 1", "line 2")
+	id := m.comments[key][0].ID
+	require.NoError(t, store.DeleteComment(id))
+
+	editComment(&m, key, id, "")
+
+	assert.False(t, m.w().commentMode, "the delete already happened, so the prompt should close")
+	assert.Empty(t, m.comments[key])
+	assert.False(t, m.commentIndex.Contains(id))
+	assert.Empty(t, m.statusMessage)
+}
+
+func TestEditOfCommentDeletedElsewhereDropsItFromCount(t *testing.T) {
+	dir := setupTestRepo(t)
+	store := ticketdb.NewStore(dir)
+	m, key := storedCommentModel(t, store, &ticketdb.Comment{Text: "gone soon"}, "line 1", "line 2")
+	id := m.comments[key][0].ID
+	m.applyStoreCommentsLoaded(m.loadStoreCommentsCmd()().(StoreCommentsLoadedMsg))
+	require.Equal(t, 1, m.cachedUnresolved)
+	require.NoError(t, store.DeleteComment(id))
+
+	editComment(&m, key, id, "edited")
+
+	assert.Empty(t, m.comments[key])
+	assert.Equal(t, 0, m.cachedUnresolved, "the deleted comment should leave the count")
+	assert.NotEmpty(t, m.statusError)
+}
+
+func TestEditRefusedWhenTextChangedElsewhere(t *testing.T) {
+	dir := setupTestRepo(t)
+	store := ticketdb.NewStore(dir)
+	m, key := storedCommentModel(t, store, &ticketdb.Comment{Text: "old"}, "line 1", "line 2")
+	id := m.comments[key][0].ID
+	_, err := store.UpdateComment(id, func(c *ticketdb.Comment) error {
+		c.Text = "new"
+		return nil
+	})
+	require.NoError(t, err)
+
+	// The draft still holds the text the TUI showed, unchanged.
+	editComment(&m, key, id, "old")
+
+	stored, err := store.ReadComment(id)
+	require.NoError(t, err)
+	assert.Equal(t, "new", stored.Text, "the edit made elsewhere should survive")
+	assert.True(t, m.w().commentMode, "the draft should stay open")
+	assert.NotEmpty(t, m.statusError)
+}
+
+func TestSuccessfulRetryClearsEarlierSaveError(t *testing.T) {
+	dir := setupTestRepo(t)
+	store := ticketdb.NewStore(dir)
+	m, key := storedCommentModel(t, store, nil, "line 1", "line 2")
+	unlock := lockCommentsRef(t, dir)
+	editComment(&m, key, "", "my draft")
+	require.NotEmpty(t, m.statusMessage)
+	unlock()
+
+	m.submitComment()
+
+	assert.False(t, m.w().commentMode, "retry should succeed: %s", m.statusMessage)
+	assert.Empty(t, m.statusMessage, "the earlier error should not stay showing")
+}
+
+func TestCommentPromptShowsSaveError(t *testing.T) {
+	dir := setupTestRepo(t)
+	store := ticketdb.NewStore(dir)
+	m, key := storedCommentModel(t, store, nil, "line 1", "line 2")
+	m.width = 200
+	defer lockCommentsRef(t, dir)()
+
+	editComment(&m, key, "", "my draft")
+
+	require.True(t, m.w().commentMode)
+	assert.Contains(t, ansi.Strip(m.renderStatusBar()), "Comment not saved")
+}
+
+func TestDeleteRemovesDuplicateInSameThread(t *testing.T) {
+	dir := setupTestRepo(t)
+	store := ticketdb.NewStore(dir)
+	m, key := storedCommentModel(t, store, &ticketdb.Comment{Text: "twice"}, "line 1", "line 2")
+	c := m.comments[key][0]
+	m.comments[key] = append(m.comments[key], c)
+
+	editComment(&m, key, c.ID, "")
+
+	assert.Empty(t, m.comments[key])
+}
+
+func TestRefreshKeepsCommentIndexError(t *testing.T) {
+	dir := setupTestRepo(t)
+	mktree := exec.Command("git", "mktree")
+	mktree.Dir = dir
+	mktree.Env = cleanGitEnv()
+	mktree.Stdin = strings.NewReader("")
+	out, err := mktree.Output()
+	require.NoError(t, err)
+	upd := exec.Command("git", "update-ref", ticketdb.RefPath, strings.TrimSpace(string(out)))
+	upd.Dir = dir
+	upd.Env = cleanGitEnv()
+	require.NoError(t, upd.Run())
+
+	m := New([]sidebyside.FilePair{
+		{OldPath: "a/test.go", NewPath: "b/test.go", FoldLevel: sidebyside.FoldHunks, Pairs: contextPairs("line 1")},
+	}, WithCommentStore(ticketdb.NewStore(dir)))
+	m.width = 80
+	m.height = 30
+
+	res, _ := m.dispatchAction(ActionRefreshLayout)
+	m = res.(Model)
+
+	assert.NotEqual(t, "Refreshed", m.statusMessage)
+	assert.Equal(t, m.statusError, m.statusMessage, "the index error should stay showing")
+}
+
+func TestCommentAfterLastHunkMatchesWhenContentArrives(t *testing.T) {
+	dir := setupTestRepo(t)
+	store := ticketdb.NewStore(dir)
+	content := make([]string, 30)
+	for i := range content {
+		content[i] = "line " + string(rune('A'+i))
+	}
+	c := &ticketdb.Comment{Text: "past the last hunk", File: "test.go", Line: 25, Context: ticketdb.ExtractContextForLine(content, 25)}
+	_, err := store.WriteComment(c)
+	require.NoError(t, err)
+
+	// Reopened: the hunks are matched before the full content is fetched.
+	m := New([]sidebyside.FilePair{
+		{OldPath: "a/test.go", NewPath: "b/test.go", FoldLevel: sidebyside.FoldHunks, Pairs: contextPairs(content[:2]...)},
+	}, WithCommentStore(store))
+	m.width = 80
+	m.height = 30
+	m.loadCommentIndex()
+	require.Equal(t, 0, m.matchCommentsForFiles(0, 1))
+
+	res, _ := m.Update(FileContentLoadedMsg{FileIndex: 0, OldContent: content, NewContent: content, Gen: m.reloadGen})
+	m = res.(Model)
+
+	key := commentKey{fileIndex: 0, newLineNum: 25}
+	require.Len(t, m.comments[key], 1, "the comment should match once the content arrives")
+}
+
+func TestTruncatedContentKeepsLateHunkLines(t *testing.T) {
+	file := sidebyside.FilePair{
+		Pairs: []sidebyside.LinePair{
+			{New: sidebyside.Line{Num: 8, Content: "late", Type: sidebyside.Added}},
+		},
+		NewContent:          []string{"a", "b", "c"},
+		NewContentTruncated: true,
+	}
+
+	lines := getFileLinesForMatching(file)
+
+	require.Len(t, lines, 8)
+	assert.Equal(t, []string{"a", "b", "c"}, lines[:3])
+	assert.Equal(t, "late", lines[7])
 }
