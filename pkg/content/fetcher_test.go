@@ -12,6 +12,8 @@ import (
 	"github.com/mattduck/diffyduck/pkg/git"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/mattduck/diffyduck/pkg/gitenv"
 )
 
 func TestFetcher_ShowMode(t *testing.T) {
@@ -288,20 +290,11 @@ func TestFetcher_GitContentLinesStopsLargeBlob(t *testing.T) {
 	}
 }
 
-// cleanGitEnv returns os.Environ() with git-specific variables removed, so
-// test git commands use cmd.Dir instead of inheriting GIT_DIR/GIT_INDEX_FILE
-// from pre-commit hooks.
+// cleanGitEnv returns os.Environ() through gitenv.Strip, so test git
+// commands reach the temp repo (via cmd.Dir) rather than one an inherited
+// GIT_DIR or GIT_COMMON_DIR points at.
 func cleanGitEnv(environ []string) []string {
-	var env []string
-	for _, e := range environ {
-		if strings.HasPrefix(e, "GIT_DIR=") ||
-			strings.HasPrefix(e, "GIT_WORK_TREE=") ||
-			strings.HasPrefix(e, "GIT_INDEX_FILE=") {
-			continue
-		}
-		env = append(env, e)
-	}
-	return env
+	return gitenv.Strip(environ)
 }
 
 func runContentGit(t *testing.T, dir string, args ...string) string {

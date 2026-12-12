@@ -5,10 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
-	"os"
 	"os/exec"
 	"strings"
 	"time"
+
+	"github.com/mattduck/diffyduck/pkg/gitenv"
 )
 
 // errCASConflict signals that update-ref rejected our compare-and-swap because
@@ -188,24 +189,17 @@ func (s *Store) AllComments() ([]*Comment, error) {
 	return cs, err
 }
 
-// gitCmd creates an exec.Command for git with a clean environment.
-// Filters out GIT_DIR, GIT_WORK_TREE, and GIT_INDEX_FILE so that cmd.Dir
-// is respected even when running inside git hooks (e.g. pre-commit).
+// gitCmd creates an exec.Command for git. When the store has a dir, gitenv
+// strips the repo-location GIT_* variables so that cmd.Dir is respected even
+// inside git hooks (e.g. pre-commit). Without one, the environment is
+// inherited untouched, so a GIT_DIR the user set reaches the same repository
+// that pkg/git resolved the commit in.
 func (s *Store) gitCmd(args ...string) *exec.Cmd {
 	cmd := exec.Command("git", args...)
 	if s.dir != "" {
 		cmd.Dir = s.dir
 	}
-	var env []string
-	for _, e := range os.Environ() {
-		if strings.HasPrefix(e, "GIT_DIR=") ||
-			strings.HasPrefix(e, "GIT_WORK_TREE=") ||
-			strings.HasPrefix(e, "GIT_INDEX_FILE=") {
-			continue
-		}
-		env = append(env, e)
-	}
-	cmd.Env = env
+	cmd.Env = gitenv.For(s.dir)
 	return cmd
 }
 

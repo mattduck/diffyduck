@@ -12,6 +12,8 @@ import (
 	"sync"
 	"time"
 	"unicode/utf8"
+
+	"github.com/mattduck/diffyduck/pkg/gitenv"
 )
 
 // markerCacheVersion is written into the marker cache file. A file written
@@ -169,14 +171,7 @@ func OpenRepoCache(dir string) (*RepoCache, error) {
 // gitOutput runs git -C dir with a sanitised environment and returns stdout.
 func gitOutput(dir string, args ...string) ([]byte, error) {
 	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
-	env := make([]string, 0, len(os.Environ())+1)
-	for _, e := range os.Environ() {
-		if strings.HasPrefix(e, "GIT_DIR=") || strings.HasPrefix(e, "GIT_WORK_TREE=") || strings.HasPrefix(e, "GIT_INDEX_FILE=") {
-			continue
-		}
-		env = append(env, e)
-	}
-	cmd.Env = append(env, "GIT_OPTIONAL_LOCKS=0")
+	cmd.Env = gitenv.For(dir, "GIT_OPTIONAL_LOCKS=0")
 	out, err := cmd.Output()
 	if err != nil {
 		var exitErr *exec.ExitError

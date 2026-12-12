@@ -4,28 +4,20 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"strings"
 	"testing"
 
 	"github.com/mattduck/diffyduck/pkg/git"
 	"github.com/mattduck/diffyduck/pkg/sidebyside"
 	"github.com/mattduck/diffyduck/pkg/ticketdb"
+
+	"github.com/mattduck/diffyduck/pkg/gitenv"
 )
 
-// cleanGitEnv returns os.Environ() with git-specific variables removed,
-// so test git commands use the temp repo (via cmd.Dir) instead of
-// inheriting GIT_DIR/GIT_INDEX_FILE from pre-commit hooks.
+// cleanGitEnv returns os.Environ() through gitenv.Strip, so test git
+// commands reach the temp repo (via cmd.Dir) rather than one an inherited
+// GIT_DIR or GIT_COMMON_DIR points at.
 func cleanGitEnv() []string {
-	var env []string
-	for _, e := range os.Environ() {
-		if strings.HasPrefix(e, "GIT_DIR=") ||
-			strings.HasPrefix(e, "GIT_WORK_TREE=") ||
-			strings.HasPrefix(e, "GIT_INDEX_FILE=") {
-			continue
-		}
-		env = append(env, e)
-	}
-	return env
+	return gitenv.Strip(os.Environ())
 }
 
 // setupTestRepo creates a temporary git repository for testing.

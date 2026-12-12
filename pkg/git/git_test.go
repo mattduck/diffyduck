@@ -12,6 +12,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/mattduck/diffyduck/pkg/gitenv"
 )
 
 func TestMockGit_Show(t *testing.T) {
@@ -1466,7 +1468,7 @@ func runGit(t *testing.T, dir string, args ...string) string {
 	t.Helper()
 	cmd := exec.Command("git", args...)
 	cmd.Dir = dir
-	cmd.Env = cleanGitEnv(os.Environ())
+	cmd.Env = gitenv.Strip(os.Environ())
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("git %v failed: %v\n%s", args, err, out)
@@ -1478,7 +1480,7 @@ func runGitWithEnv(t *testing.T, dir string, env []string, args ...string) strin
 	t.Helper()
 	cmd := exec.Command("git", args...)
 	cmd.Dir = dir
-	cmd.Env = append(cleanGitEnv(os.Environ()), env...)
+	cmd.Env = append(gitenv.Strip(os.Environ()), env...)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("git %v failed: %v\n%s", args, err, out)
@@ -1496,7 +1498,7 @@ func writeFile(t *testing.T, dir, name, content string) {
 
 func TestHasConflicts_CleanRepo(t *testing.T) {
 	dir := t.TempDir()
-	runGit(t, dir, "init")
+	runGit(t, dir, "init", "-b", "master")
 	runGit(t, dir, "config", "user.email", "test@test.com")
 	runGit(t, dir, "config", "user.name", "Test")
 	writeFile(t, dir, "file.txt", "hello\n")
@@ -1509,7 +1511,7 @@ func TestHasConflicts_CleanRepo(t *testing.T) {
 
 func TestHasConflicts_MergeConflict(t *testing.T) {
 	dir := t.TempDir()
-	runGit(t, dir, "init")
+	runGit(t, dir, "init", "-b", "master")
 	runGit(t, dir, "config", "user.email", "test@test.com")
 	runGit(t, dir, "config", "user.name", "Test")
 
@@ -1533,7 +1535,7 @@ func TestHasConflicts_MergeConflict(t *testing.T) {
 	// Attempt merge — should conflict
 	cmd := exec.Command("git", "merge", "feature")
 	cmd.Dir = dir
-	cmd.Env = cleanGitEnv(os.Environ())
+	cmd.Env = gitenv.Strip(os.Environ())
 	_ = cmd.Run() // ignore error (expected: merge conflict)
 
 	g := NewWithDir(dir)
@@ -1542,7 +1544,7 @@ func TestHasConflicts_MergeConflict(t *testing.T) {
 
 func TestHasConflicts_RebaseConflict(t *testing.T) {
 	dir := t.TempDir()
-	runGit(t, dir, "init")
+	runGit(t, dir, "init", "-b", "master")
 	runGit(t, dir, "config", "user.email", "test@test.com")
 	runGit(t, dir, "config", "user.name", "Test")
 
@@ -1566,7 +1568,7 @@ func TestHasConflicts_RebaseConflict(t *testing.T) {
 	// Attempt rebase — should conflict
 	cmd := exec.Command("git", "rebase", "feature")
 	cmd.Dir = dir
-	cmd.Env = cleanGitEnv(os.Environ())
+	cmd.Env = gitenv.Strip(os.Environ())
 	_ = cmd.Run() // ignore error (expected: rebase conflict)
 
 	g := NewWithDir(dir)

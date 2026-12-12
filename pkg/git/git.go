@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/mattduck/diffyduck/pkg/gitenv"
 )
 
 // DefaultContext is the number of context lines to include around changes.
@@ -33,39 +35,24 @@ func NewWithDir(dir string) *RealGit {
 }
 
 // command creates an exec.Cmd for a git invocation, configured for this
-// RealGit's Dir. When Dir is set, the environment is sanitised to remove
-// GIT_DIR, GIT_WORK_TREE, and GIT_INDEX_FILE so that inherited contexts
-// (e.g. pre-commit hooks) cannot redirect commands to a different repo.
+// RealGit's Dir. When Dir is set, gitenv strips the repo-location GIT_*
+// variables so that inherited contexts (e.g. pre-commit hooks) cannot
+// redirect commands to a different repo.
 func (g *RealGit) command(args ...string) *exec.Cmd {
 	cmd := exec.Command("git", args...)
 	if g.Dir != "" {
 		cmd.Dir = g.Dir
-		cmd.Env = cleanGitEnv(os.Environ())
 	}
+	cmd.Env = gitenv.For(g.Dir)
 	return cmd
 }
 
-// commandWithEnv is like command but merges extra env vars on top.
-// Used by CreateSnapshot which needs GIT_INDEX_FILE set.
+// commandWithEnv is like command but adds extra env vars on top of the
+// inherited environment. Used by CreateSnapshot which needs GIT_INDEX_FILE set.
 func (g *RealGit) commandWithEnv(env []string, args ...string) *exec.Cmd {
 	cmd := g.command(args...)
-	cmd.Env = append(cmd.Env, env...)
+	cmd.Env = gitenv.For(g.Dir, env...)
 	return cmd
-}
-
-// cleanGitEnv strips GIT_DIR, GIT_WORK_TREE, and GIT_INDEX_FILE from
-// an environment slice so that commands target the intended repo.
-func cleanGitEnv(environ []string) []string {
-	clean := make([]string, 0, len(environ))
-	for _, e := range environ {
-		if strings.HasPrefix(e, "GIT_DIR=") ||
-			strings.HasPrefix(e, "GIT_WORK_TREE=") ||
-			strings.HasPrefix(e, "GIT_INDEX_FILE=") {
-			continue
-		}
-		clean = append(clean, e)
-	}
-	return clean
 }
 
 // CommitMeta contains metadata about a git commit.
@@ -1577,8 +1564,8 @@ func (g *RealGit) Fetch(ctx context.Context, remote string, refspecs ...string) 
 	cmd := exec.CommandContext(ctx, "git", args...)
 	if g.Dir != "" {
 		cmd.Dir = g.Dir
-		cmd.Env = cleanGitEnv(os.Environ())
 	}
+	cmd.Env = gitenv.For(g.Dir)
 	// git fetch spawns helpers (remote-https, credential helpers) that can
 	// hold the output pipe open after git itself is killed.
 	cmd.WaitDelay = 5 * time.Second

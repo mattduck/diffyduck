@@ -11,20 +11,14 @@ import (
 	"github.com/mattduck/diffyduck/pkg/git"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/mattduck/diffyduck/pkg/gitenv"
 )
 
 // gitEnv strips variables that would redirect git to another repo (e.g.
 // GIT_DIR set by a pre-commit hook) and isolates the tests from user config.
 func gitEnv() []string {
-	var env []string
-	for _, e := range os.Environ() {
-		if strings.HasPrefix(e, "GIT_DIR=") || strings.HasPrefix(e, "GIT_WORK_TREE=") ||
-			strings.HasPrefix(e, "GIT_INDEX_FILE=") {
-			continue
-		}
-		env = append(env, e)
-	}
-	return append(env,
+	return append(gitenv.Strip(os.Environ()),
 		"GIT_AUTHOR_NAME=Test", "GIT_AUTHOR_EMAIL=test@test.com",
 		"GIT_COMMITTER_NAME=Test", "GIT_COMMITTER_EMAIL=test@test.com",
 		"GIT_CONFIG_NOSYSTEM=1")
