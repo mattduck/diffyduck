@@ -133,6 +133,10 @@ type SnapshotCreatedMsg struct {
 	Subject string // commit message (for display)
 	Date    string // formatted date (for display)
 	Err     error  // error if snapshot creation failed
+	// Branch and BaseSHA key the chain the snapshot was taken for. A result
+	// for another key (R moved to a new branch or base) is dropped.
+	Branch  string
+	BaseSHA string
 }
 
 // SnapshotDiffReadyMsg is sent when a snapshot diff has been computed.
@@ -141,6 +145,9 @@ type SnapshotDiffReadyMsg struct {
 	SnapshotSHA string               // full SHA of the new snapshot (for storing in snapshots list)
 	PrevRef     string               // the snapshot ref's value when the snapshot was taken
 	Err         error                // error if diff failed
+	Branch      string               // the chain's branch, as SnapshotCreatedMsg
+	BaseSHA     string               // the chain's base, as SnapshotCreatedMsg
+	Gen         uint64               // view generation when S was pressed
 }
 
 // SnapshotCreatedSilentMsg is sent when a snapshot was taken silently (not in snapshot view).
@@ -156,4 +163,6 @@ type SnapshotCreatedSilentMsg struct {
 type SnapshotHistoryReadyMsg struct {
 	Commits []sidebyside.CommitSet // full snapshot timeline
 	Err     error
+	Warning error  // the timeline is shown, but its working-tree entry couldn't be built
+	Gen     uint64 // view generation when the build was asked for; a later R or swap drops it
 }

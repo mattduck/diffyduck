@@ -11,7 +11,6 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/mattduck/diffyduck/pkg/config"
 	"github.com/mattduck/diffyduck/pkg/content"
-	"github.com/mattduck/diffyduck/pkg/diff"
 	"github.com/mattduck/diffyduck/pkg/git"
 	"github.com/mattduck/diffyduck/pkg/highlight"
 	"github.com/mattduck/diffyduck/pkg/inlinediff"
@@ -449,8 +448,12 @@ type Model struct {
 	logPathspec        []string // pathspec portion only (for filtering git show)
 
 	// Reload state
-	reloadFn  func() ([]sidebyside.CommitSet, []Option, error) // closure to re-fetch data
-	reloadGen uint64                                           // incremented on each reload, used to discard stale async messages
+	reloadFn func() ([]sidebyside.CommitSet, []Option, error) // closure to re-fetch data
+	// reloadGen is the view generation: bumped by R and by a view swap
+	// (resetViewState), which renumber every file. Each async result indexed
+	// by file, or meant for one view, carries the generation it was asked
+	// for in and is dropped when it no longer matches.
+	reloadGen uint64
 
 	// Snapshot state (diff mode only)
 	autoSnapshots bool     // true when snapshot-taking is enabled
@@ -460,6 +463,9 @@ type Model struct {
 	allMode       bool     // true if --all flag was used (include untracked files in snapshots)
 	baseSHA       string   // SHA of the base ref we're diffing against (for keying snapshot refs)
 	branch        string   // current branch name (for scoping snapshot refs)
+	// snapshotPathspec limits the snapshot timeline and S's diffs to the
+	// CLI's paths ("--" first), as the normal diff is.
+	snapshotPathspec []string
 
 	// Cached view state for S-key toggle between normal and snapshot views
 	normalViewCommits   []sidebyside.CommitSet // base→WT commit(s)
@@ -745,7 +751,16 @@ func WithBaseSHA(sha string) Option {
 	}
 }
 
-// WithBranch sets the current branch name for scoping snapshot refs.
+// WithSnapshotPathspec limits the snapshot diffs (the in-app timeline and S)
+// to the CLI's pathspec, given with its leading "--".
+func WithSnapshotPathspec(pathspec []string) Option {
+	return func(m *Model) {
+		m.snapshotPathspec = pathspec
+	}
+}
+
+// WithBranch sets the current branch name for scoping snapshot refs. Reload
+// (R) passes it again: a changed branch or base starts that key's chain.
 func WithBranch(branch string) Option {
 	return func(m *Model) {
 		m.branch = branch
@@ -753,7 +768,9 @@ func WithBranch(branch string) Option {
 }
 
 // WithCommentBranch overrides the branch used for comment filtering.
-// This is set by the -b/--branch CLI flag to view comments from another branch.
+// This is set by the -b/--branch CLI flag to view comments from another branch,
+// and for a PR's branch. R clears the branch before applying the reload's
+// options, so a reload that should keep it passes it again.
 func WithCommentBranch(branch string) Option {
 	return func(m *Model) {
 		m.currentBranch = branch
@@ -1106,9 +1123,11 @@ func (m Model) createSnapshot() tea.Cmd {
 	dateStr := time.Now().Format("Jan 2 15:04")
 	message := fmt.Sprintf("dfd: %s @ %s", baseShort, dateStr)
 
+	branch := m.branch
 	return func() tea.Msg {
 		sha, err := gitClient.CreateSnapshot(parentSHA, message)
-		return SnapshotCreatedMsg{SHA: sha, PrevRef: prevRef, Subject: message, Date: dateStr, Err: err}
+		return SnapshotCreatedMsg{SHA: sha, PrevRef: prevRef, Subject: message, Date: dateStr, Err: err,
+			Branch: branch, BaseSHA: baseSHA}
 	}
 }
 
@@ -2790,27 +2809,59 @@ func (m *Model) rebuildFilesFromCommits() {
 	}
 }
 
-// swapToView replaces the current view with the given commits.
-// Clears all file-indexed caches and resets window state.
-func (m *Model) swapToView(commits []sidebyside.CommitSet) tea.Cmd {
-	m.commits = commits
-	m.rebuildFilesFromCommits()
+// resetViewState clears everything derived from the current file list, for
+// a change that renumbers every file (R, a view swap). It bumps the view
+// generation so async results asked for under the old numbering are dropped,
+// clears the file-indexed caches, the loading state (a dropped load would
+// never clear its spinner) and the matched comment threads (keyed by file
+// index; the caller rematches them), and resets each window's per-file state,
+// including an open comment or visual selection, whose key is a file index.
+func (m *Model) resetViewState() {
+	m.reloadGen++
 
-	// Clear file-indexed maps (indices have changed completely)
 	m.highlightSpans = make(map[int]*FileHighlight)
 	m.structureMaps = make(map[int]*FileStructure)
 	m.inlineDiffCache = make(map[inlineDiffKey]inlineDiffResult)
+	m.moveDetectResults = make(map[int]*movedetect.Result)
 
-	// Reset all windows
+	m.loadingFiles = make(map[int]time.Time)
+	m.startupQueue = nil
+	m.startupInFlight = 0
+
+	m.comments = make(map[commentKey][]*ticketdb.Comment)
+	m.loadedCommentIDs = make(map[string]bool)
+
 	for _, w := range m.windows {
-		w.scroll = 0
-		w.hscroll = 0
 		w.narrow = NarrowScope{}
+		w.hscroll = 0
 		w.fileFoldLevels = make(map[int]sidebyside.FoldLevel)
 		w.commitFoldLevels = make(map[int]sidebyside.CommitFoldLevel)
 		w.commitInfoExpanded = make(map[int]bool)
 		w.rowsCacheValid = false
 		w.cachedRows = nil
+		w.searchMatchIdx = 0
+		w.searchMatchSide = 0
+		w.commentMode = false
+		w.commentInput = ""
+		w.commentCursor = 0
+		w.commentScroll = 0
+		w.commentKey = commentKey{}
+		w.commentEditID = ""
+		w.visualSelection = VisualSelection{}
+	}
+}
+
+// swapToView replaces the current view with the given commits (the toggle
+// between the normal and snapshot views). Everything keyed by file index is
+// reset (resetViewState), comments are matched again for the new files, and
+// content loads start for the new view.
+func (m *Model) swapToView(commits []sidebyside.CommitSet) tea.Cmd {
+	m.resetViewState()
+	m.commits = commits
+	m.rebuildFilesFromCommits()
+
+	for _, w := range m.windows {
+		w.scroll = 0
 	}
 
 	// Re-apply auto-fold logic (same as initial WindowSizeMsg handler)
@@ -2832,9 +2883,6 @@ func (m *Model) swapToView(commits []sidebyside.CommitSet) tea.Cmd {
 		m.matchCommentsForFiles(0, len(m.files))
 	}
 
-	// Reset startup queue and trigger async content loading for the new view
-	m.startupQueue = nil
-	m.startupInFlight = 0
 	return m.queueFilesForAllCommits()
 }
 
@@ -3144,48 +3192,41 @@ func (m *Model) handleHardReset() tea.Cmd {
 		return m.clearStatusAfter(now)
 	}
 
-	// 3. Increment generation counter (stale async messages will be discarded)
-	m.reloadGen++
+	// 3. Reset everything derived from the old file list, and bump the
+	// generation so stale async results are dropped.
+	m.resetViewState()
 
-	// 4. If in snapshot view, switch back to normal
-	if m.showSnapshots {
-		m.showSnapshots = false
-		m.snapshotViewCommits = nil
-	}
+	// 4. Both cached views came from the old data: the next toggle builds
+	// the snapshot timeline again rather than restoring a stale comparison.
+	m.showSnapshots = false
+	m.snapshotViewCommits = nil
+	m.normalViewCommits = nil
 
 	// 5. Replace data
 	m.commits = commits
 	m.rebuildFilesFromCommits()
 
-	// 6. Clear caches
-	m.highlightSpans = make(map[int]*FileHighlight)
-	m.structureMaps = make(map[int]*FileStructure)
-	m.inlineDiffCache = make(map[inlineDiffKey]inlineDiffResult)
-	m.moveDetectResults = make(map[int]*movedetect.Result)
-
-	// 7. Apply reload options (new fetcher, pagination, etc.)
+	// 6. Apply reload options (new fetcher, pagination, the checkout's
+	// branch and base, etc.). State that came from the checkout is cleared
+	// first so the reload derives it again: the comment branch filter (an
+	// option re-pins it for -b or a PR), and the snapshot chain, which
+	// belongs to the branch and base it was taken on.
+	oldBranch, oldBase := m.branch, m.baseSHA
+	oldSnapshots, oldSnapshotCount := m.snapshots, m.snapshotCount
+	m.snapshots, m.snapshotCount = nil, 0
+	m.currentBranch = ""
 	for _, opt := range opts {
 		opt(m)
 	}
-
-	// 8. Reset window state
-	for _, w := range m.windows {
-		w.narrow = NarrowScope{}
-		w.hscroll = 0
-		w.fileFoldLevels = make(map[int]sidebyside.FoldLevel)
-		w.commitFoldLevels = make(map[int]sidebyside.CommitFoldLevel)
-		w.commitInfoExpanded = make(map[int]bool)
-		w.rowsCacheValid = false
-		w.cachedRows = nil
-		w.searchMatchIdx = 0
-		w.searchMatchSide = 0
-		w.commentMode = false
-		w.commentInput = ""
-		w.commentCursor = 0
-		w.commentScroll = 0
-		w.commentKey = commentKey{}
-		w.visualSelection = VisualSelection{}
+	var snapshotCmd tea.Cmd
+	if m.branch == oldBranch && m.baseSHA == oldBase {
+		m.snapshots, m.snapshotCount = oldSnapshots, oldSnapshotCount
+	} else if m.autoSnapshots && m.git != nil {
+		// A new branch or base: its chain (WithPersistedSnapshots) carries
+		// on from a snapshot of the working tree, as at startup.
+		snapshotCmd = m.createSnapshot()
 	}
+
 	m.loadingMoreCommits = false
 	m.totalCommitCount = 0
 
@@ -3195,7 +3236,7 @@ func (m *Model) handleHardReset() tea.Cmd {
 	// 10. Recalculate layout
 	m.calculateTotalLines()
 
-	// 11. Reload comments
+	// 11. Reload comments (re-reads the index and the comment branch)
 	m.reloadComments()
 	if m.commentIndex != nil {
 		m.matchCommentsForFiles(0, len(m.files))
@@ -3209,8 +3250,6 @@ func (m *Model) handleHardReset() tea.Cmd {
 
 	// 13. Load visible files synchronously so the first render shows final state
 	// (no flash of unhighlighted text or incrementally changing line counts).
-	m.startupQueue = nil
-	m.startupInFlight = 0
 	for i := range m.files {
 		commitIdx := m.commitForFile(i)
 		if commitIdx >= 0 && m.commitFoldLevel(commitIdx) == sidebyside.CommitFolded {
@@ -3250,14 +3289,32 @@ func (m *Model) handleHardReset() tea.Cmd {
 		m.statusMessageTime = now
 	}
 
-	return tea.Batch(append([]tea.Cmd{cmd, m.clearStatusAfter(now)}, statsCmds...)...)
+	return tea.Batch(append([]tea.Cmd{cmd, m.clearStatusAfter(now), snapshotCmd}, statsCmds...)...)
 }
 
-// handleSnapshotToggle handles the S key to toggle between normal and snapshot view.
-// When toggling ON: builds the snapshot timeline (lastSnapshot→WT + historical diffs)
-// via an async command, replicating the old continueMode behavior. When toggling OFF:
-// caches the snapshot view and restores the normal base→WT view.
+// handleSnapshotToggle handles the s key to toggle between normal and snapshot view.
+// When toggling ON: restores the cached timeline, or builds it via an async
+// command (SnapshotHistoryReadyMsg swaps it in). When toggling OFF: caches the
+// snapshot view, if it was showing, and restores the normal base→WT view.
+// Toggling off works even when snapshots have been turned off since (a
+// failed snapshot), so the view can't get stuck.
 func (m *Model) handleSnapshotToggle() tea.Cmd {
+	if m.showSnapshots {
+		m.showSnapshots = false
+		m.logf("handleSnapshotToggle: off (snapshot view shown=%v)", m.snapshotViewCommits != nil)
+		// Cache the snapshot view with any S additions. If it was still
+		// being built, the normal view is showing and nothing is cached;
+		// the swap below drops the pending build's result.
+		if m.snapshotViewCommits != nil {
+			m.snapshotViewCommits = make([]sidebyside.CommitSet, len(m.commits))
+			copy(m.snapshotViewCommits, m.commits)
+		}
+		if m.normalViewCommits != nil {
+			return m.swapToView(m.normalViewCommits)
+		}
+		return nil
+	}
+
 	if !m.autoSnapshots {
 		now := time.Now()
 		m.statusMessage = "Snapshots not enabled"
@@ -3265,46 +3322,46 @@ func (m *Model) handleSnapshotToggle() tea.Cmd {
 		return m.clearStatusAfter(now)
 	}
 
-	m.showSnapshots = !m.showSnapshots
-	m.logf("handleSnapshotToggle: showSnapshots=%v git=%v baseSHA=%q branch=%q snapshots=%d snapshotViewCommits=%v",
-		m.showSnapshots, m.git != nil, m.baseSHA, m.branch, len(m.snapshots), m.snapshotViewCommits != nil)
+	m.showSnapshots = true
+	m.logf("handleSnapshotToggle: on git=%v baseSHA=%q branch=%q snapshots=%d snapshotViewCommits=%v",
+		m.git != nil, m.baseSHA, m.branch, len(m.snapshots), m.snapshotViewCommits != nil)
 
-	if m.showSnapshots {
-		// Switching TO snapshot view — cache current normal view
-		m.normalViewCommits = make([]sidebyside.CommitSet, len(m.commits))
-		copy(m.normalViewCommits, m.commits)
+	// Cache the normal view to restore on the way back.
+	m.normalViewCommits = make([]sidebyside.CommitSet, len(m.commits))
+	copy(m.normalViewCommits, m.commits)
 
-		if m.snapshotViewCommits != nil {
-			m.logf("handleSnapshotToggle: restoring cached snapshot view (%d commits)", len(m.snapshotViewCommits))
-			return m.swapToView(m.snapshotViewCommits)
-		}
-
-		// No snapshots taken yet — view will stay blank until SnapshotCreatedMsg
-		// arrives and triggers buildSnapshotHistoryCmd.
-		if len(m.snapshots) == 0 {
-			m.logf("handleSnapshotToggle: no snapshots yet, waiting for initial snapshot")
-			return nil
-		}
-
-		// No cached snapshot view — build the timeline asynchronously.
-		// SnapshotHistoryReadyMsg handler will swap the view when ready.
-		cmd := m.buildSnapshotHistoryCmd()
-		m.logf("handleSnapshotToggle: buildSnapshotHistoryCmd returned cmd=%v", cmd != nil)
-		return cmd
+	if m.snapshotViewCommits != nil {
+		return m.swapToView(m.snapshotViewCommits)
 	}
 
-	// Switching TO normal view — cache current commits (may include R-key snapshots)
-	m.snapshotViewCommits = make([]sidebyside.CommitSet, len(m.commits))
-	copy(m.snapshotViewCommits, m.commits)
+	// No snapshots taken yet — view will stay blank until SnapshotCreatedMsg
+	// arrives and triggers buildSnapshotHistoryCmd.
+	if len(m.snapshots) == 0 {
+		m.logf("handleSnapshotToggle: no snapshots yet, waiting for initial snapshot")
+		return nil
+	}
 
-	if m.normalViewCommits != nil {
-		m.logf("handleSnapshotToggle: restoring normal view (%d commits)", len(m.normalViewCommits))
+	// No cached snapshot view — build the timeline asynchronously.
+	return m.buildSnapshotHistoryCmd()
+}
+
+// leaveSnapshotView returns to the normal view when the snapshot view can't
+// be shown (its build failed or came back empty, or the first snapshot
+// failed), so --snapshots never leaves a blank screen.
+func (m *Model) leaveSnapshotView() tea.Cmd {
+	shown := m.showSnapshots && m.snapshotViewCommits != nil
+	m.showSnapshots = false
+	m.snapshotViewCommits = nil
+	if shown && m.normalViewCommits != nil {
 		return m.swapToView(m.normalViewCommits)
 	}
 	return nil
 }
 
-// buildSnapshotHistoryCmd returns an async command that computes snapshot history.
+// buildSnapshotHistoryCmd returns an async command that builds the snapshot
+// timeline (BuildSnapshotHistory) for the current branch and base, limited to
+// the CLI's pathspec. The result carries the generation it was asked for in,
+// so a result that lands after R or a view swap is dropped.
 func (m *Model) buildSnapshotHistoryCmd() tea.Cmd {
 	gitClient := m.git
 	if gitClient == nil {
@@ -3315,8 +3372,9 @@ func (m *Model) buildSnapshotHistoryCmd() tea.Cmd {
 	baseSHA := m.baseSHA
 	branch := m.branch
 	allMode := m.allMode
-	snapshots := make([]string, len(m.snapshots))
-	copy(snapshots, m.snapshots)
+	pathspec := append([]string(nil), m.snapshotPathspec...)
+	snapshots := append([]string(nil), m.snapshots...)
+	gen := m.reloadGen
 	debugLog := m.debugLog // capture for closure
 
 	logf := func(format string, args ...interface{}) {
@@ -3330,191 +3388,23 @@ func (m *Model) buildSnapshotHistoryCmd() tea.Cmd {
 		infos, err := gitClient.ListSnapshotRefs(branch, baseSHA)
 		if err != nil {
 			logf("buildSnapshotHistoryCmd: ListSnapshotRefs error: %v", err)
-			return SnapshotHistoryReadyMsg{Err: err}
+			return SnapshotHistoryReadyMsg{Err: err, Gen: gen}
 		}
-		logf("buildSnapshotHistoryCmd: ListSnapshotRefs returned %d infos", len(infos))
 		// Fall back to in-memory snapshots if git refs not found
 		// (handles race with initial snapshot or ref persistence failure)
 		if len(infos) == 0 {
 			if len(snapshots) == 0 {
-				logf("buildSnapshotHistoryCmd: no refs and no in-memory snapshots, returning empty")
-				return SnapshotHistoryReadyMsg{}
+				return SnapshotHistoryReadyMsg{Gen: gen}
 			}
-			logf("buildSnapshotHistoryCmd: falling back to %d in-memory snapshots", len(snapshots))
 			infos = make([]git.SnapshotInfo, len(snapshots))
 			for i, sha := range snapshots {
 				infos[i] = git.SnapshotInfo{SHA: sha}
 			}
 		}
-
-		persistedSHAs := make([]string, len(infos))
-		for i, info := range infos {
-			persistedSHAs[i] = info.SHA
-		}
-
-		// When not in allMode, build a set of currently-untracked files
-		// so we can filter them out of snapshot diffs (snapshots always
-		// include all files via git add -A).
-		var untrackedSet map[string]bool
-		if !allMode {
-			untrackedFiles, err := gitClient.ListUntrackedFiles()
-			if err == nil && len(untrackedFiles) > 0 {
-				untrackedSet = make(map[string]bool, len(untrackedFiles))
-				for _, f := range untrackedFiles {
-					untrackedSet[f] = true
-				}
-				logf("buildSnapshotHistoryCmd: filtering %d untracked files (allMode=false)", len(untrackedSet))
-			}
-		}
-
-		var commits []sidebyside.CommitSet
-
-		// Build lastSnapshot→WT diff by creating a temporary snapshot of
-		// the current working tree and diffing tree-to-tree. This avoids
-		// the bug where git diff <commit> treats untracked files (which
-		// are included in snapshots) as deleted.
-		lastSnapshot := persistedSHAs[len(persistedSHAs)-1]
-		logf("buildSnapshotHistoryCmd: creating temp snapshot for WT diff")
-		tempSnapshot, err := gitClient.CreateSnapshot(lastSnapshot, "dfd: temp WT snapshot")
-		if err != nil {
-			logf("buildSnapshotHistoryCmd: temp snapshot error: %v", err)
-		} else {
-			logf("buildSnapshotHistoryCmd: diffing lastSnapshot=%q → tempSnapshot=%q",
-				lastSnapshot[:min(len(lastSnapshot), 7)], tempSnapshot[:min(len(tempSnapshot), 7)])
-			wtDiff, err := gitClient.DiffSnapshots(lastSnapshot, tempSnapshot)
-			logf("buildSnapshotHistoryCmd: WT diff err=%v len=%d", err, len(wtDiff))
-			if err == nil && wtDiff != "" {
-				if wtParsed, err := diff.Parse(wtDiff); err == nil && len(wtParsed.Files) > 0 {
-					wtFiles, _ := sidebyside.TransformDiff(wtParsed)
-					wtFiles = FilterUntrackedFiles(wtFiles, untrackedSet)
-					if len(wtFiles) > 0 {
-						wtCommit := sidebyside.CommitSet{
-							Info:           sidebyside.CommitInfo{Subject: "Working tree changes"},
-							Files:          wtFiles,
-							FoldLevel:      sidebyside.CommitFileHeaders,
-							FilesLoaded:    true,
-							StatsLoaded:    true,
-							IsSnapshot:     true,
-							SnapshotOldRef: lastSnapshot,
-							SnapshotNewRef: tempSnapshot,
-						}
-						for _, f := range wtFiles {
-							for _, lp := range f.Pairs {
-								if lp.New.Type == sidebyside.Added {
-									wtCommit.TotalAdded++
-								}
-								if lp.Old.Type == sidebyside.Removed {
-									wtCommit.TotalRemoved++
-								}
-							}
-						}
-						commits = append(commits, wtCommit)
-					}
-				}
-			}
-		}
-
-		// Build S(n-1)→S(n) diffs (newest first)
-		for i := len(infos) - 1; i >= 1; i-- {
-			oldRef := infos[i-1].SHA
-			newRef := infos[i].SHA
-			histDiff, err := gitClient.DiffSnapshots(oldRef, newRef)
-			if err != nil || histDiff == "" {
-				continue
-			}
-			histParsed, err := diff.Parse(histDiff)
-			if err != nil {
-				continue
-			}
-			info := infos[i]
-			snapshotShort := info.SHA
-			if len(snapshotShort) > 7 {
-				snapshotShort = snapshotShort[:7]
-			}
-			histFiles, _ := sidebyside.TransformDiff(histParsed)
-			histFiles = FilterUntrackedFiles(histFiles, untrackedSet)
-			histCommit := sidebyside.CommitSet{
-				Info: sidebyside.CommitInfo{
-					SHA: snapshotShort, Date: info.Date, Subject: info.Subject,
-				},
-				Files: histFiles, FoldLevel: sidebyside.CommitFolded,
-				FilesLoaded: true, StatsLoaded: true, IsSnapshot: true,
-				SnapshotOldRef: oldRef, SnapshotNewRef: newRef,
-			}
-			for _, f := range histFiles {
-				for _, lp := range f.Pairs {
-					if lp.New.Type == sidebyside.Added {
-						histCommit.TotalAdded++
-					}
-					if lp.Old.Type == sidebyside.Removed {
-						histCommit.TotalRemoved++
-					}
-				}
-			}
-			commits = append(commits, histCommit)
-		}
-
-		// Build base→S0 diff
-		firstInfo := infos[0]
-		histDiff, err := gitClient.DiffSnapshots(baseSHA, firstInfo.SHA)
-		if err == nil && histDiff != "" {
-			histParsed, err := diff.Parse(histDiff)
-			if err == nil {
-				snapshotShort := firstInfo.SHA
-				if len(snapshotShort) > 7 {
-					snapshotShort = snapshotShort[:7]
-				}
-				histFiles, _ := sidebyside.TransformDiff(histParsed)
-				histFiles = FilterUntrackedFiles(histFiles, untrackedSet)
-				histCommit := sidebyside.CommitSet{
-					Info: sidebyside.CommitInfo{
-						SHA: snapshotShort, Date: firstInfo.Date, Subject: firstInfo.Subject,
-					},
-					Files: histFiles, FoldLevel: sidebyside.CommitFolded,
-					FilesLoaded: true, StatsLoaded: true, IsSnapshot: true,
-					SnapshotOldRef: baseSHA, SnapshotNewRef: firstInfo.SHA,
-				}
-				for _, f := range histFiles {
-					for _, lp := range f.Pairs {
-						if lp.New.Type == sidebyside.Added {
-							histCommit.TotalAdded++
-						}
-						if lp.Old.Type == sidebyside.Removed {
-							histCommit.TotalRemoved++
-						}
-					}
-				}
-				commits = append(commits, histCommit)
-			}
-		}
-
-		logf("buildSnapshotHistoryCmd: returning %d commits", len(commits))
-		for i, c := range commits {
-			logf("  commit[%d]: subject=%q files=%d isSnapshot=%v", i, c.Info.Subject, len(c.Files), c.IsSnapshot)
-		}
-		return SnapshotHistoryReadyMsg{Commits: commits}
+		commits, warn := BuildSnapshotHistory(gitClient, infos, baseSHA, pathspec, allMode)
+		logf("buildSnapshotHistoryCmd: returning %d commits (warning: %v)", len(commits), warn)
+		return SnapshotHistoryReadyMsg{Commits: commits, Warning: warn, Gen: gen}
 	}
-}
-
-// FilterUntrackedFiles removes files from the list whose paths match
-// currently-untracked files. Returns the original slice unchanged if
-// untrackedSet is nil (allMode=true). Startup's snapshot history uses it too,
-// so both build the timeline the same way.
-func FilterUntrackedFiles(files []sidebyside.FilePair, untrackedSet map[string]bool) []sidebyside.FilePair {
-	if len(untrackedSet) == 0 {
-		return files
-	}
-	filtered := make([]sidebyside.FilePair, 0, len(files))
-	for _, f := range files {
-		path := stripPathPrefix(f.NewPath)
-		if path == "/dev/null" {
-			path = stripPathPrefix(f.OldPath)
-		}
-		if !untrackedSet[path] {
-			filtered = append(filtered, f)
-		}
-	}
-	return filtered
 }
 
 // shiftFileIndexMapsFrom shifts file-indexed map keys >= fromIdx by delta.

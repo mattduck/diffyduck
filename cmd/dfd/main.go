@@ -1057,20 +1057,7 @@ func run() error {
 	pathspec := buildPathspec(args.paths, args.excludes)
 
 	// Determine base ref and branch for the diff (used for snapshot keying)
-	var baseSHA, branch string
-	if args.cmd == "diff" && !args.unstaged {
-		baseRef := args.ref1
-		if baseRef == "" {
-			baseRef = "HEAD"
-		}
-		sha, err := g.Show("--format=%H", "-s", baseRef)
-		if err == nil {
-			baseSHA = strings.TrimSpace(sha)
-		}
-		if b, err := g.CurrentBranch(); err == nil {
-			branch = b
-		}
-	}
+	baseSHA, branch := snapshotKey(g, args)
 
 	// Determine if snapshots should be taken (auto_snapshots).
 	// --no-snapshots disables taking; auto_snapshots config can also disable.
@@ -1092,6 +1079,9 @@ func run() error {
 		showSnapshots = true
 	}
 	showSnapshots = showSnapshots && autoSnapshots
+	// Whether this invocation takes snapshots at all; reading the chain can
+	// still turn them off, at startup or for a new branch on reload.
+	snapshotsEligible := autoSnapshots
 
 	// Load persisted snapshot SHAs (needed for the SHA chain regardless of view)
 	var snapshotInfos []git.SnapshotInfo
@@ -1127,7 +1117,11 @@ func run() error {
 	// Build snapshot view commits (only when showing snapshot view at startup)
 	var snapshotViewCommits []sidebyside.CommitSet
 	if showSnapshots && len(snapshotInfos) > 0 {
-		snapshotViewCommits = buildSnapshotHistory(g, snapshotInfos, baseSHA, persistedSnapshots, pathspec, args.allMode)
+		var historyErr error
+		snapshotViewCommits, historyErr = tui.BuildSnapshotHistory(g, snapshotInfos, baseSHA, pathspec, args.allMode)
+		if historyErr != nil && snapshotWarning == "" {
+			snapshotWarning = historyErr.Error()
+		}
 	}
 
 	if len(commits) == 0 && len(snapshotViewCommits) == 0 {
@@ -1202,13 +1196,18 @@ func run() error {
 	if branch != "" {
 		opts = append(opts, tui.WithBranch(branch))
 	}
+	if len(pathspec) > 0 {
+		opts = append(opts, tui.WithSnapshotPathspec(pathspec))
+	}
 	if args.filterBranch != "" {
 		opts = append(opts, tui.WithCommentBranch(args.filterBranch))
 	}
 	opts = append(opts, prs.options(args.filterBranch)...)
 	opts = append(opts, prs.checkOptions()...)
 
-	// Build reload closure for hard reset (R key)
+	// Build reload closure for hard reset (R key). It derives again what
+	// came from the checkout: the branch and base that key the snapshot
+	// chain (a new key reads that key's chain), and the comment branch.
 	reloadFn := func() ([]sidebyside.CommitSet, []tui.Option, error) {
 		// Refetch any PR first: an open PR may have moved.
 		rArgs, prErr := prs.reload(argsAsWritten)
@@ -1230,6 +1229,15 @@ func run() error {
 		reloadOpts := []tui.Option{tui.WithFetcher(newFetcher)}
 		if reloadConflicts {
 			reloadOpts = append(reloadOpts, tui.WithConflicts())
+		}
+		rBase, rBranch := snapshotKey(g, rArgs)
+		reloadOpts = append(reloadOpts, tui.WithBaseSHA(rBase), tui.WithBranch(rBranch))
+		if rBase != baseSHA || rBranch != branch {
+			reloadOpts = append(reloadOpts, snapshotChainOptions(g, snapshotsEligible, rBranch, rBase)...)
+			baseSHA, branch = rBase, rBranch
+		}
+		if args.filterBranch != "" {
+			reloadOpts = append(reloadOpts, tui.WithCommentBranch(args.filterBranch))
 		}
 		reloadOpts = append(reloadOpts, prs.options(args.filterBranch)...)
 		return newCommits, reloadOpts, nil
@@ -1737,6 +1745,9 @@ func runLogMode(cfg config.Config, args parsedArgs, prs *prSession) error {
 		reloadOpts := []tui.Option{
 			tui.WithPagination(len(newCommitSets), initialBatch),
 		}
+		if args.filterBranch != "" {
+			reloadOpts = append(reloadOpts, tui.WithCommentBranch(args.filterBranch))
+		}
 		reloadOpts = append(reloadOpts, prOpts...)
 		return newCommitSets, reloadOpts, nil
 	}
@@ -1801,162 +1812,47 @@ func fetchLogSkeletons(g *git.RealGit, logArgs []string, initialBatch int) ([]si
 	return commitSets, nil
 }
 
-// buildSnapshotHistory builds the snapshot timeline CommitSets from persisted snapshot history.
-// Returns commits in display order: [lastSnapshot→WT, S(n-1)→S(n), ..., S0→S1, base→S0].
-// It compares the way the in-app build (tui's buildSnapshotHistoryCmd) does:
-// the working tree is snapshotted to a temporary commit and diffed tree to
-// tree, since a snapshot holds untracked files that `git diff <snapshot>`
-// would show as deleted; and outside --all, currently-untracked files are
-// left out of every diff.
-func buildSnapshotHistory(g git.Git, snapshotInfos []git.SnapshotInfo, baseSHA string, persistedSnapshots []string, pathspec []string, allMode bool) []sidebyside.CommitSet {
-	var commits []sidebyside.CommitSet
-
-	var untrackedSet map[string]bool
-	if !allMode {
-		if untracked, err := g.ListUntrackedFiles(); err == nil && len(untracked) > 0 {
-			untrackedSet = make(map[string]bool, len(untracked))
-			for _, f := range untracked {
-				untrackedSet[f] = true
-			}
-		}
+// snapshotKey returns the base SHA and branch that key the snapshot chain
+// for a diff: the base ref (HEAD when none) as checked out now. Both are ""
+// for a diff that doesn't take snapshots against a base.
+func snapshotKey(g git.Git, args parsedArgs) (baseSHA, branch string) {
+	if args.cmd != "diff" || args.unstaged {
+		return "", ""
 	}
-
-	// Build lastSnapshot→WT diff as the top commit
-	if len(persistedSnapshots) > 0 {
-		lastSnapshot := persistedSnapshots[len(persistedSnapshots)-1]
-		tempSnapshot, err := g.CreateSnapshot(lastSnapshot, "dfd: temp WT snapshot")
-		var wtDiffOutput string
-		if err == nil {
-			wtDiffOutput, err = g.DiffSnapshots(lastSnapshot, tempSnapshot, pathspec...)
-		}
-		if err == nil && wtDiffOutput != "" {
-			if wtParsed, err := diff.Parse(wtDiffOutput); err == nil && len(wtParsed.Files) > 0 {
-				wtFiles, _ := sidebyside.TransformDiff(wtParsed)
-				wtFiles = tui.FilterUntrackedFiles(wtFiles, untrackedSet)
-				if len(wtFiles) > 0 {
-					wtCommit := sidebyside.CommitSet{
-						Info: sidebyside.CommitInfo{
-							Subject: "Working tree changes",
-						},
-						Files:          wtFiles,
-						FoldLevel:      sidebyside.CommitFileHeaders,
-						FilesLoaded:    true,
-						StatsLoaded:    true,
-						IsSnapshot:     true,
-						SnapshotOldRef: lastSnapshot,
-						SnapshotNewRef: tempSnapshot,
-					}
-					for _, f := range wtFiles {
-						added, removed := countFilePairStats(f)
-						wtCommit.TotalAdded += added
-						wtCommit.TotalRemoved += removed
-					}
-					commits = append(commits, wtCommit)
-				}
-			}
-		}
+	baseRef := args.ref1
+	if baseRef == "" {
+		baseRef = "HEAD"
 	}
-
-	// Build S(n-1)→S(n) diffs (newest first)
-	for i := len(snapshotInfos) - 1; i >= 1; i-- {
-		oldRef := snapshotInfos[i-1].SHA
-		newRef := snapshotInfos[i].SHA
-
-		histDiff, err := g.DiffSnapshots(oldRef, newRef, pathspec...)
-		if err != nil || histDiff == "" {
-			continue
-		}
-
-		histParsed, err := diff.Parse(histDiff)
-		if err != nil {
-			continue
-		}
-
-		info := snapshotInfos[i]
-		snapshotShort := info.SHA
-		if len(snapshotShort) > 7 {
-			snapshotShort = snapshotShort[:7]
-		}
-
-		histFiles, _ := sidebyside.TransformDiff(histParsed)
-		histFiles = tui.FilterUntrackedFiles(histFiles, untrackedSet)
-		if len(histFiles) == 0 {
-			continue
-		}
-		histCommit := sidebyside.CommitSet{
-			Info: sidebyside.CommitInfo{
-				SHA:     snapshotShort,
-				Date:    info.Date,
-				Subject: info.Subject,
-			},
-			Files:          histFiles,
-			FoldLevel:      sidebyside.CommitFolded,
-			FilesLoaded:    true,
-			StatsLoaded:    true,
-			IsSnapshot:     true,
-			SnapshotOldRef: oldRef,
-			SnapshotNewRef: newRef,
-		}
-		for _, f := range histFiles {
-			added, removed := countFilePairStats(f)
-			histCommit.TotalAdded += added
-			histCommit.TotalRemoved += removed
-		}
-		commits = append(commits, histCommit)
+	if sha, err := g.Show("--format=%H", "-s", baseRef); err == nil {
+		baseSHA = strings.TrimSpace(sha)
 	}
-
-	// Initial diff: base→S0
-	if len(snapshotInfos) > 0 {
-		firstInfo := snapshotInfos[0]
-		histDiff, err := g.DiffSnapshots(baseSHA, firstInfo.SHA, pathspec...)
-		if err == nil && histDiff != "" {
-			histParsed, err := diff.Parse(histDiff)
-			if err == nil {
-				snapshotShort := firstInfo.SHA
-				if len(snapshotShort) > 7 {
-					snapshotShort = snapshotShort[:7]
-				}
-
-				histFiles, _ := sidebyside.TransformDiff(histParsed)
-				histFiles = tui.FilterUntrackedFiles(histFiles, untrackedSet)
-				histCommit := sidebyside.CommitSet{
-					Info: sidebyside.CommitInfo{
-						SHA:     snapshotShort,
-						Date:    firstInfo.Date,
-						Subject: firstInfo.Subject,
-					},
-					Files:          histFiles,
-					FoldLevel:      sidebyside.CommitFolded,
-					FilesLoaded:    true,
-					StatsLoaded:    true,
-					IsSnapshot:     true,
-					SnapshotOldRef: baseSHA,
-					SnapshotNewRef: firstInfo.SHA,
-				}
-				for _, f := range histFiles {
-					added, removed := countFilePairStats(f)
-					histCommit.TotalAdded += added
-					histCommit.TotalRemoved += removed
-				}
-				commits = append(commits, histCommit)
-			}
-		}
+	if b, err := g.CurrentBranch(); err == nil {
+		branch = b
 	}
-
-	return commits
+	return baseSHA, branch
 }
 
-// countFilePairStats counts added and removed lines in a file pair.
-func countFilePairStats(fp sidebyside.FilePair) (added, removed int) {
-	for _, lp := range fp.Pairs {
-		if lp.New.Type == sidebyside.Added {
-			added++
-		}
-		if lp.Old.Type == sidebyside.Removed {
-			removed++
+// snapshotChainOptions returns the reload options for a new snapshot key
+// (the checkout moved to another branch or base): that key's chain, read as
+// at startup. A chain that can't be read turns snapshots off, since one
+// taken now would replace it.
+func snapshotChainOptions(g git.Git, eligible bool, branch, baseSHA string) []tui.Option {
+	if !eligible || baseSHA == "" {
+		return []tui.Option{tui.WithAutoSnapshots(false), tui.WithPersistedSnapshots(nil)}
+	}
+	infos, err := g.ListSnapshotRefs(branch, baseSHA)
+	if err != nil {
+		return []tui.Option{
+			tui.WithAutoSnapshots(false),
+			tui.WithPersistedSnapshots(nil),
+			tui.WithStatusError("Snapshots off: reading snapshot history failed: " + err.Error()),
 		}
 	}
-	return added, removed
+	chain := make([]string, len(infos))
+	for i, info := range infos {
+		chain[i] = info.SHA
+	}
+	return []tui.Option{tui.WithAutoSnapshots(true), tui.WithPersistedSnapshots(chain)}
 }
 
 // getDiffAll generates a diff that includes all changes: staged, unstaged, and untracked files.

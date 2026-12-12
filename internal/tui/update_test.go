@@ -4174,7 +4174,9 @@ func TestSnapshotDiffReadyMsg_FetchesContent(t *testing.T) {
 		inlineDiffCache:  make(map[inlineDiffKey]inlineDiffResult),
 		keys:             DefaultKeyMap(),
 		git:              &git.MockGit{},
+		showSnapshots:    true,
 	}
+	m.snapshotViewCommits = m.commits
 
 	msg := SnapshotDiffReadyMsg{
 		CommitSet: sidebyside.CommitSet{
@@ -4279,7 +4281,9 @@ func TestSnapshotDiffReadyMsg_StoresSnapshotRefs(t *testing.T) {
 		loadingFiles:    make(map[int]time.Time),
 		inlineDiffCache: make(map[inlineDiffKey]inlineDiffResult),
 		keys:            DefaultKeyMap(),
+		showSnapshots:   true,
 	}
+	m.snapshotViewCommits = m.commits
 
 	msg := SnapshotDiffReadyMsg{
 		CommitSet: sidebyside.CommitSet{
@@ -4318,6 +4322,7 @@ func TestSnapshotCreatedMsg_Success(t *testing.T) {
 
 	msg := SnapshotCreatedMsg{
 		SHA:     "deadbeef1234567890abcdef1234567890abcdef",
+		BaseSHA: "baseabc1234567",
 		Subject: "dfd: baseabc @ Feb 5 09:15",
 		Date:    "Feb 5 09:15",
 	}
@@ -4807,27 +4812,22 @@ func TestHandleSnapshot_SwitchesViewEvenWhenNoChanges(t *testing.T) {
 
 	assert.False(t, m.showSnapshots)
 
-	// Press S — should return batched commands (view build + snapshot take)
+	// Press S — takes the snapshot; the timeline is built once it is in
+	// the chain, whether or not the snapshot had changes.
 	newModel, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("S")})
 	result := newModel.(Model)
 
 	assert.True(t, result.showSnapshots, "showSnapshots should be true")
 	require.NotNil(t, result.normalViewCommits, "normal view should be cached")
-	require.NotNil(t, cmd, "should return commands")
+	require.NotNil(t, cmd, "should return the snapshot command")
 
-	// Execute the batched commands and collect messages
-	batchCmd := cmd
-	msgs := executeBatchCmd(t, batchCmd)
-
-	// We should get a SnapshotHistoryReadyMsg (view build) regardless of
-	// whether the snapshot had changes
-	var gotHistoryReady bool
-	for _, msg := range msgs {
-		if _, ok := msg.(SnapshotHistoryReadyMsg); ok {
-			gotHistoryReady = true
-		}
-	}
-	assert.True(t, gotHistoryReady, "should get SnapshotHistoryReadyMsg for view swap")
+	ready, ok := cmd().(SnapshotDiffReadyMsg)
+	require.True(t, ok)
+	newModel, cmd = result.Update(ready)
+	result = newModel.(Model)
+	require.NotNil(t, cmd, "should build the timeline")
+	_, ok = cmd().(SnapshotHistoryReadyMsg)
+	assert.True(t, ok, "should get SnapshotHistoryReadyMsg for view swap")
 }
 
 func TestHandleSnapshot_StaysInSnapshotView(t *testing.T) {

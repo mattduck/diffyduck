@@ -216,9 +216,19 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case SnapshotCreatedMsg:
+		if msg.Branch != m.branch || msg.BaseSHA != m.baseSHA {
+			return m, nil // taken for the chain R has since replaced
+		}
 		if msg.Err != nil {
-			// Snapshot creation failed - disable snapshots
+			// Snapshot creation failed (no git identity, say): turn
+			// snapshots off and say why. A snapshot view still waiting for
+			// this first snapshot can't be built, so leave it; a timeline
+			// already shown stays, and s still leaves it.
 			m.autoSnapshots = false
+			m.setStatusError(fmt.Sprintf("Snapshots off: %v", msg.Err))
+			if m.showSnapshots && m.snapshotViewCommits == nil {
+				return m, m.leaveSnapshotView()
+			}
 			return m, nil
 		}
 		m.snapshots = append(m.snapshots, msg.SHA)
@@ -252,10 +262,19 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case SnapshotDiffReadyMsg:
+		if msg.Branch != m.branch || msg.BaseSHA != m.baseSHA {
+			return m, nil // taken for the chain R has since replaced
+		}
+		// S from the normal view switched to a snapshot view that is built
+		// once this snapshot is in the chain (below), so it includes it.
+		waitingForView := m.showSnapshots && m.snapshotViewCommits == nil
 		if msg.Err != nil {
 			now := time.Now()
 			m.statusMessage = "Snapshot diff failed"
 			m.statusMessageTime = now
+			if waitingForView {
+				return m, tea.Batch(m.clearStatusAfter(now), m.buildSnapshotHistoryCmd())
+			}
 			return m, m.clearStatusAfter(now)
 		}
 
@@ -267,6 +286,19 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			// Persist the snapshot as a git ref (for automatic continuation).
 			// A failure is reported; the snapshot is still in memory.
 			persistFailed = m.persistSnapshot(msg.SnapshotSHA, msg.PrevRef)
+		}
+
+		switch {
+		case !m.showSnapshots:
+			// R or s left the snapshot view since S: a cached timeline
+			// lacks this snapshot, so build it again next time.
+			m.snapshotViewCommits = nil
+			return m, nil
+		case waitingForView || msg.Gen != m.reloadGen:
+			// The timeline is not showing yet, or the view was swapped
+			// since S (toggled out and back to a cached timeline): build
+			// it from the chain, which now ends with this snapshot.
+			return m, m.buildSnapshotHistoryCmd()
 		}
 
 		// Check for "no changes" case (a persist warning takes the status bar)
@@ -318,24 +350,30 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, m.clearStatusAfter(now)
 
 	case SnapshotHistoryReadyMsg:
-		m.logf("SnapshotHistoryReadyMsg: err=%v commits=%d showSnapshots=%v", msg.Err, len(msg.Commits), m.showSnapshots)
+		m.logf("SnapshotHistoryReadyMsg: err=%v commits=%d showSnapshots=%v gen=%d/%d", msg.Err, len(msg.Commits), m.showSnapshots, msg.Gen, m.reloadGen)
+		// Built for a view since replaced (R, or s back to the normal view):
+		// installing it would undo that.
+		if msg.Gen != m.reloadGen || !m.showSnapshots {
+			return m, nil
+		}
 		if msg.Err != nil {
 			now := time.Now()
 			m.statusMessage = "Failed to load snapshot history"
 			m.statusMessageTime = now
-			m.showSnapshots = false
-			return m, m.clearStatusAfter(now)
+			return m, tea.Batch(m.clearStatusAfter(now), m.leaveSnapshotView())
 		}
 		if len(msg.Commits) == 0 {
 			now := time.Now()
 			m.statusMessage = "No snapshot history"
 			m.statusMessageTime = now
-			m.showSnapshots = false
-			return m, m.clearStatusAfter(now)
+			return m, tea.Batch(m.clearStatusAfter(now), m.leaveSnapshotView())
 		}
 		m.snapshotViewCommits = msg.Commits
 		cmd := m.swapToView(msg.Commits)
 		m.logf("SnapshotHistoryReadyMsg: swapped to %d commits, %d files", len(m.commits), len(m.files))
+		if msg.Warning != nil {
+			m.setStatusError(msg.Warning.Error())
+		}
 		return m, cmd
 
 	case spinner.TickMsg:
@@ -894,6 +932,10 @@ type cursorRowIdentity struct {
 	// For content rows, the line numbers to match
 	oldNum int
 	newNum int
+	// For separator rows (top, middle, bottom), which separator of that kind
+	// within the file (0-indexed), so the cursor keeps its separator rather
+	// than landing on the file's first one
+	separatorIndex int
 }
 
 // getCursorRowIdentity returns the identity of the row at the cursor position.
@@ -954,6 +996,16 @@ func (m Model) getCursorRowIdentity() cursorRowIdentity {
 		}
 	}
 
+	// For separator rows, count the file's separators of this kind above it
+	separatorIndex := 0
+	if isSeparatorRowKind(row.kind) {
+		for i := cursorPos - 1; i >= 0 && rows[i].fileIndex == row.fileIndex; i-- {
+			if rows[i].kind == row.kind {
+				separatorIndex++
+			}
+		}
+	}
+
 	// For commit info body rows, count which row this is within the info section
 	commitInfoBodyIndex := 0
 	if row.kind == RowKindCommitInfoBody {
@@ -974,6 +1026,7 @@ func (m Model) getCursorRowIdentity() cursorRowIdentity {
 		commitBodyIndex:     commitBodyIndex,
 		commitInfoBodyIndex: commitInfoBodyIndex,
 		structuralDiffIndex: structuralDiffIndex,
+		separatorIndex:      separatorIndex,
 		commentLineNum:      row.commentLineNum,
 		commentID:           row.commentID,
 		commentRowIndex:     row.commentRowIndex,
@@ -1010,6 +1063,9 @@ func (m Model) findRowOrNearestAbove(identity cursorRowIdentity) int {
 	structuralDiffSeen := 0
 	lastFileIndexForStructDiff := -2 // Start with invalid value
 
+	// Separators of the identity's kind seen in its file
+	separatorsSeen := 0
+
 	// First, try to find an exact match
 	for i, row := range rows {
 		// Reset blank counter when file changes
@@ -1034,6 +1090,14 @@ func (m Model) findRowOrNearestAbove(identity cursorRowIdentity) int {
 		if row.fileIndex != lastFileIndexForStructDiff {
 			structuralDiffSeen = 0
 			lastFileIndexForStructDiff = row.fileIndex
+		}
+
+		if isSeparatorRowKind(identity.kind) && row.kind == identity.kind && row.fileIndex == identity.fileIndex {
+			if separatorsSeen == identity.separatorIndex {
+				return i
+			}
+			separatorsSeen++
+			continue
 		}
 
 		if m.rowMatchesIdentity(row, identity, blanksSeen, commitBodySeen, commitInfoBodySeen, structuralDiffSeen) {
@@ -1099,6 +1163,11 @@ func (m Model) findRowOrNearestAbove(identity cursorRowIdentity) int {
 }
 
 // rowMatchesIdentity checks if a row matches the given identity.
+// isSeparatorRowKind reports whether kind is one of a hunk separator's rows.
+func isSeparatorRowKind(kind RowKind) bool {
+	return kind == RowKindSeparatorTop || kind == RowKindSeparator || kind == RowKindSeparatorBottom
+}
+
 // For blank rows, blanksSeen tracks how many blanks we've seen for this file.
 // For commit body rows, commitBodySeen tracks how many body rows we've seen for this commit.
 // For structural diff rows, structuralDiffSeen tracks how many rows we've seen for this file.
@@ -2871,7 +2940,9 @@ func (m *Model) ownsSnapshotRefTip(tip, sha string) bool {
 
 // handleSnapshot handles the S key to create a snapshot.
 // Always switches to snapshot view if not already there, then shows the
-// incremental diff (lastSnapshot → newSnapshot).
+// incremental diff (lastSnapshot → newSnapshot). From the normal view the
+// timeline is built once the new snapshot is in the chain
+// (SnapshotDiffReadyMsg), so the view swaps even if it has no changes.
 func (m *Model) handleSnapshot() tea.Cmd {
 	if !m.autoSnapshots {
 		now := time.Now()
@@ -2895,20 +2966,20 @@ func (m *Model) handleSnapshot() tea.Cmd {
 		return nil
 	}
 
-	// Switch to snapshot view if not already there: build the timeline
-	// separately so the view swaps even if the new snapshot has no changes.
-	var viewCmd tea.Cmd
 	if !m.showSnapshots {
 		m.normalViewCommits = make([]sidebyside.CommitSet, len(m.commits))
 		copy(m.normalViewCommits, m.commits)
 		m.showSnapshots = true
 		m.snapshotViewCommits = nil // invalidate — new snapshot changes the timeline
-		viewCmd = m.buildSnapshotHistoryCmd()
 	}
 
 	// Capture values for closure
 	gitClient := m.git
 	baseSHA := m.baseSHA
+	branch := m.branch
+	gen := m.reloadGen
+	allMode := m.allMode
+	pathspec := append([]string(nil), m.snapshotPathspec...)
 	prevSnapshot := m.snapshots[len(m.snapshots)-1]
 
 	// Format commit message: "dfd: <sha> @ <datetime>"
@@ -2919,70 +2990,32 @@ func (m *Model) handleSnapshot() tea.Cmd {
 	dateStr := time.Now().Format("Jan 2 15:04")
 	message := fmt.Sprintf("dfd: %s @ %s", baseShort, dateStr)
 
-	snapshotCmd := func() tea.Msg {
+	return func() tea.Msg {
+		ready := SnapshotDiffReadyMsg{PrevRef: prevSnapshot, Branch: branch, BaseSHA: baseSHA, Gen: gen}
 		newSnapshot, err := gitClient.CreateSnapshot(prevSnapshot, message)
 		if err != nil {
-			return SnapshotDiffReadyMsg{Err: err}
+			ready.Err = err
+			return ready
 		}
+		ready.SnapshotSHA = newSnapshot
 
-		// Compute the incremental diff
-		diffOutput, err := gitClient.DiffSnapshots(prevSnapshot, newSnapshot)
+		// The incremental diff, compared as the timeline is: limited to the
+		// CLI's paths, and outside --all without untracked files.
+		files, truncated, err := snapshotDiffFiles(gitClient, prevSnapshot, newSnapshot, pathspec, untrackedSet(gitClient, allMode))
 		if err != nil {
-			return SnapshotDiffReadyMsg{Err: err}
+			ready.Err = err
+			return ready
 		}
-
-		if diffOutput == "" {
-			return SnapshotDiffReadyMsg{
-				Err:         nil,
-				SnapshotSHA: newSnapshot,
-				PrevRef:     prevSnapshot,
-				CommitSet: sidebyside.CommitSet{
-					Info: sidebyside.CommitInfo{
-						Subject: "No changes since last snapshot",
-					},
-				},
+		if len(files) == 0 {
+			ready.CommitSet = sidebyside.CommitSet{
+				Info: sidebyside.CommitInfo{Subject: "No changes since last snapshot"},
 			}
+			return ready
 		}
-
-		d, err := diff.Parse(diffOutput)
-		if err != nil {
-			return SnapshotDiffReadyMsg{Err: err}
-		}
-
-		files, _ := sidebyside.TransformDiff(d)
 
 		// Create the commit set using the commit message (single source of truth)
-		commitSet := sidebyside.CommitSet{
-			Info: sidebyside.CommitInfo{
-				Subject: message,
-				Date:    dateStr,
-			},
-			Files:          files,
-			FoldLevel:      sidebyside.CommitFileHeaders,
-			FilesLoaded:    true,
-			StatsLoaded:    true,
-			IsSnapshot:     true,
-			SnapshotOldRef: prevSnapshot,
-			SnapshotNewRef: newSnapshot,
-		}
-
-		// Calculate stats
-		for _, f := range files {
-			added, removed := countFileStats(f)
-			commitSet.TotalAdded += added
-			commitSet.TotalRemoved += removed
-		}
-
-		return SnapshotDiffReadyMsg{
-			CommitSet:   commitSet,
-			SnapshotSHA: newSnapshot,
-			PrevRef:     prevSnapshot,
-			Err:         nil,
-		}
+		ready.CommitSet = snapshotCommit(sidebyside.CommitInfo{Subject: message, Date: dateStr},
+			files, truncated, sidebyside.CommitFileHeaders, prevSnapshot, newSnapshot)
+		return ready
 	}
-
-	if viewCmd != nil {
-		return tea.Batch(viewCmd, snapshotCmd)
-	}
-	return snapshotCmd
 }

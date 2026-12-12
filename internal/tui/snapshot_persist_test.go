@@ -50,9 +50,9 @@ func TestHandleSnapshot_CarriesExpectedRef(t *testing.T) {
 func TestSnapshotMsgs_PersistWithExpectedRef(t *testing.T) {
 	mock := &git.MockGit{}
 	m := newSnapshotPersistModel(mock, nil)
-	nm, _ := m.Update(SnapshotCreatedMsg{SHA: "s1"})
+	nm, _ := m.Update(SnapshotCreatedMsg{SHA: "s1", Branch: "main", BaseSHA: "base"})
 	m = nm.(Model)
-	nm, _ = m.Update(SnapshotDiffReadyMsg{SnapshotSHA: "s2", PrevRef: "s1"})
+	nm, _ = m.Update(SnapshotDiffReadyMsg{SnapshotSHA: "s2", PrevRef: "s1", Branch: "main", BaseSHA: "base"})
 	m = nm.(Model)
 
 	assert.Equal(t, []git.SnapshotRefUpdate{
@@ -66,8 +66,8 @@ func TestSnapshotMsgs_PersistWithExpectedRef(t *testing.T) {
 // silently dropped; the snapshot stays in memory.
 func TestSnapshotMsgs_ReportRefMovedByAnotherSession(t *testing.T) {
 	for name, msg := range map[string]any{
-		"created": SnapshotCreatedMsg{SHA: "s2", PrevRef: "s1"},
-		"diff":    SnapshotDiffReadyMsg{SnapshotSHA: "s2", PrevRef: "s1"},
+		"created": SnapshotCreatedMsg{SHA: "s2", PrevRef: "s1", Branch: "main", BaseSHA: "base"},
+		"diff":    SnapshotDiffReadyMsg{SnapshotSHA: "s2", PrevRef: "s1", Branch: "main", BaseSHA: "base"},
 		"silent":  SnapshotCreatedSilentMsg{SHA: "s2", PrevRef: "s1"},
 	} {
 		t.Run(name, func(t *testing.T) {

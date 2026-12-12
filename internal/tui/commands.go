@@ -5,24 +5,29 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/mattduck/diffyduck/pkg/content"
+	"github.com/mattduck/diffyduck/pkg/sidebyside"
 )
 
-// fetcherForFile returns a fetcher suitable for the given file index.
-// Uses the persistent fetcher (diff/show mode) or creates one from the commit's SHA.
+// fetcherForFile returns a fetcher suitable for the given file index. A
+// snapshot timeline entry reads its two snapshot trees, even in diff mode,
+// whose persistent fetcher reads the base and today's working tree. Otherwise
+// it is the persistent fetcher (diff/show mode) or one made from the commit's
+// SHA (log mode).
 func (m Model) fetcherForFile(fileIndex int) *content.Fetcher {
+	var commit *sidebyside.CommitSet
+	if len(m.commits) > 0 {
+		if commitIdx := m.commitForFile(fileIndex); commitIdx >= 0 && commitIdx < len(m.commits) {
+			commit = &m.commits[commitIdx]
+		}
+	}
+	if m.git != nil && commit != nil && commit.IsSnapshot && commit.SnapshotOldRef != "" && commit.SnapshotNewRef != "" {
+		return content.NewFetcher(m.git, content.ModeDiffRefs, commit.SnapshotOldRef, commit.SnapshotNewRef)
+	}
 	if m.fetcher != nil {
 		return m.fetcher
 	}
-	if m.git != nil && len(m.commits) > 0 {
-		commitIdx := m.commitForFile(fileIndex)
-		if commitIdx >= 0 && commitIdx < len(m.commits) {
-			commit := m.commits[commitIdx]
-			if commit.IsSnapshot && commit.SnapshotOldRef != "" && commit.SnapshotNewRef != "" {
-				return content.NewFetcher(m.git, content.ModeDiffRefs, commit.SnapshotOldRef, commit.SnapshotNewRef)
-			} else if commit.Info.SHA != "" {
-				return content.NewFetcher(m.git, content.ModeShow, commit.Info.SHA, "")
-			}
-		}
+	if m.git != nil && commit != nil && commit.Info.SHA != "" {
+		return content.NewFetcher(m.git, content.ModeShow, commit.Info.SHA, "")
 	}
 	return nil
 }
@@ -243,6 +248,7 @@ func (m Model) FetchSnapshotFilesContent(oldRef, newRef string, startIdx, endIdx
 
 	// Create a fetcher with the snapshot refs.
 	fetcher := content.NewFetcher(m.git, content.ModeDiffRefs, oldRef, newRef)
+	gen := m.reloadGen
 
 	// Capture the files to fetch
 	filesToFetch := make([]filePairInfo, endIdx-startIdx)
@@ -301,6 +307,6 @@ func (m Model) FetchSnapshotFilesContent(oldRef, newRef string, startIdx, endIdx
 		}
 
 		wg.Wait()
-		return AllContentLoadedMsg{Contents: results}
+		return AllContentLoadedMsg{Contents: results, Gen: gen}
 	}
 }
