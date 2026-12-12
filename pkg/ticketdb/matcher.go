@@ -28,20 +28,21 @@ const ContextLines = 2
 // Returns MatchResult indicating if/where the comment was found.
 //
 // A blank target line is found only by its anchor: the line-content fallback
-// would match any blank line, so it is skipped for one. A comment with no
-// context at all has nothing to match.
+// would match any blank line, so it is skipped for one.
+//
+// An exact match also requires the target line itself to be unchanged. The
+// anchor hashes the context window flattened, without marking which line is
+// the target, so the window one line up can hash the same after lines are
+// added below it.
 func FindCommentPosition(c *Comment, fileLines []string) MatchResult {
 	blank := c.Context.Line == ""
-	if blank && len(c.Context.Above) == 0 && len(c.Context.Below) == 0 {
-		return MatchResult{Found: false}
+	anchorAt := func(i int) bool {
+		return fileLines[i-1] == c.Context.Line && extractContext(fileLines, i).ComputeAnchor() == c.Anchor
 	}
 
 	// First, try exact anchor match at original position
-	if c.Line > 0 && c.Line <= len(fileLines) {
-		ctx := extractContext(fileLines, c.Line)
-		if ctx.ComputeAnchor() == c.Anchor {
-			return MatchResult{Found: true, Line: c.Line, Exact: true}
-		}
+	if c.Line > 0 && c.Line <= len(fileLines) && anchorAt(c.Line) {
+		return MatchResult{Found: true, Line: c.Line, Exact: true}
 	}
 
 	// Search for exact anchor match elsewhere in file
@@ -49,8 +50,7 @@ func FindCommentPosition(c *Comment, fileLines []string) MatchResult {
 		if i == c.Line {
 			continue // Already checked
 		}
-		ctx := extractContext(fileLines, i)
-		if ctx.ComputeAnchor() == c.Anchor {
+		if anchorAt(i) {
 			return MatchResult{Found: true, Line: i, Exact: true}
 		}
 	}

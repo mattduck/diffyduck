@@ -479,3 +479,33 @@ func TestFindCommentPositionFarFallbackMatch(t *testing.T) {
 		t.Errorf("got %+v, want fuzzy match at line 2", got)
 	}
 }
+
+// A comment on a file holding just one blank line has no context, but its
+// anchor still matches the unchanged file.
+func TestFindCommentPositionSingleBlankLineFile(t *testing.T) {
+	fileLines := []string{""}
+	ctx := ExtractContextForLine(fileLines, 1)
+	c := &Comment{Line: 1, Anchor: ctx.ComputeAnchor(), Context: ctx}
+	if got := FindCommentPosition(c, fileLines); !got.Found || got.Line != 1 || !got.Exact {
+		t.Errorf("got %+v, want exact match at line 1", got)
+	}
+}
+
+// The anchor hashes the window without marking the target, so after a line
+// is appended the window one line up can hash the same. That line is not
+// the comment's line and must not be reported as an exact match.
+func TestFindCommentPositionShiftedWindowIsNotExact(t *testing.T) {
+	blank := []string{"head", "", "tail"}
+	ctx := ExtractContextForLine(blank, 2)
+	c := &Comment{Line: 2, Anchor: ctx.ComputeAnchor(), Context: ctx}
+	if got := FindCommentPosition(c, append(blank, "more")); got.Found {
+		t.Errorf("blank-line comment matched %+v, want not found", got)
+	}
+
+	lines := []string{"a", "b", "c"}
+	ctx = ExtractContextForLine(lines, 2)
+	c = &Comment{Line: 2, Anchor: ctx.ComputeAnchor(), Context: ctx}
+	if got := FindCommentPosition(c, append(lines, "d")); !got.Found || got.Line != 2 || got.Exact {
+		t.Errorf("got %+v, want a non-exact match at line 2", got)
+	}
+}

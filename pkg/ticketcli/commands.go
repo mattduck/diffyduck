@@ -926,8 +926,8 @@ func normalizeFilePath(g *git.RealGit, path string) (relPath, repoRoot string, e
 // against the checkout: the file may no longer exist, or may now be a symlink
 // whose target is another file. Only the working directory (for a relative
 // path) is resolved, or, when an absolute path reaches the repository through
-// a symlinked directory (e.g. /tmp on macOS), its deepest existing ancestor
-// directory.
+// a symlinked directory (e.g. /tmp on macOS), the leading directories up to
+// the one that resolves into the repository.
 func normalizeFilePathAtCommit(g *git.RealGit, path string) (relPath, repoRoot string, err error) {
 	topLevel, err := g.TopLevel()
 	if err != nil {
@@ -949,8 +949,7 @@ func normalizeFilePathAtCommit(g *git.RealGit, path string) (relPath, repoRoot s
 
 	rel, ok := relInside(topLevel, absPath)
 	if !ok {
-		dir := resolveExistingAncestor(filepath.Dir(absPath))
-		rel, ok = relInside(topLevel, filepath.Join(dir, filepath.Base(absPath)))
+		rel, ok = relInside(topLevel, resolveIntoRepo(topLevel, absPath))
 	}
 	if !ok {
 		return "", "", fmt.Errorf("file %s is outside the repository", path)
@@ -967,21 +966,27 @@ func relInside(root, path string) (string, bool) {
 	return rel, true
 }
 
-// resolveExistingAncestor resolves symlinks in the longest prefix of dir that
-// exists, and joins the rest back on unchanged.
-func resolveExistingAncestor(dir string) string {
-	var rest []string
-	for {
-		if resolved, err := filepath.EvalSymlinks(dir); err == nil {
-			return filepath.Join(append([]string{resolved}, rest...)...)
+// resolveIntoRepo resolves symlinks in the leading directories of path, one
+// at a time from the top, and stops at the first that resolves to root or
+// inside it: the rest of the path is joined back on unchanged, so a symlink
+// inside the repository is never followed. It also stops at a directory that
+// doesn't exist. The last component is never resolved.
+func resolveIntoRepo(root, path string) string {
+	sep := string(filepath.Separator)
+	vol := filepath.VolumeName(path)
+	parts := strings.Split(strings.TrimPrefix(path[len(vol):], sep), sep)
+	prefix := vol + sep
+	for i, part := range parts[:len(parts)-1] {
+		resolved, err := filepath.EvalSymlinks(filepath.Join(prefix, part))
+		if err != nil {
+			return filepath.Join(append([]string{prefix}, parts[i:]...)...)
 		}
-		parent := filepath.Dir(dir)
-		if parent == dir {
-			return filepath.Join(append([]string{dir}, rest...)...)
+		if resolved == root || strings.HasPrefix(resolved, root+sep) {
+			return filepath.Join(append([]string{resolved}, parts[i+1:]...)...)
 		}
-		rest = append([]string{filepath.Base(dir)}, rest...)
-		dir = parent
+		prefix = resolved
 	}
+	return filepath.Join(prefix, parts[len(parts)-1])
 }
 
 // isLineInDiff checks whether the given new-side line number appears as a
@@ -1129,6 +1134,12 @@ func runCommentAddFile(opts Options) error {
 			return fmt.Errorf("cannot resolve ref %q: %w", opts.AddCommit, err)
 		}
 		commitSHA = sha
+
+		// git show on a tree prints its listing, which would read as file
+		// lines, so the path must name a file at that commit.
+		if typ, err := g.ObjectType(sha, relPath); err == nil && typ != "blob" {
+			return fmt.Errorf("%s is not a file at %s", relPath, opts.AddCommit)
+		}
 
 		content, err := g.GetFileContent(sha, relPath)
 		if err != nil {

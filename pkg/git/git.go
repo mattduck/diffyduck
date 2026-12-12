@@ -751,6 +751,23 @@ func (g *RealGit) mergeDetail(gitDir string) string {
 	return ""
 }
 
+// ObjectType returns the type of the object at ref:path ("blob", "tree",
+// "commit" for a submodule), from git cat-file -t.
+func (g *RealGit) ObjectType(ref, path string) (string, error) {
+	specifier := ref + ":" + path
+	out, err := g.command("cat-file", "-t", specifier).Output()
+	if err != nil {
+		if exitErr, ok := err.(*exec.ExitError); ok {
+			return "", &GitError{
+				Command: "git cat-file -t " + specifier,
+				Stderr:  strings.TrimSpace(string(exitErr.Stderr)),
+			}
+		}
+		return "", err
+	}
+	return strings.TrimSpace(string(out)), nil
+}
+
 // GetFileContent returns the content of a file at a given ref.
 // Uses git show <ref>:<path> to retrieve the content.
 // If ref is empty, retrieves from the index (staged content).

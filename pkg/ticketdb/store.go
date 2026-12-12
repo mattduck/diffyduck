@@ -192,7 +192,14 @@ func (s *Store) WriteComment(c *Comment) (string, error) {
 		return nil
 	})
 	if err != nil {
-		c.ID = baseID
+		// A fresh comment goes back to having no ID, so a retry with the
+		// same Comment draws and checks a new one rather than writing over
+		// whichever comment owns baseID.
+		if fresh {
+			c.ID = ""
+		} else {
+			c.ID = baseID
+		}
 		return "", err
 	}
 	c.ID = written
@@ -286,7 +293,11 @@ func (s *Store) ReplaceComment(c *Comment, baseSHA string) error {
 // writes the result, all inside one CAS cycle, so a change made by another
 // writer between the read and the write is never overwritten: on a conflict
 // the cycle re-reads and fn runs again on the newer comment. fn must
-// therefore be idempotent. Returns the comment as written.
+// therefore be idempotent, and must not change the comment's ID. Returns the
+// comment as written.
+//
+// The file path is validated only when fn changes it, so a comment stored
+// under a path that validateFile would now reject can still be resolved.
 func (s *Store) UpdateComment(id string, fn func(*Comment) error) (*Comment, error) {
 	var out *Comment
 	err := s.update(func(idx *Index, dataEntries map[string]string) error {
@@ -302,11 +313,17 @@ func (s *Store) UpdateComment(id string, fn func(*Comment) error) (*Comment, err
 		if err != nil {
 			return fmt.Errorf("parsing comment %s: %w", id, err)
 		}
+		origFile := c.File
 		if err := fn(c); err != nil {
 			return err
 		}
-		if err := validateFile(c.File); err != nil {
-			return err
+		if c.ID != id {
+			return fmt.Errorf("UpdateComment: comment %s: fn changed the ID to %q", id, c.ID)
+		}
+		if c.File != origFile {
+			if err := validateFile(c.File); err != nil {
+				return err
+			}
 		}
 		if c.Anchor == "" {
 			c.Anchor = c.Context.ComputeAnchor()

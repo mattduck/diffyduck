@@ -1031,24 +1031,39 @@ func TestUpdateRetriesThroughHeldRefLock(t *testing.T) {
 	// lock stays held and the write fails.
 	retried := make(chan struct{})
 	var once sync.Once
-	casRetryHook = func() { once.Do(func() { close(retried) }) }
-	t.Cleanup(func() { casRetryHook = nil })
+	release := func() { once.Do(func() { close(retried) }) }
+	casRetryHook = release
+	released := make(chan struct{})
 	go func() {
 		<-retried
 		_ = os.Remove(lockPath)
+		close(released)
 	}()
 
-	done := make(chan error, 1)
+	done := make(chan struct{})
+	var writeErr error
+	// Cleanups run last-registered first: free the lock goroutine even when
+	// the write failed without retrying, let the write finish, and only then
+	// reset the hook it reads.
+	t.Cleanup(func() { casRetryHook = nil })
+	t.Cleanup(func() {
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+		}
+	})
+	t.Cleanup(func() { release(); <-released })
 	go func() {
 		c := &Comment{ID: "second", Text: "second", File: "foo.go", Line: 2, Created: now, Updated: now, Context: LineContext{Line: "b"}}
 		_, err := store.WriteComment(c)
-		done <- err
+		writeErr = err
+		close(done)
 	}()
 
 	select {
-	case err := <-done:
-		if err != nil {
-			t.Fatalf("WriteComment should have retried through the held lock, got: %v", err)
+	case <-done:
+		if writeErr != nil {
+			t.Fatalf("WriteComment should have retried through the held lock, got: %v", writeErr)
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("WriteComment did not complete — retry loop may be stuck")
@@ -1463,6 +1478,9 @@ func TestReplaceCommentRejectsStaleVersion(t *testing.T) {
 	if err := store.ReplaceComment(cur, sha); err != nil {
 		t.Fatalf("ReplaceComment of the current version: %v", err)
 	}
+	if got, err := store.ReadComment(id); err != nil || got.Text != "edited" || !got.Resolved {
+		t.Fatalf("after ReplaceComment of the current version: %+v, %v; want the edit stored", got, err)
+	}
 
 	cur, sha, _ = store.ReadCommentVersion(id)
 	if err := store.DeleteComment(id); err != nil {
@@ -1522,5 +1540,110 @@ func TestKilledGitIsNotAMissingRef(t *testing.T) {
 	}
 	if _, err := store.AllComments(); err == nil {
 		t.Error("AllComments returned no error when git was killed")
+	}
+}
+
+// UpdateComment must re-read the comment on a CAS conflict, so a change
+// committed between its read and its write is kept, not overwritten by the
+// stale copy fn was first given.
+func TestUpdateCommentRereadsOnConflict(t *testing.T) {
+	dir := setupTestRepo(t)
+	store := NewStore(dir)
+	now := time.Now()
+	id, err := store.WriteComment(&Comment{Text: "original", File: "foo.go", Line: 1, Created: now, Updated: now, Context: LineContext{Line: "a"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	calls := 0
+	got, err := store.UpdateComment(id, func(c *Comment) error {
+		calls++
+		if calls == 1 {
+			other := NewStore(dir)
+			edit, sha, err := other.ReadCommentVersion(id)
+			if err != nil {
+				return err
+			}
+			edit.Text = "concurrent edit"
+			if err := other.ReplaceComment(edit, sha); err != nil {
+				return err
+			}
+		}
+		c.SetResolved(true)
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if calls < 2 {
+		t.Fatalf("fn ran %d time(s); the conflicting write should have forced a retry", calls)
+	}
+	stored, err := store.ReadComment(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []*Comment{got, stored} {
+		if c.Text != "concurrent edit" || !c.Resolved {
+			t.Errorf("comment = text %q resolved %v, want the concurrent edit kept and resolved", c.Text, c.Resolved)
+		}
+	}
+}
+
+// UpdateComment's fn may not move the comment to another ID: the index and
+// data tree would stay under the old one.
+func TestUpdateCommentRejectsIDChange(t *testing.T) {
+	dir := setupTestRepo(t)
+	store := NewStore(dir)
+	now := time.Now()
+	id, err := store.WriteComment(&Comment{Text: "t", File: "foo.go", Line: 1, Created: now, Updated: now, Context: LineContext{Line: "a"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.UpdateComment(id, func(c *Comment) error { c.ID = "other"; return nil }); err == nil {
+		t.Fatal("UpdateComment accepted an ID change")
+	}
+	if _, err := store.UpdateComment(id, func(c *Comment) error { c.File = "a\nb.go"; return nil }); err == nil {
+		t.Fatal("UpdateComment accepted a file path with a newline")
+	}
+}
+
+// A fresh comment whose write fails must not keep the ID it drew: a retry
+// with the same Comment would otherwise skip the collision check and write
+// over the comment that owns that ID.
+func TestWriteCommentFailedFreshWriteClearsID(t *testing.T) {
+	dir := setupTestRepo(t)
+	store := NewStore(dir)
+	newID = func() string { return "1000" }
+	t.Cleanup(func() { newID = NewID })
+
+	now := time.Now()
+	if _, err := store.WriteComment(&Comment{Text: "first", File: "foo.go", Line: 1, Created: now, Updated: now, Context: LineContext{Line: "a"}}); err != nil {
+		t.Fatal(err)
+	}
+
+	lockPath := filepath.Join(dir, ".git", "refs", "dfd", "comments.lock")
+	if err := os.WriteFile(lockPath, nil, 0644); err != nil {
+		t.Fatal(err)
+	}
+	second := &Comment{Text: "second", File: "foo.go", Line: 2, Created: now, Updated: now, Context: LineContext{Line: "b"}}
+	if _, err := store.WriteComment(second); err == nil {
+		t.Fatal("WriteComment succeeded with the ref lock held")
+	}
+	if second.ID != "" {
+		t.Errorf("failed fresh write left ID %q", second.ID)
+	}
+	if err := os.Remove(lockPath); err != nil {
+		t.Fatal(err)
+	}
+
+	id, err := store.WriteComment(second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if id == "1000" {
+		t.Fatal("retry reused the occupied ID")
+	}
+	if first, err := store.ReadComment("1000"); err != nil || first.Text != "first" {
+		t.Errorf("comment 1000 = %+v, %v; want the first comment kept", first, err)
 	}
 }

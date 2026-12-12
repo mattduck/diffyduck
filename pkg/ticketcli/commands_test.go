@@ -168,3 +168,62 @@ func TestNormalizeFilePathAtCommit(t *testing.T) {
 		t.Error("a path outside the repository was accepted")
 	}
 }
+
+// An absolute path that reaches the repository through a symlinked directory
+// outside it is resolved only up to the repository: a symlink inside the
+// repository is not followed, and directories since deleted keep their order.
+func TestNormalizeFilePathAtCommitThroughAlias(t *testing.T) {
+	dir := setupCwdRepo(t)
+	real, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "other"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("other", filepath.Join(dir, "old")); err != nil {
+		t.Fatal(err)
+	}
+	alias := filepath.Join(t.TempDir(), "alias")
+	if err := os.Symlink(real, alias); err != nil {
+		t.Fatal(err)
+	}
+
+	g := git.New()
+	for path, want := range map[string]string{
+		filepath.Join(alias, "old", "file.go"):               filepath.Join("old", "file.go"),
+		filepath.Join(alias, "gone", "a", "b", "file.go"):    filepath.Join("gone", "a", "b", "file.go"),
+		filepath.Join(alias, "other", "x", "y", "z", "f.go"): filepath.Join("other", "x", "y", "z", "f.go"),
+	} {
+		rel, _, err := normalizeFilePathAtCommit(g, path)
+		if err != nil {
+			t.Errorf("%s: %v", path, err)
+			continue
+		}
+		if rel != want {
+			t.Errorf("%s: got %q, want %q", path, rel, want)
+		}
+	}
+}
+
+// With --commit, a path naming a directory at that commit is refused rather
+// than read as git's tree listing.
+func TestRunCommentAddAtCommitRejectsDirectory(t *testing.T) {
+	dir := setupCwdRepo(t)
+	if err := os.MkdirAll(filepath.Join(dir, "pkg"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "pkg", "a.go"), []byte("a\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	cliGit(t, dir, "add", ".")
+	cliGit(t, dir, "commit", "-q", "--no-verify", "-m", "one")
+	if err := os.RemoveAll(filepath.Join(dir, "pkg")); err != nil {
+		t.Fatal(err)
+	}
+
+	err := runCommentAdd(Options{AddTarget: "pkg:1", AddCommit: "HEAD", AddMessage: "note"})
+	if err == nil || !strings.Contains(err.Error(), "not a file") {
+		t.Fatalf("err = %v, want a not-a-file error", err)
+	}
+}
