@@ -61,3 +61,37 @@ func TestLoadCommitDiff_MergePathspecLimitsConflictFiles(t *testing.T) {
 	require.Len(t, mock.MergeConflictCalls, 1)
 	assert.Equal(t, []string{"--", "a.go"}, mock.MergeConflictCalls[0])
 }
+
+// diffRecorder records the args of each Diff call.
+type diffRecorder struct {
+	*git.MockGit
+	diffCalls [][]string
+}
+
+func (d *diffRecorder) Diff(args ...string) (string, error) {
+	d.diffCalls = append(d.diffCalls, args)
+	return d.MockGit.Diff(args...)
+}
+
+// The merge's patch is limited to the conflict files the query returned.
+func TestLoadCommitDiff_MergeDiffUsesConflictFiles(t *testing.T) {
+	rec := &diffRecorder{MockGit: &git.MockGit{MergeConflictFilesVal: []string{"a.go"}, DiffOutput: r7Diff}}
+	m := NewWithCommits([]sidebyside.CommitSet{r7Commit(2)}, WithGit(rec), WithLogPathspec([]string{"--", "a.go", "b.go"}))
+
+	m.loadCommitDiff(0)
+	require.Len(t, rec.diffCalls, 1)
+	assert.Equal(t, []string{"abcdef123456^", "abcdef123456", "--", "a.go"}, rec.diffCalls[0])
+}
+
+// Move detection on a commit that fails to load keeps the load error and
+// stays off, rather than reporting no moved blocks.
+func TestMoveDetect_LoadFailureStaysOff(t *testing.T) {
+	mock := &git.MockGit{ShowError: errors.New("boom")}
+	m := NewWithCommits([]sidebyside.CommitSet{r7Commit(1)}, WithGit(mock))
+
+	out, _ := m.dispatchAction(ActionMoveDetect)
+	m = out.(Model)
+	assert.False(t, m.moveDetectCommits[0])
+	assert.Contains(t, m.statusError, "boom")
+	assert.NotContains(t, m.statusMessage, "no moved blocks")
+}

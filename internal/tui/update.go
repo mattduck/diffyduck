@@ -789,6 +789,12 @@ func (m Model) dispatchAction(action Action) (tea.Model, tea.Cmd) {
 		if enabled {
 			if ci >= 0 && ci < len(m.commits) && !m.commits[ci].FilesLoaded && m.git != nil {
 				m.loadCommitDiff(ci)
+				if !m.commits[ci].FilesLoaded {
+					// The load failed and set a status error; leave move
+					// detection off rather than report "no moved blocks".
+					m.moveDetectCommits[ci] = false
+					return m, nil
+				}
 			}
 			if m.moveDetectResults == nil {
 				m.moveDetectResults = make(map[int]*movedetect.Result)

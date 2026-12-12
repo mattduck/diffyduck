@@ -181,6 +181,12 @@ func Load(g Git, spec Spec) (res *Resolved, ok bool, err error) {
 	if c == nil || c.HeadOID == "" || c.BaseOID == "" || c.HeadRemoteRef == "" {
 		return nil, false, nil
 	}
+	// A branch mapping whose PR has another head branch is a miss (a cache
+	// written before PRForBranch checked the head branch could map branch
+	// "123" to PR #123); Resolve looks the branch up again.
+	if spec.Current && c.HeadRefName != loc.lookup {
+		return nil, false, nil
+	}
 	if !refAt(g, LocalRefName(loc.remote, c.HeadRemoteRef), c.HeadOID) ||
 		!refAt(g, LocalBaseRefName(loc.remote, c.HeadRemoteRef), c.BaseOID) {
 		return nil, false, nil

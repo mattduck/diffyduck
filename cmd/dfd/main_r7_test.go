@@ -85,3 +85,39 @@ func TestRunStatus_FromSubdirectoryShowsUntracked(t *testing.T) {
 	assert.Contains(t, out, "root-new.txt")
 	assert.Contains(t, out, "nested-new.txt")
 }
+
+// --all with an A..B range is refused, not run as a two-commit diff.
+func TestParseArgs_AllWithRange(t *testing.T) {
+	_, err := parseArgs([]string{"diff", "--all", "main..topic"})
+	assert.ErrorContains(t, err, "not a range")
+}
+
+// An overflowing --since is refused even in a repo with no branches yet.
+func TestRunBranches_SinceOverflowUnbornRepo(t *testing.T) {
+	dir := t.TempDir()
+	runTestGit(t, dir, "init", "-q", "-b", "main")
+	chdirClean(t, dir)
+
+	var err error
+	captureStdout(func() { err = runBranches(false, "586y") })
+	assert.ErrorContains(t, err, "too large")
+}
+
+// With diff.relative set, status run from a subdirectory still reads the
+// changed file at its repo path, so its new symbols are shown.
+func TestRunStatus_DiffRelativeFromSubdirectory(t *testing.T) {
+	dir := newR7Repo(t)
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, "sub"), 0o755))
+	goFile := filepath.Join(dir, "sub", "a.go")
+	require.NoError(t, os.WriteFile(goFile, []byte("package sub\n\nfunc Old() {}\n"), 0o644))
+	runTestGit(t, dir, "add", "sub/a.go")
+	runTestGit(t, dir, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "go")
+	runTestGit(t, dir, "config", "diff.relative", "true")
+	require.NoError(t, os.WriteFile(goFile, []byte("package sub\n\nfunc Old() {}\n\nfunc AddedHere() {}\n"), 0o644))
+	chdirClean(t, filepath.Join(dir, "sub"))
+
+	var err error
+	out := captureStdout(func() { err = runStatus("all", 10, false) })
+	require.NoError(t, err)
+	assert.Contains(t, out, "AddedHere")
+}

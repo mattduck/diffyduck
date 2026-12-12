@@ -423,6 +423,11 @@ func (p *parsedArgs) validate() error {
 		if p.allMode && len(p.refs) > 1 {
 			return fmt.Errorf("--all compares one ref with the working tree, got %d refs", len(p.refs))
 		}
+		// A ref name cannot contain "..", so one is a range, which --all
+		// cannot compare with the working tree.
+		if p.allMode && len(p.refs) == 1 && strings.Contains(p.refs[0], "..") {
+			return fmt.Errorf("--all compares one ref with the working tree, not a range (%s)", p.refs[0])
+		}
 		if p.count > 0 {
 			return fmt.Errorf("-n is only valid for log command")
 		}
@@ -1485,6 +1490,17 @@ func gatherDirtyWorktrees(g git.Git) map[string]bool {
 
 // runBranches prints a tree view of local branch dependencies.
 func runBranches(verbose bool, sinceStr string) error {
+	// --since is checked first, so a bad value is refused whatever the repo
+	// holds.
+	dur := 30 * 24 * time.Hour // default: 1 month
+	if sinceStr != "" {
+		parsed, err := parseSinceDuration(sinceStr)
+		if err != nil {
+			return fmt.Errorf("invalid --since value: %w", err)
+		}
+		dur = parsed
+	}
+
 	g := git.New()
 	branchList, err := g.LocalBranches()
 	if err != nil {
@@ -1493,15 +1509,6 @@ func runBranches(verbose bool, sinceStr string) error {
 	if len(branchList) == 0 {
 		fmt.Println("No local branches")
 		return nil
-	}
-
-	dur := 30 * 24 * time.Hour // default: 1 month
-	if sinceStr != "" {
-		parsed, err := parseSinceDuration(sinceStr)
-		if err != nil {
-			return fmt.Errorf("invalid --since value: %w", err)
-		}
-		dur = parsed
 	}
 	branchList = filterBranchList(g, branchList, dur)
 	if len(branchList) == 0 {
@@ -1547,8 +1554,9 @@ func runStatus(untrackedMode string, maxSymbols int, showBranches bool) error {
 		return g.GetFileContent(ref, path)
 	}
 
-	// Diff paths are repo-relative, so working-tree files are read from the
-	// repo root, not the directory dfd was run from.
+	// Diff paths are repo-relative (--no-relative overrides a user's
+	// diff.relative), so working-tree files are read from the repo root, not
+	// the directory dfd was run from.
 	root, err := g.TopLevel()
 	if err != nil {
 		return fmt.Errorf("find repository root: %w", err)
@@ -1557,7 +1565,7 @@ func runStatus(untrackedMode string, maxSymbols int, showBranches bool) error {
 
 	// 2. Staged changes. A git failure (an unreadable index, say) is an
 	// error, not "No changes".
-	stagedDiffStr, err := g.Diff("--cached")
+	stagedDiffStr, err := g.Diff("--no-relative", "--cached")
 	if err != nil {
 		return fmt.Errorf("git diff --cached: %w", err)
 	}
@@ -1571,7 +1579,7 @@ func runStatus(untrackedMode string, maxSymbols int, showBranches bool) error {
 	}
 
 	// 3. Unstaged changes
-	unstagedDiffStr, err := g.Diff()
+	unstagedDiffStr, err := g.Diff("--no-relative")
 	if err != nil {
 		return fmt.Errorf("git diff: %w", err)
 	}

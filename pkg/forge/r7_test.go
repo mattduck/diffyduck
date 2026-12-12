@@ -39,3 +39,18 @@ func TestLoadHitsAfterRepoRename(t *testing.T) {
 		assert.Empty(t, f.forge.Calls)
 	}
 }
+
+// A cached branch mapping to a PR on another head branch (as a cache written
+// before PRForBranch checked the head branch could hold) is a miss.
+func TestLoadMissesBranchMappingToOtherHead(t *testing.T) {
+	f := newPRFixture(t)
+	f.forge.Branches = map[string]int{"123": 7} // PR #7's head is "feat"
+	run(t, f.clone, "checkout", "-q", "-b", "123")
+	cur := Spec{Raw: "pr", Current: true}
+
+	_, err := Resolve(context.Background(), f.g, f.forge, cur)
+	require.NoError(t, err)
+	_, ok, err := Load(f.g, cur)
+	require.NoError(t, err)
+	assert.False(t, ok)
+}

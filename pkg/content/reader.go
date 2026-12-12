@@ -30,7 +30,9 @@ func ReadLimitedLinesWithLimits(r io.Reader, maxLines, maxBytes int) ([]string, 
 
 	// Set a large buffer for scanning (to handle long lines).
 	buf := make([]byte, 64*1024) // 64KB buffer
-	scanner.Buffer(buf, maxBytes)
+	// One byte over the cap, so a line filling the whole cap still fits and
+	// the scanner reads on to the cap's EOF rather than failing ErrTooLong.
+	scanner.Buffer(buf, maxBytes+1)
 
 	// Every line the scanner returns lies within the byte cap, so all are
 	// kept: the cap ends the input, and the scanner returns what it had read.
@@ -70,8 +72,11 @@ func (lr *limitedReader) Read(p []byte) (n int, err error) {
 	if lr.remaining <= 0 {
 		if !lr.hitLimit {
 			var probe [1]byte
-			if pn, _ := lr.r.Read(probe[:]); pn > 0 {
+			pn, perr := lr.r.Read(probe[:])
+			if pn > 0 {
 				lr.hitLimit = true
+			} else if perr != nil && perr != io.EOF {
+				return 0, perr // a failed read is not a complete file
 			}
 		}
 		return 0, io.EOF
