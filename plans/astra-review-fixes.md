@@ -219,7 +219,7 @@ for its `RND` items. Use a local tag such as `astra-1103`.
 
 - r1 — security and git environment — done
 - r2 — ticket store integrity — done
-- r3 — rpt/tdb listing and gates — open
+- r3 — rpt/tdb listing and gates — done
 - r4 — snapshot ref safety — open
 - r5 — TUI comment persistence — open
 - r6 — TUI reload and view-swap state — open
@@ -241,3 +241,12 @@ for its `RND` items. Use a local tag such as `astra-1103`.
 - DECISION: an exact anchor match also requires the target line to be unchanged, so a blank-line comment whose surrounding lines shifted is no longer found. `--commit` path resolution follows leading directories only until one lands in the repo.
 - Beyond the brief: an unchanged `tdb edit` buffer is a no-op (used to bump UPDATED).
 - r5 note: the TUI resolve toggle already uses the 387 status rule; new RND item in r5 moves it onto UpdateComment (RVW 1797091408091).
+
+### r3 handover
+
+- Commits: 3289689 (tdb list filters), 18c9806 (rpt/tdb listing and scanning), 5bfcfbb (completion quoting), 8ad64fc (sol review fixes). Review rvw-20261212-1620: 11 findings, 8 fixed, 3 left open.
+- Fixed 14 RVW items, plus the r1 follow-up (rpt's git calls now go through gitenv via `gitCmd`). Won't-fix: 366 (needs a shared blob plus a one-path smudge/clean filter; fix means per-path caching and a new cache format), 695 (staging must land between ls-files and diff at startup; next run is correct).
+- DECISION: new `pkg/gitls` reads `-z` output and drops merge-stage repeats. rpt's listing skips missing/non-regular files; for tdb the scanner skips them (no stat per file). `rpt check` reports a tracked file it can't stat. `markerCacheVersion` is 4 (NORPT change), so caches rebuild once.
+- DECISION: only rpt's diff/show listing keeps the caller's GIT_INDEX_FILE (pre-commit hooks); the scan listing still strips it. `/* a */ f()` is not a comment-only line, so a preceding NORPT applies to it.
+- Beyond the brief: plain `tdb list --grep` also matches TITLE; dfd's ListUntrackedFiles and rpt's diff/show listings use `-z`.
+- Left open, out of scope: 1797092725275 (Tab after an escaped shared prefix like `release\&` finds nothing), 1797092725570 (newline in a filename prints as two entries). Moved to r7: 1797092725866 (`--since` overflow).
