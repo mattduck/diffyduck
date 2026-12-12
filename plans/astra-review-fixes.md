@@ -218,7 +218,7 @@ for its `RND` items. Use a local tag such as `astra-1103`.
   reasoning is wrong.
 
 - r1 — security and git environment — done
-- r2 — ticket store integrity — open
+- r2 — ticket store integrity — done
 - r3 — rpt/tdb listing and gates — open
 - r4 — snapshot ref safety — open
 - r5 — TUI comment persistence — open
@@ -232,3 +232,12 @@ for its `RND` items. Use a local tag such as `astra-1103`.
 - 685: on git 2.44 GIT_COMMON_DIR redirects objects, not refs; fixed as the same defect.
 - DECISION: new `pkg/gitenv` (`For`/`Strip`, `RepoVars` incl. GIT_QUARANTINE_PATH). `NewStore("")` keeps a user-set GIT_DIR, like pkg/git. The scanner always strips, since it always runs `git -C dir`.
 - Moved to r3 as new RND items: rpt's direct git calls don't use gitenv yet; completion inserts candidates unquoted (RVW 1797090437020, pre-existing).
+
+### r2 handover
+
+- Commits: f51ebad (store fixes), f8cf388 (sol review fixes). Review rvw-20261212-1600: 12 findings, 10 fixed, 1 judged wrong (1797091442535: alias path order was already right; test added), 1 moved to r5.
+- Fixed 15 of 16 RVW items. Won't-fix: 7988 (nothing replaces comment blobs; documented on blobCache).
+- DECISION 896: a taken ID bumps to the next millisecond, so IDs stay numeric and sortable. 239: `tdb edit` refuses the save if the comment changed while open and keeps the buffer on disk; `tdb resolve` is a locked read-modify-write via `Store.UpdateComment`. 387: resolve clears an explicit non-closed STATUS; unresolve clears closed. 490: paths containing a newline are rejected.
+- DECISION: an exact anchor match also requires the target line to be unchanged, so a blank-line comment whose surrounding lines shifted is no longer found. `--commit` path resolution follows leading directories only until one lands in the repo.
+- Beyond the brief: an unchanged `tdb edit` buffer is a no-op (used to bump UPDATED).
+- r5 note: the TUI resolve toggle already uses the 387 status rule; new RND item in r5 moves it onto UpdateComment (RVW 1797091408091).
