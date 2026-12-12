@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/mattduck/diffyduck/pkg/gitenv"
 )
 
 func envTestComment() *Comment {
@@ -42,6 +44,15 @@ func TestStoreWithoutDirHonoursGitDir(t *testing.T) {
 	cwdRepo := setupTestRepo(t)
 	target := setupTestRepo(t)
 	t.Chdir(cwdRepo)
+	// The store inherits the environment here, so clear any other inherited
+	// repo override (e.g. GIT_OBJECT_DIRECTORY) that would send the fixture's
+	// writes to a real repository.
+	for _, v := range gitenv.RepoVars {
+		if _, ok := os.LookupEnv(v); ok {
+			t.Setenv(v, "")
+			os.Unsetenv(v)
+		}
+	}
 	t.Setenv("GIT_DIR", filepath.Join(target, ".git"))
 	t.Setenv("GIT_WORK_TREE", target)
 

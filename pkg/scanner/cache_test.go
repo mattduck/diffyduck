@@ -593,3 +593,20 @@ func TestRepoCache_FileIsPrivate(t *testing.T) {
 		t.Fatalf("cache mode %o, want 600", perm)
 	}
 }
+
+// git -C "" stays in the current directory, so OpenRepoCache("") must not
+// follow an inherited GIT_DIR/GIT_WORK_TREE to another checkout's cache.
+func TestOpenRepoCacheEmptyDirIgnoresInheritedGitDir(t *testing.T) {
+	cwdRepo := newRepo(t, map[string]string{"a.go": "package a\n"})
+	other := newRepo(t, map[string]string{"b.go": "package b\n"})
+	t.Chdir(cwdRepo)
+	t.Setenv("GIT_DIR", filepath.Join(other, ".git"))
+	t.Setenv("GIT_WORK_TREE", other)
+	c, err := OpenRepoCache("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.root != cwdRepo {
+		t.Errorf("root = %q, want the current directory's repo %q", c.root, cwdRepo)
+	}
+}

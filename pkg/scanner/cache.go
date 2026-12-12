@@ -107,8 +107,9 @@ type cachedMatch struct {
 // other-version cache file starts empty. It returns an error only if git
 // fails, e.g. when dir is not in a work tree.
 //
-// Git runs with -C dir and without inherited GIT_DIR, GIT_WORK_TREE and
-// GIT_INDEX_FILE, so an inherited environment cannot point it at another repo.
+// Git runs with -C dir and without the inherited repo-location variables
+// (gitenv.RepoVars), so an inherited environment cannot point it at another
+// repo.
 func OpenRepoCache(dir string) (*RepoCache, error) {
 	var (
 		wg                     sync.WaitGroup
@@ -171,7 +172,9 @@ func OpenRepoCache(dir string) (*RepoCache, error) {
 // gitOutput runs git -C dir with a sanitised environment and returns stdout.
 func gitOutput(dir string, args ...string) ([]byte, error) {
 	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
-	cmd.Env = gitenv.For(dir, "GIT_OPTIONAL_LOCKS=0")
+	// Strip even when dir is "": git -C "" stays in the current directory, so
+	// an inherited GIT_DIR or GIT_WORK_TREE must not move it to another repo.
+	cmd.Env = append(gitenv.Strip(os.Environ()), "GIT_OPTIONAL_LOCKS=0")
 	out, err := cmd.Output()
 	if err != nil {
 		var exitErr *exec.ExitError

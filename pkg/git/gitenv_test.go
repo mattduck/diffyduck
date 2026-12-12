@@ -47,12 +47,12 @@ func TestCommandWithEnvKeepsInheritedEnvWithoutDir(t *testing.T) {
 	t.Setenv("DFD_TEST_SENTINEL", "1")
 	cmd := New().commandWithEnv([]string{"GIT_INDEX_FILE=/tmp/idx"}, "status")
 	if !slices.Contains(cmd.Env, "DFD_TEST_SENTINEL=1") {
-		t.Errorf("commandWithEnv dropped the inherited environment: %q", cmd.Env)
+		t.Errorf("commandWithEnv dropped the inherited environment (%d entries)", len(cmd.Env))
 	}
 	if home := os.Getenv("HOME"); home != "" && !slices.Contains(cmd.Env, "HOME="+home) {
 		t.Errorf("commandWithEnv dropped HOME")
 	}
 	if !slices.Contains(cmd.Env, "GIT_INDEX_FILE=/tmp/idx") {
-		t.Errorf("commandWithEnv lost the override: %q", cmd.Env)
+		t.Errorf("commandWithEnv lost the GIT_INDEX_FILE override")
 	}
 }

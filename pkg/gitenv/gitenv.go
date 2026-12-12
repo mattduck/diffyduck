@@ -11,7 +11,7 @@ import (
 )
 
 // RepoVars are the variables that point git at a repository, its object
-// store, its index or a part of its ref namespace. When a command is pinned
+// store, its index or a part of its ref namespace, plus GIT_QUARANTINE_PATH. When a command is pinned
 // to a directory, an inherited value (a pre-commit hook sets GIT_DIR and
 // GIT_INDEX_FILE, a linked worktree may carry GIT_COMMON_DIR) would send it
 // to a different repository, so they are all stripped together.
@@ -27,6 +27,9 @@ var RepoVars = []string{
 	"GIT_SHALLOW_FILE",
 	"GIT_NAMESPACE",
 	"GIT_PREFIX",
+	// Not a location, but git refuses every ref update while it is set (a
+	// pre-receive hook exports it), even in a different repository.
+	"GIT_QUARANTINE_PATH",
 }
 
 // Strip returns environ without any of RepoVars. Every other variable
