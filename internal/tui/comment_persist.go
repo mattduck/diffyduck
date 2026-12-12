@@ -311,9 +311,10 @@ func (m *Model) persistComment(key commentKey, text string) *ticketdb.Comment {
 	}
 
 	// Preserve created time from existing comment, or set for new
+	var existing *ticketdb.Comment
 	if existingID == "" {
 		c.Created = now
-	} else if existing := m.findCommentInThread(key, existingID); existing != nil {
+	} else if existing = m.findCommentInThread(key, existingID); existing != nil {
 		c.Created = existing.Created
 	}
 
@@ -324,9 +325,10 @@ func (m *Model) persistComment(key commentKey, text string) *ticketdb.Comment {
 		}
 	}
 
-	// Get commit SHA if viewing a specific commit
-	if len(m.commits) > 0 && m.commits[0].Info.SHA != "" {
-		c.CommitSHA = m.commits[0].Info.SHA
+	// Get the SHA of the commit holding the line (in a log, each file
+	// belongs to one of several commits).
+	if ci := m.commitForFile(key.fileIndex); ci < len(m.commits) && m.commits[ci].Info.SHA != "" {
+		c.CommitSHA = m.commits[ci].Info.SHA
 	}
 
 	// Record branch tip when not viewing a specific commit
@@ -334,6 +336,21 @@ func (m *Model) persistComment(key commentKey, text string) *ticketdb.Comment {
 		if head, err := m.git.RevParse("HEAD"); err == nil {
 			c.BranchHead = head
 		}
+	}
+
+	// Viewing a pull request: the comment belongs to the PR's branch, not
+	// whatever happens to be checked out.
+	if m.pr != nil {
+		c.Branch = m.pr.Branch
+		c.BranchHead = m.pr.HeadOID
+		c.PRRemote = m.pr.Repo
+		c.PR = m.pr.Number
+	} else if existing != nil && existing.PR > 0 {
+		// Editing a PR comment outside a PR view keeps its PR provenance.
+		c.Branch = existing.Branch
+		c.BranchHead = existing.BranchHead
+		c.PRRemote = existing.PRRemote
+		c.PR = existing.PR
 	}
 
 	// Write to store

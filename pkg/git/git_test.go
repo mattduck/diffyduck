@@ -1,6 +1,7 @@
 package git
 
 import (
+	"context"
 	"errors"
 	"os"
 	"os/exec"
@@ -1578,4 +1579,99 @@ func TestMockGit_HasConflicts(t *testing.T) {
 
 	mock.HasConflictsVal = true
 	assert.True(t, mock.HasConflicts())
+}
+
+func TestRemoteURLsUpstreamFetch(t *testing.T) {
+	root := t.TempDir()
+	remote := root + "/remote.git"
+	work := root + "/work"
+	runGit(t, root, "init", "-q", "--bare", "-b", "main", remote)
+	runGit(t, root, "init", "-q", "-b", "main", work)
+	runGit(t, work, "config", "user.email", "test@test.com")
+	runGit(t, work, "config", "user.name", "Test")
+	writeFile(t, work, "a.txt", "a\n")
+	runGit(t, work, "add", "a.txt")
+	runGit(t, work, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "a")
+	runGit(t, work, "push", "-q", remote, "main:refs/pull/3/head")
+	sha := strings.TrimSpace(runGit(t, work, "rev-parse", "HEAD"))
+
+	clone := root + "/clone"
+	runGit(t, root, "init", "-q", "-b", "main", clone)
+	runGit(t, clone, "remote", "add", "origin", remote)
+	runGit(t, clone, "remote", "add", "gh", "https://example.com/o/r.git")
+	runGit(t, clone, "config", "branch.main.remote", "origin")
+	runGit(t, clone, "config", "branch.main.merge", "refs/heads/feature")
+
+	g := NewWithDir(clone)
+	urls, err := g.RemoteURLs()
+	require.NoError(t, err)
+	assert.Equal(t, map[string]string{"origin": remote, "gh": "https://example.com/o/r.git"}, urls)
+
+	r, m, err := g.BranchUpstream("main")
+	require.NoError(t, err)
+	assert.Equal(t, "origin", r)
+	assert.Equal(t, "refs/heads/feature", m)
+	r, m, err = g.BranchUpstream("nope")
+	require.NoError(t, err)
+	assert.Empty(t, r)
+	assert.Empty(t, m)
+
+	assert.False(t, g.HasCommit(sha))
+	require.NoError(t, g.Fetch(context.Background(), "origin", "+refs/pull/3/head:refs/dfd/remotes/origin/pull/3/head"))
+	assert.True(t, g.HasCommit(sha))
+	got, err := g.RevParse("refs/dfd/remotes/origin/pull/3/head")
+	require.NoError(t, err)
+	assert.Equal(t, sha, got)
+
+	err = g.Fetch(context.Background(), "origin", "refs/pull/999/head")
+	assert.Error(t, err)
+}
+
+func TestRefBlobAndCompareAndSwap(t *testing.T) {
+	dir := t.TempDir()
+	runGit(t, dir, "init", "-q", "-b", "main")
+	g := NewWithDir(dir)
+	const ref = "refs/dfd/test"
+
+	oid, data, err := g.ReadRefBlob(ref)
+	require.NoError(t, err)
+	assert.Equal(t, "", oid, "missing ref")
+	assert.Nil(t, data)
+
+	a, err := g.WriteBlob([]byte("one\n"))
+	require.NoError(t, err)
+	b, err := g.WriteBlob([]byte("two"))
+	require.NoError(t, err)
+
+	swapped, err := g.CompareAndSwapRef(ref, a, "", "create")
+	require.NoError(t, err)
+	assert.True(t, swapped)
+	oid, data, err = g.ReadRefBlob(ref)
+	require.NoError(t, err)
+	assert.Equal(t, a, oid)
+	assert.Equal(t, "one\n", string(data), "a trailing newline in the blob is kept")
+
+	swapped, err = g.CompareAndSwapRef(ref, b, "", "create again")
+	require.NoError(t, err)
+	assert.False(t, swapped, "ref exists: a conflict, not an error")
+	swapped, err = g.CompareAndSwapRef(ref, b, b, "wrong old value")
+	require.NoError(t, err)
+	assert.False(t, swapped)
+	swapped, err = g.CompareAndSwapRef(ref, b, a, "update")
+	require.NoError(t, err)
+	assert.True(t, swapped)
+
+	_, err = g.CompareAndSwapRef("refs/dfd/bad..name", b, "", "bad")
+	assert.Error(t, err, "a real failure is an error")
+
+	// A ref at a non-blob returns its oid and no data.
+	writeFile(t, dir, "a.txt", "a\n")
+	runGit(t, dir, "add", "a.txt")
+	runGit(t, dir, "-c", "user.name=T", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "a")
+	head := strings.TrimSpace(runGit(t, dir, "rev-parse", "HEAD"))
+	require.NoError(t, g.UpdateRef(ref, head))
+	oid, data, err = g.ReadRefBlob(ref)
+	require.NoError(t, err)
+	assert.Equal(t, head, oid)
+	assert.Nil(t, data)
 }

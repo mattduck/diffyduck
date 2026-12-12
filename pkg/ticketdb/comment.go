@@ -48,11 +48,20 @@ type Comment struct {
 	// CommitSHA is the commit that was being viewed when the comment was created.
 	CommitSHA string
 
-	// Branch is the branch that was checked out when the comment was created.
+	// Branch is the branch the comment was made against: the checked-out
+	// branch, or the pull request's head branch when made while viewing a PR.
 	Branch string
 
-	// BranchHead is the tip commit of the branch when the comment was created.
+	// BranchHead is the tip commit of that branch when the comment was created.
 	BranchHead string
+
+	// PRRemote identifies the repo of the pull request the comment was made
+	// on, as host/owner/repo (e.g. github.com/owner/repo). Empty unless the
+	// comment was made while viewing a PR. (Serialized as PR_REMOTE:.)
+	PRRemote string
+
+	// PR is the number of that pull request; 0 when none. (Serialized as PR:.)
+	PR int
 
 	// Resolved marks the comment as resolved (addressed/done).
 	Resolved bool
@@ -188,6 +197,8 @@ func isKnownMetadataField(s string) bool {
 		strings.HasPrefix(s, "BRANCH:") ||
 		strings.HasPrefix(s, "BRANCH_HEAD:") ||
 		strings.HasPrefix(s, "HEAD:") ||
+		strings.HasPrefix(s, "PR_REMOTE:") ||
+		isPRNumberField(s) ||
 		strings.HasPrefix(s, "FILE:") ||
 		strings.HasPrefix(s, "LINE:") ||
 		strings.HasPrefix(s, "ANCHOR:") ||
@@ -200,6 +211,22 @@ func isKnownMetadataField(s string) bool {
 		strings.HasPrefix(s, "SCOPE:") ||
 		strings.HasPrefix(s, "TICKET:") ||
 		strings.HasPrefix(s, "RESOLVED:")
+}
+
+// isPRNumberField reports whether s is a "PR: <number>" metadata line. It is
+// matched exactly, not by prefix, so legacy comment text starting "PR: ..."
+// does not end the comment section.
+func isPRNumberField(s string) bool {
+	v, ok := strings.CutPrefix(s, "PR: ")
+	if !ok || v == "" {
+		return false
+	}
+	for _, r := range v {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 // looksLikeMetadataField reports whether s looks like an unknown metadata
@@ -279,6 +306,12 @@ func (c *Comment) Serialize() string {
 	}
 	if c.BranchHead != "" {
 		b.WriteString(fmt.Sprintf("# BRANCH_HEAD: %s\n", c.BranchHead))
+	}
+	if c.PRRemote != "" {
+		b.WriteString(fmt.Sprintf("# PR_REMOTE: %s\n", c.PRRemote))
+	}
+	if c.PR > 0 {
+		b.WriteString(fmt.Sprintf("# PR: %d\n", c.PR))
 	}
 	if c.Author != "" {
 		b.WriteString(fmt.Sprintf("# AUTHOR: %s\n", c.Author))
@@ -394,6 +427,16 @@ func ParseComment(id string, data string) (*Comment, error) {
 		}
 		if strings.HasPrefix(line, "# BRANCH_HEAD: ") {
 			c.BranchHead = strings.TrimPrefix(line, "# BRANCH_HEAD: ")
+			continue
+		}
+		if strings.HasPrefix(line, "# PR_REMOTE: ") {
+			c.PRRemote = strings.TrimPrefix(line, "# PR_REMOTE: ")
+			continue
+		}
+		if strings.HasPrefix(line, "# PR: ") {
+			if n, err := strconv.Atoi(strings.TrimPrefix(line, "# PR: ")); err == nil {
+				c.PR = n
+			}
 			continue
 		}
 		if strings.HasPrefix(line, "# HEAD: ") {

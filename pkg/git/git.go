@@ -1,6 +1,7 @@
 package git
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"os"
@@ -1532,4 +1533,148 @@ func (e *GitError) Error() string {
 		return e.Command + ": " + e.Stderr
 	}
 	return e.Command + " failed"
+}
+
+// RemoteURLs returns the fetch URL of every configured remote, keyed by
+// remote name. URLs are as git would use them (url.<base>.insteadOf applied).
+func (g *RealGit) RemoteURLs() (map[string]string, error) {
+	out, err := g.command("remote").Output()
+	if err != nil {
+		if exitErr, ok := err.(*exec.ExitError); ok {
+			return nil, &GitError{Command: "git remote", Stderr: strings.TrimSpace(string(exitErr.Stderr))}
+		}
+		return nil, err
+	}
+	urls := make(map[string]string)
+	for _, name := range strings.Fields(string(out)) {
+		u, err := g.command("remote", "get-url", name).Output()
+		if err != nil {
+			continue
+		}
+		urls[name] = strings.TrimSpace(string(u))
+	}
+	return urls, nil
+}
+
+// BranchUpstream returns the upstream configured for a local branch: the
+// remote name and the merge ref on it (e.g. "origin", "refs/heads/feature").
+// Both are empty when the branch has no upstream.
+func (g *RealGit) BranchUpstream(branch string) (remote, merge string, err error) {
+	get := func(key string) string {
+		out, err := g.command("config", "--get", key).Output()
+		if err != nil {
+			return ""
+		}
+		return strings.TrimSpace(string(out))
+	}
+	return get("branch." + branch + ".remote"), get("branch." + branch + ".merge"), nil
+}
+
+// Fetch runs `git fetch --no-tags <remote> <refspec>...`. A refspec may be a
+// full src:dst mapping or a bare object ID. The fetch is killed when ctx ends.
+func (g *RealGit) Fetch(ctx context.Context, remote string, refspecs ...string) error {
+	args := append([]string{"fetch", "--quiet", "--no-tags", remote}, refspecs...)
+	cmd := exec.CommandContext(ctx, "git", args...)
+	if g.Dir != "" {
+		cmd.Dir = g.Dir
+		cmd.Env = cleanGitEnv(os.Environ())
+	}
+	// git fetch spawns helpers (remote-https, credential helpers) that can
+	// hold the output pipe open after git itself is killed.
+	cmd.WaitDelay = 5 * time.Second
+	if out, err := cmd.CombinedOutput(); err != nil {
+		if ctx.Err() != nil {
+			return &GitError{Command: "git fetch " + remote, Stderr: ctx.Err().Error()}
+		}
+		return &GitError{Command: "git fetch " + remote, Stderr: strings.TrimSpace(string(out))}
+	}
+	return nil
+}
+
+// HasCommit reports whether oid names a commit present in the local object
+// store.
+func (g *RealGit) HasCommit(oid string) bool {
+	return g.command("cat-file", "-e", oid+"^{commit}").Run() == nil
+}
+
+// ReadRefBlob reads the blob ref points at with one `git cat-file --batch`.
+// It returns oid "" and no error when ref does not exist. When ref points at
+// something other than a blob, it returns that object's oid and nil data, so
+// a caller doing compare-and-swap can still replace it.
+func (g *RealGit) ReadRefBlob(ref string) (oid string, data []byte, err error) {
+	cmd := g.command("cat-file", "--batch")
+	cmd.Stdin = strings.NewReader(ref + "\n")
+	out, err := cmd.Output()
+	if err != nil {
+		if exitErr, ok := err.(*exec.ExitError); ok {
+			return "", nil, &GitError{Command: "git cat-file --batch", Stderr: strings.TrimSpace(string(exitErr.Stderr))}
+		}
+		return "", nil, err
+	}
+	header, body, _ := strings.Cut(string(out), "\n")
+	fields := strings.Fields(header)
+	if len(fields) == 2 && fields[1] == "missing" {
+		return "", nil, nil
+	}
+	if len(fields) != 3 {
+		return "", nil, &GitError{Command: "git cat-file --batch", Stderr: "unexpected output: " + header}
+	}
+	if fields[1] != "blob" {
+		return fields[0], nil, nil
+	}
+	// The body is followed by a newline that is not part of the blob.
+	return fields[0], []byte(strings.TrimSuffix(body, "\n")), nil
+}
+
+// WriteBlob stores data as a blob and returns its oid.
+func (g *RealGit) WriteBlob(data []byte) (string, error) {
+	cmd := g.command("hash-object", "-w", "--stdin")
+	cmd.Stdin = strings.NewReader(string(data))
+	out, err := cmd.Output()
+	if err != nil {
+		if exitErr, ok := err.(*exec.ExitError); ok {
+			return "", &GitError{Command: "git hash-object", Stderr: strings.TrimSpace(string(exitErr.Stderr))}
+		}
+		return "", err
+	}
+	return strings.TrimSpace(string(out)), nil
+}
+
+// UpdateRef points ref at oid, creating it if needed.
+func (g *RealGit) UpdateRef(ref, oid string) error {
+	if out, err := g.command("update-ref", ref, oid).CombinedOutput(); err != nil {
+		return &GitError{Command: "git update-ref " + ref, Stderr: strings.TrimSpace(string(out))}
+	}
+	return nil
+}
+
+// CompareAndSwapRef points ref at newOID only if it currently points at
+// oldOID ("" means ref must not exist), recording reason in the ref's reflog
+// (--create-reflog: refs outside refs/heads etc. are not logged by default).
+// swapped is false with a nil error when ref did not match oldOID or another
+// process held its lock: the caller should re-read and retry. Any other
+// failure is an error.
+func (g *RealGit) CompareAndSwapRef(ref, newOID, oldOID, reason string) (swapped bool, err error) {
+	cmd := g.command("update-ref", "--create-reflog", "-m", reason, ref, newOID, oldOID)
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		return true, nil
+	}
+	msg := strings.TrimSpace(string(out))
+	if isRefConflict(msg) {
+		return false, nil
+	}
+	return false, &GitError{Command: "git update-ref " + ref, Stderr: msg}
+}
+
+// isRefConflict reports whether update-ref's stderr is a compare-and-swap
+// conflict (the ref exists, or is at another value, or another process holds
+// its lock) rather than a real failure. Same signatures as pkg/ticketdb.
+func isRefConflict(stderr string) bool {
+	if strings.Contains(stderr, "reference already exists") ||
+		strings.Contains(stderr, "but expected") {
+		return true
+	}
+	return strings.Contains(stderr, "cannot lock ref") &&
+		strings.Contains(stderr, "File exists")
 }

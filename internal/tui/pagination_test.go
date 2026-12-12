@@ -6,6 +6,7 @@ import (
 	"github.com/mattduck/diffyduck/pkg/git"
 	"github.com/mattduck/diffyduck/pkg/sidebyside"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func makeCommitSet(sha, subject string) sidebyside.CommitSet {
@@ -116,6 +117,36 @@ func TestFetchMoreCommits_ClampsToMaxCount(t *testing.T) {
 	assert.True(t, ok)
 	assert.NoError(t, loaded.Err)
 	assert.Len(t, loaded.Commits, 2, "should fetch exactly 2 commits (clamped by -n 3)")
+}
+
+func TestFetchMoreCommits_CarriesReloadGeneration(t *testing.T) {
+	mock := &git.MockGit{
+		LogPaths: []git.CommitWithPaths{
+			{Meta: &git.CommitMeta{SHA: "aaa"}, Files: []git.FilePath{{Path: "a.go"}}},
+			{Meta: &git.CommitMeta{SHA: "bbb"}, Files: []git.FilePath{{Path: "b.go"}}},
+		},
+	}
+	m := NewWithCommits(
+		[]sidebyside.CommitSet{makeCommitSet("aaa", "first")},
+		WithGit(mock),
+		WithPagination(1, 100),
+	)
+	m.spinnerTicking = true // prevent spinner from wrapping cmd in tea.Batch
+	m.reloadGen = 3         // after some reloads (R)
+
+	loaded, ok := m.fetchMoreCommits()().(MoreCommitsLoadedMsg)
+	require.True(t, ok)
+	require.NoError(t, loaded.Err)
+	assert.Equal(t, uint64(3), loaded.Gen, "a page requested now belongs to the current view")
+
+	newM, _ := m.Update(loaded)
+	got := newM.(Model)
+	assert.Len(t, got.commits, 2, "the page is appended, not dropped as stale")
+	assert.False(t, got.loadingMoreCommits)
+
+	count, ok := m.fetchTotalCommitCount()().(TotalCommitCountMsg)
+	require.True(t, ok)
+	assert.Equal(t, uint64(3), count.Gen)
 }
 
 func TestFetchMoreCommits_NilWhenAtLimit(t *testing.T) {

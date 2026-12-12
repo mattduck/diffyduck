@@ -100,11 +100,21 @@ type FileStats struct {
 type MoreCommitsLoadedMsg struct {
 	Commits []sidebyside.CommitSet // newly loaded commits
 	Err     error                  // error if loading failed
+	Gen     uint64                 // reload generation; stale messages are discarded
 }
 
 // TotalCommitCountMsg is sent when the total commit count has been fetched.
 type TotalCommitCountMsg struct {
-	Count int // total commits in repo, -1 if error
+	Count int    // total commits in repo, -1 if error
+	Gen   uint64 // reload generation; stale messages are discarded
+}
+
+// BackgroundCheckMsg carries the result of the startup background check
+// (WithBackgroundCheck).
+type BackgroundCheckMsg struct {
+	Text string // message for the status bar; empty when there is nothing to say
+	Err  error  // the check failed; shown as an error, the view is unaffected
+	Gen  uint64 // reload generation; a result from before a reload is dropped
 }
 
 // SnapshotCreatedMsg is sent when a snapshot has been created.

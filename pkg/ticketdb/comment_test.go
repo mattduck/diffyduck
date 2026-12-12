@@ -799,3 +799,54 @@ func TestParseCommentNewFieldsBackwardCompat(t *testing.T) {
 	assert.Empty(t, c.Scope)
 	assert.Equal(t, StatusOpen, c.EffectiveStatus())
 }
+
+func TestCommentPRFieldsRoundTrip(t *testing.T) {
+	c := &Comment{
+		ID: "1", Text: "PR: looks off", File: "a.go", Line: 1,
+		Created: time.Now().UTC().Truncate(time.Second), Updated: time.Now().UTC().Truncate(time.Second),
+		Branch: "feat", BranchHead: "abc", PRRemote: "github.com/o/r", PR: 123,
+	}
+	s := c.Serialize()
+	if !strings.Contains(s, "# PR_REMOTE: github.com/o/r\n") || !strings.Contains(s, "# PR: 123\n") {
+		t.Fatalf("serialized missing PR fields:\n%s", s)
+	}
+	parsed, err := ParseComment("1", s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if parsed.PRRemote != "github.com/o/r" || parsed.PR != 123 {
+		t.Errorf("PR fields: got %q/%d", parsed.PRRemote, parsed.PR)
+	}
+	if parsed.Text != "PR: looks off" {
+		t.Errorf("text: got %q", parsed.Text)
+	}
+
+	plain := (&Comment{ID: "2", Text: "x", File: "a.go", Line: 1}).Serialize()
+	if strings.Contains(plain, "PR") {
+		t.Errorf("PR fields written for a non-PR comment:\n%s", plain)
+	}
+}
+
+func TestParseOldFormatPRTextNotMetadata(t *testing.T) {
+	// Legacy blob whose comment text has a line starting "PR:"; it must stay
+	// comment text rather than end the comment section.
+	data := `--- a/test.go
++++ b/test.go
+@@ -1,1 +1,1 @@
++code
+# ID: 701
+# COMMENT:
+# PR: check the rollout
+# It needs a migration
+# FILE: test.go
+# LINE: 3
+# CREATED: 2026-01-01T00:00:00Z
+`
+	c, err := ParseComment("701", data)
+	if err != nil {
+		t.Fatalf("ParseComment failed: %v", err)
+	}
+	assert.Equal(t, "PR: check the rollout\nIt needs a migration", c.Text)
+	assert.Equal(t, 0, c.PR)
+	assert.Equal(t, 3, c.Line)
+}

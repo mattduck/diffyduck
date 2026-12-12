@@ -31,9 +31,11 @@ update-golden:
 check: fmt-check vet lint cgo-free test
 
 # tdb and rpt must build without cgo: tree-sitter (cgo) is a dfd-only dependency.
-# This is a regression gate — neither tool should re-acquire a cgo import.
+# pkg/forge too, so tdb can import it later.
+# This is a regression gate — none of them should acquire a cgo import.
 cgo-free:
 	CGO_ENABLED=0 go build -o /dev/null ./cmd/tdb/ ./cmd/rpt/
+	CGO_ENABLED=0 go build ./pkg/forge/
 
 # Check formatting (fails if files need formatting)
 fmt-check:

@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/mattduck/diffyduck/pkg/git"
 	"github.com/mattduck/diffyduck/pkg/sidebyside"
 	"github.com/mattduck/diffyduck/pkg/ticketdb"
 )
@@ -781,4 +782,95 @@ func TestCommentPersistenceNoStore(t *testing.T) {
 	}
 
 	m.deletePersistedComment(key, "") // Should not panic
+}
+
+func TestPersistCommentTagsPR(t *testing.T) {
+	dir := setupTestRepo(t)
+	store := ticketdb.NewStore(dir)
+	pairs := []sidebyside.LinePair{
+		{Old: sidebyside.Line{Num: 1, Content: "a", Type: sidebyside.Context}, New: sidebyside.Line{Num: 1, Content: "a", Type: sidebyside.Context}},
+		{Old: sidebyside.Line{Num: 0, Type: sidebyside.Empty}, New: sidebyside.Line{Num: 2, Content: "b", Type: sidebyside.Added}},
+	}
+	files := []sidebyside.FilePair{{OldPath: "a/x.go", NewPath: "b/x.go", FoldLevel: sidebyside.FoldHunks, Pairs: pairs}}
+	key := commentKey{fileIndex: 0, newLineNum: 2}
+
+	pr := PRInfo{Repo: "github.com/o/r", Number: 42, Branch: "feat", HeadOID: "headsha"}
+	m := New(files, WithCommentStore(store), WithGit(&git.MockGit{}), WithPR(pr))
+	c := m.persistComment(key, "on the PR")
+	if c == nil {
+		t.Fatal("persistComment returned nil")
+	}
+	stored, err := store.ReadComment(c.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.Branch != "feat" || stored.BranchHead != "headsha" || stored.PRRemote != "github.com/o/r" || stored.PR != 42 {
+		t.Errorf("PR tagging: got branch=%q head=%q remote=%q pr=%d", stored.Branch, stored.BranchHead, stored.PRRemote, stored.PR)
+	}
+
+	// Without a PR the fields stay empty.
+	m2 := New(files, WithCommentStore(store), WithGit(&git.MockGit{}))
+	c2 := m2.persistComment(key, "not on a PR")
+	if c2 == nil {
+		t.Fatal("persistComment returned nil")
+	}
+	if c2.PR != 0 || c2.PRRemote != "" {
+		t.Errorf("non-PR comment tagged: %+v", c2)
+	}
+}
+
+func TestPersistCommentEditKeepsPRProvenance(t *testing.T) {
+	dir := setupTestRepo(t)
+	store := ticketdb.NewStore(dir)
+	pairs := []sidebyside.LinePair{
+		{Old: sidebyside.Line{Num: 1, Content: "a", Type: sidebyside.Context}, New: sidebyside.Line{Num: 1, Content: "a", Type: sidebyside.Context}},
+	}
+	files := []sidebyside.FilePair{{OldPath: "a/x.go", NewPath: "b/x.go", FoldLevel: sidebyside.FoldHunks, Pairs: pairs}}
+	key := commentKey{fileIndex: 0, newLineNum: 1}
+
+	pr := PRInfo{Repo: "github.com/o/r", Number: 42, Branch: "feat", HeadOID: "headsha"}
+	m := New(files, WithCommentStore(store), WithGit(&git.MockGit{}), WithPR(pr))
+	c := m.persistComment(key, "on the PR")
+	if c == nil {
+		t.Fatal("persistComment returned nil")
+	}
+
+	// Edit it from a view with no PR.
+	m2 := New(files, WithCommentStore(store), WithGit(&git.MockGit{}))
+	m2.comments[key] = []*ticketdb.Comment{c}
+	m2.w().commentEditID = c.ID
+	edited := m2.persistComment(key, "edited")
+	if edited == nil {
+		t.Fatal("persistComment returned nil on edit")
+	}
+	stored, err := store.ReadComment(c.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.Text != "edited" || stored.PR != 42 || stored.PRRemote != "github.com/o/r" || stored.Branch != "feat" || stored.BranchHead != "headsha" {
+		t.Errorf("edit lost PR provenance: %+v", stored)
+	}
+}
+
+func TestPersistCommentRecordsCommitHoldingLine(t *testing.T) {
+	dir := setupTestRepo(t)
+	store := ticketdb.NewStore(dir)
+	file := func(path string) sidebyside.FilePair {
+		return sidebyside.FilePair{OldPath: "a/" + path, NewPath: "b/" + path, FoldLevel: sidebyside.FoldHunks,
+			Pairs: []sidebyside.LinePair{{Old: sidebyside.Line{Num: 1, Content: "a", Type: sidebyside.Context}, New: sidebyside.Line{Num: 1, Content: "a", Type: sidebyside.Context}}}}
+	}
+	commits := []sidebyside.CommitSet{
+		{Info: sidebyside.CommitInfo{SHA: "first"}, Files: []sidebyside.FilePair{file("x.go")}, FilesLoaded: true},
+		{Info: sidebyside.CommitInfo{SHA: "second"}, Files: []sidebyside.FilePair{file("y.go"), file("z.go")}, FilesLoaded: true},
+	}
+	m := NewWithCommits(commits, WithCommentStore(store), WithGit(&git.MockGit{}))
+	for i, want := range []string{"first", "second", "second"} {
+		c := m.persistComment(commentKey{fileIndex: i, newLineNum: 1}, "note")
+		if c == nil {
+			t.Fatalf("file %d: persistComment returned nil", i)
+		}
+		if c.CommitSHA != want {
+			t.Errorf("file %d: CommitSHA = %q, want %q", i, c.CommitSHA, want)
+		}
+	}
 }

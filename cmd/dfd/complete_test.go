@@ -183,6 +183,16 @@ func TestGenerateCompletions(t *testing.T) {
 			wantContain: []string{"diff", "show", "log", "branch", "status", "config", "list", "add", "edit"},
 		},
 		{
+			name:        "pr and pr: offered as a ref",
+			words:       []string{"log", "p"},
+			wantContain: []string{"pr", "pr:"},
+		},
+		{
+			name:        "pr: offered for diff",
+			words:       []string{"diff", ""},
+			wantContain: []string{"pr:", "main"},
+		},
+		{
 			name:        "partial subcommand",
 			words:       []string{"di"},
 			wantContain: []string{"diff"},
