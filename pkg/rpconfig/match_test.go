@@ -204,3 +204,14 @@ func TestNewMatcherInvalidGlob(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 }
+
+// "**" matches a filename holding a newline (RVW 1797153439896).
+func TestGlobDoubleStarMatchesNewline(t *testing.T) {
+	re, err := globToRegexp("src/**")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !re.MatchString("src/draft\nreview.go") {
+		t.Error(`"src/**" did not match a name holding a newline`)
+	}
+}

@@ -291,3 +291,26 @@ func TestBuildFileChanges_QuotedHeaderPath(t *testing.T) {
 	assert.Contains(t, out, `"draft\n  review.go"`)
 	assert.NotContains(t, out, "\n  review.go")
 }
+
+// A pure rename of C-quoted names has only rename metadata, and a mode-only
+// change only the diff --git header; both give the real names
+// (RVW 1797153374878, RVW 1797153375209).
+func TestBuildFileChanges_QuotedRenameAndModeChange(t *testing.T) {
+	raw := "diff --git \"a/old\\nname.go\" \"b/new\\nname.go\"\n" +
+		"similarity index 100%\n" +
+		"rename from \"old\\nname.go\"\n" +
+		"rename to \"new\\nname.go\"\n" +
+		"diff --git \"a/draft\\nreview.sh\" \"b/draft\\nreview.sh\"\n" +
+		"old mode 100644\n" +
+		"new mode 100755\n"
+	parsed, err := diff.Parse(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	changes := BuildFileChanges(parsed, nil, nil, nil, false, 0)
+	if assert.Len(t, changes, 2) {
+		assert.Equal(t, "new\nname.go", changes[0].Path)
+		assert.Equal(t, "old\nname.go", changes[0].OldPath)
+		assert.Equal(t, "draft\nreview.sh", changes[1].Path)
+	}
+}

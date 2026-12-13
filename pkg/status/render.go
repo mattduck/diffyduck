@@ -675,9 +675,10 @@ func ReadWorkingFile(workDir string) func(path string) (string, error) {
 		case !info.Mode().IsRegular():
 			return "", fmt.Errorf("%s: not a regular file", fullPath)
 		}
-		// Open non-blocking and re-check through the descriptor, so a FIFO
-		// swapped in after the Lstat can't block the read either.
-		f, err := os.OpenFile(fullPath, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+		// Open non-blocking and without following a link, then re-check
+		// through the descriptor, so a FIFO or symlink swapped in after the
+		// Lstat can't block the read or redirect it.
+		f, err := os.OpenFile(fullPath, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0)
 		if err != nil {
 			return "", err
 		}
@@ -704,6 +705,14 @@ func diffHeaderPath(p, prefix string) string {
 		return p
 	}
 	p = strings.TrimSuffix(p, "\t")
+	// rename/copy metadata names reach here as prefix + the quoted name.
+	if strings.HasPrefix(p, prefix+`"`) {
+		p = strings.TrimPrefix(p, prefix)
+		if u, err := strconv.Unquote(p); err == nil {
+			return u
+		}
+		return p
+	}
 	if len(p) >= 2 && p[0] == '"' {
 		if u, err := strconv.Unquote(p); err == nil {
 			p = u

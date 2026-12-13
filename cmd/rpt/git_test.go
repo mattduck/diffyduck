@@ -349,3 +349,25 @@ func TestPrintRuleFileGroupsQuotesControlCharacters(t *testing.T) {
 		t.Errorf("got %q, want %q", buf.String(), want)
 	}
 }
+
+// With only GIT_WORK_TREE set, git uses the repository found from the current
+// directory; diffedFiles lists that one's commit, not the work tree's own
+// repository's (RVW 1797153439556).
+func TestDiffedFilesHonoursWorkTreeWithoutGitDir(t *testing.T) {
+	a := newRptRepo(t, map[string]string{"from_a.go": "package a\n"})
+	b := newRptRepo(t, map[string]string{"from_b.go": "package b\n"})
+	t.Chdir(a)
+	t.Setenv("GIT_WORK_TREE", b)
+
+	root, err := gitTopLevel()
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := diffedFiles(root, nil, true, false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"from_a.go"}; !slices.Equal(rels(t, root, got), want) {
+		t.Errorf("show HEAD = %q, want %q (A's commit)", rels(t, root, got), want)
+	}
+}

@@ -116,36 +116,45 @@ func findSearchMatches(text, query string, overlapping bool) []searchMatch {
 			}
 		}
 	}
-	for i := 0; i < len(text); {
-		_, w := utf8.DecodeRuneInString(text[i:])
-		if end, ok := foldPrefixAt(text, i, query); ok {
-			matches = append(matches, searchMatch{i, end})
-			if !overlapping {
-				i = end
-				continue
-			}
+	// Lowercase rune by rune, recording where each lowered byte's rune
+	// starts in text, then search the lowered copy with strings.Index (linear,
+	// not a rune-by-rune retry at every start) and map each match back.
+	ltext, offs := foldWithOffsets(text)
+	lquery, _ := foldWithOffsets(query)
+	pos := 0
+	for {
+		idx := strings.Index(ltext[pos:], lquery)
+		if idx == -1 {
+			return matches
 		}
-		i += w
+		start := pos + idx
+		end := start + len(lquery)
+		matches = append(matches, searchMatch{offs[start], offs[end]})
+		if overlapping {
+			_, w := utf8.DecodeRuneInString(ltext[start:])
+			pos = start + w
+		} else {
+			pos = end
+		}
 	}
-	return matches
 }
 
-// foldPrefixAt reports whether text from byte i starts with query when both
-// are lowercased rune by rune (as strings.ToLower does), and where in text
-// the match ends.
-func foldPrefixAt(text string, i int, query string) (int, bool) {
-	j := i
-	for _, qr := range query {
-		if j >= len(text) {
-			return 0, false
+// foldWithOffsets returns s lowercased rune by rune (an invalid byte becomes
+// U+FFFD) and, for each byte of the result that starts a rune (and for its
+// end), the offset in s of the rune it came from. A match of a lowercased
+// query in the result starts and ends on rune starts, so both ends map back.
+func foldWithOffsets(s string) (string, []int) {
+	var b strings.Builder
+	b.Grow(len(s))
+	offs := make([]int, 0, len(s)+1)
+	for i, r := range s {
+		n, _ := b.WriteRune(unicode.ToLower(r))
+		for k := 0; k < n; k++ {
+			offs = append(offs, i)
 		}
-		tr, w := utf8.DecodeRuneInString(text[j:])
-		if unicode.ToLower(tr) != unicode.ToLower(qr) {
-			return 0, false
-		}
-		j += w
 	}
-	return j, true
+	offs = append(offs, len(s))
+	return b.String(), offs
 }
 
 // findMatchColsOnRowSide finds all match column positions on a given row for a specific side.

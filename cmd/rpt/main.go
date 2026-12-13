@@ -1485,6 +1485,15 @@ func inheritedRepoEnv() []string {
 			env[i] = name + "=" + abs
 		}
 	}
+	// A GIT_WORK_TREE without GIT_DIR uses the repository discovered from the
+	// current directory; after -C <work tree> git would discover the work
+	// tree's own instead, so pin the one found here.
+	if os.Getenv("GIT_WORK_TREE") != "" && os.Getenv("GIT_DIR") == "" {
+		cmd := exec.Command("git", "rev-parse", "--absolute-git-dir")
+		if out, err := cmd.Output(); err == nil {
+			env = append(env, "GIT_DIR="+strings.TrimSuffix(string(out), "\n"))
+		}
+	}
 	return env
 }
 

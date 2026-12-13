@@ -53,15 +53,27 @@ func (g *RealGit) command(args ...string) *exec.Cmd {
 	if g.Dir != "" {
 		cmd.Dir = g.Dir
 	}
-	cmd.Env = gitenv.For(g.Dir)
+	cmd.Env = gitenv.For(g.Dir, literalPathspecEnv(args)...)
 	return cmd
+}
+
+// literalPathspecEnv returns GIT_LITERAL_PATHSPECS=0 when args carry a
+// pathspec from LiteralPathspecs: an inherited GIT_LITERAL_PATHSPECS=1 turns
+// off magic parsing, so ":(top,literal)a.go" would name a file of that name.
+func literalPathspecEnv(args []string) []string {
+	for _, a := range args {
+		if strings.HasPrefix(a, literalPathspecMagic) {
+			return []string{"GIT_LITERAL_PATHSPECS=0"}
+		}
+	}
+	return nil
 }
 
 // commandWithEnv is like command but adds extra env vars on top of the
 // inherited environment. Used by CreateSnapshot which needs GIT_INDEX_FILE set.
 func (g *RealGit) commandWithEnv(env []string, args ...string) *exec.Cmd {
 	cmd := g.command(args...)
-	cmd.Env = gitenv.For(g.Dir, env...)
+	cmd.Env = gitenv.For(g.Dir, append(env, literalPathspecEnv(args)...)...)
 	return cmd
 }
 
@@ -140,13 +152,17 @@ func (g *RealGit) MergeConflictFiles(sha string, pathspec ...string) ([]string, 
 // LiteralPathspecs turns repo-relative paths, as git listed them, into
 // pathspecs that name exactly those paths: rooted at the top of the work
 // tree whatever the current directory, with glob characters taken literally.
+// RealGit runs a command given one with GIT_LITERAL_PATHSPECS=0, so an
+// inherited GIT_LITERAL_PATHSPECS=1 can't disable the magic.
 func LiteralPathspecs(paths []string) []string {
 	out := make([]string, len(paths))
 	for i, p := range paths {
-		out[i] = ":(top,literal)" + p
+		out[i] = literalPathspecMagic + p
 	}
 	return out
 }
+
+const literalPathspecMagic = ":(top,literal)"
 
 // ShowWithMeta returns both commit metadata and diff output for a given commit.
 // The first return value is the parsed commit metadata.
@@ -961,7 +977,8 @@ func (g *RealGit) seedIndex(path string) error {
 	if err != nil {
 		return fmt.Errorf("get index path: %w", err)
 	}
-	realIndex := strings.TrimSpace(string(out))
+	// Only the trailing newline: a path may itself end in a space.
+	realIndex := strings.TrimSuffix(string(out), "\n")
 	if !filepath.IsAbs(realIndex) && g.Dir != "" {
 		realIndex = filepath.Join(g.Dir, realIndex)
 	}
@@ -1010,7 +1027,13 @@ func (g *RealGit) DiffWithUntracked(baseRef string, pathspec ...string) (string,
 			specs.WriteString(p)
 			specs.WriteByte(0)
 		}
-		cmd := g.commandWithEnv(env, "add", "--intent-to-add", "--pathspec-from-file=-", "--pathspec-file-nul")
+		addArgs := []string{"add", "--intent-to-add", "--pathspec-from-file=-", "--pathspec-file-nul"}
+		// In a sparse checkout, git add refuses an untracked file outside
+		// the cone unless told --sparse (git 2.34+, needed only here).
+		if sparse, _ := g.command("config", "--type=bool", "core.sparseCheckout").Output(); strings.TrimSpace(string(sparse)) == "true" {
+			addArgs = append(addArgs, "--sparse")
+		}
+		cmd := g.commandWithEnv(env, addArgs...)
 		cmd.Stdin = &specs
 		if out, err := cmd.CombinedOutput(); err != nil {
 			return "", fmt.Errorf("git add --intent-to-add: %s", strings.TrimSpace(string(out)))

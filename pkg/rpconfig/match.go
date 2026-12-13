@@ -22,7 +22,8 @@ import (
 // supported.
 func globToRegexp(pattern string) (*regexp.Regexp, error) {
 	var b strings.Builder
-	b.WriteByte('^')
+	// (?s): ".*" from "**" must match a newline in a filename too.
+	b.WriteString("(?s)^")
 	runes := []rune(pattern)
 	i := 0
 	for i < len(runes) {

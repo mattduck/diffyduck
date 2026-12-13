@@ -1,7 +1,9 @@
 package tui
 
 import (
+	"strings"
 	"testing"
+	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/mattduck/diffyduck/pkg/sidebyside"
@@ -1706,14 +1708,51 @@ func TestFindSearchMatches_LowercaseChangesByteLength(t *testing.T) {
 func TestHighlightSearch_LowercaseChangesByteLength(t *testing.T) {
 	m := makeSearchTestModel([]string{"ȺȺȺx.go"})
 	m.searchQuery = "go"
+	base := func(s string, _ int) string { return "<" + s + ">" }
 	assert.NotPanics(t, func() {
-		out := m.highlightSearchInVisibleStyled("ȺȺȺx.go", true, 0, 0, 0, nil)
-		assert.Contains(t, out, "ȺȺȺx.")
+		out := m.highlightSearchInVisibleStyled("ȺȺȺx.go", true, 0, 0, 0, base)
+		assert.Equal(t, "<ȺȺȺx.>"+searchCurrentMatchStyle.Render("go"), out)
 	})
 	matches := m.findMatchesInText("ȺȺȺx.go", true, 0)
 	if assert.Len(t, matches, 1) {
 		assert.Equal(t, 8, matches[0].Col)
 		assert.Equal(t, 2, matches[0].Len)
 	}
-	assert.Len(t, m.findMatchColsOnRowSide(0, 0), 1)
+
+	// Navigation offsets on the content row, not the ASCII filename row.
+	contentRow := -1
+	for i, row := range m.buildRows() {
+		if searchableText(row, 0) == "ȺȺȺx.go" {
+			contentRow = i
+			break
+		}
+	}
+	if assert.NotEqual(t, -1, contentRow, "no row holds the fixture line") {
+		assert.Equal(t, []int{8}, m.findMatchColsOnRowSide(contentRow, 0))
+	}
+
+	// A lowercase query matches uppercase non-ASCII text, at its own offsets.
+	m.searchQuery = "ⱥx"
+	matches = m.findMatchesInText("ȺȺȺx.go", true, 0)
+	if assert.Len(t, matches, 1) {
+		assert.Equal(t, 4, matches[0].Col)
+		assert.Equal(t, 3, matches[0].Len)
+	}
+}
+
+// A long query against a long repetitive line finishes promptly: the matcher
+// must not retry the query at every byte (RVW 1797153375561).
+func TestFindSearchMatches_LongRepetitiveTextIsLinear(t *testing.T) {
+	text := strings.Repeat("a", 1_000_000) + "b"
+	query := strings.Repeat("a", 5_000) + "b"
+	done := make(chan []searchMatch, 1)
+	go func() { done <- findSearchMatches(text, query, true) }()
+	select {
+	case got := <-done:
+		if assert.Len(t, got, 1) {
+			assert.Equal(t, len(text), got[0].end)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("findSearchMatches took over 5s on a repetitive line")
+	}
 }

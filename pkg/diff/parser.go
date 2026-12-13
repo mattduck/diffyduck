@@ -18,7 +18,10 @@ var (
 	copyToRe       = regexp.MustCompile(`^copy to (.+)$`)
 	similarityRe   = regexp.MustCompile(`^similarity index (\d+)%`)
 	diffGitPathsRe = regexp.MustCompile(`^diff --git a/(.+) b/(.+)$`)
-	binaryFilesRe  = regexp.MustCompile(`^Binary files (.+) and (.+) differ$`)
+	// Both names C-quoted, prefix inside the quotes, as git writes a name
+	// holding a control character or a quote.
+	diffGitQuotedRe = regexp.MustCompile(`^diff --git ("a/(?:[^"\\]|\\.)*") ("b/(?:[^"\\]|\\.)*")$`)
+	binaryFilesRe   = regexp.MustCompile(`^Binary files (.+) and (.+) differ$`)
 )
 
 // Parse parses a unified diff string into a Diff structure.
@@ -79,7 +82,10 @@ func Parse(input string) (*Diff, error) {
 
 			// Extract fallback filenames from "diff --git a/X b/Y" header.
 			// These will be overridden by --- and +++ lines if present.
-			if m := diffGitPathsRe.FindStringSubmatch(line); m != nil {
+			if m := diffGitQuotedRe.FindStringSubmatch(line); m != nil {
+				currentFile.OldPath = m[1]
+				currentFile.NewPath = m[2]
+			} else if m := diffGitPathsRe.FindStringSubmatch(line); m != nil {
 				currentFile.OldPath = "a/" + m[1]
 				currentFile.NewPath = "b/" + m[2]
 			}

@@ -28,12 +28,22 @@ func TestGatherRows_StoreErrorWithFIFOSymlink(t *testing.T) {
 	}
 	cliGit(t, dir, "add", "stream.go")
 	cliGit(t, dir, "commit", "-qm", "link")
-	// refs/dfd/comments at a commit whose tree has no index blob.
-	cmd := exec.Command("git", "commit-tree", "4b825dc642cb6eb9a060e54bf8d69288fbee4904", "-m", "bad")
-	cmd.Dir = dir
-	cmd.Env = append(gitenv.Strip(os.Environ()),
+	// refs/dfd/comments at a commit whose tree has no index blob. The empty
+	// tree comes from mktree, so its ID uses the repository's hash.
+	env := append(gitenv.Strip(os.Environ()),
 		"GIT_AUTHOR_NAME=Test", "GIT_AUTHOR_EMAIL=test@test.com",
 		"GIT_COMMITTER_NAME=Test", "GIT_COMMITTER_EMAIL=test@test.com")
+	mktree := exec.Command("git", "mktree")
+	mktree.Dir = dir
+	mktree.Env = env
+	mktree.Stdin = strings.NewReader("")
+	tree, err := mktree.Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("git", "commit-tree", strings.TrimSpace(string(tree)), "-m", "bad")
+	cmd.Dir = dir
+	cmd.Env = env
 	out, err := cmd.Output()
 	if err != nil {
 		t.Fatal(err)
