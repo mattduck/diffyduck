@@ -908,8 +908,8 @@ func (g *RealGit) DiffNewFile(path string) (string, error) {
 }
 
 // diffNewSymlink returns the diff git prints for a new symlink at full (named
-// name in the header): mode 120000 and the link text as one line with no
-// trailing newline. It reads the link, never its target.
+// name in the header): mode 120000 and the link text as the file's content.
+// It reads the link, never its target.
 func (g *RealGit) diffNewSymlink(full, name string) (string, error) {
 	target, err := os.Readlink(full)
 	if err != nil {
@@ -937,7 +937,23 @@ func (g *RealGit) diffNewSymlink(full, name string) (string, error) {
 	}
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "diff --git %s %s\nnew file mode 120000\nindex %s..%s\n--- /dev/null\n+++ %s%s\n", a, b, zero, oid, b, tab)
-	fmt.Fprintf(&sb, "@@ -0,0 +1 @@\n+%s\n\\ No newline at end of file\n", target)
+	// The link text is the blob: one line per newline in it, and git's
+	// marker when it does not end in one.
+	lines := strings.SplitAfter(target, "\n")
+	if lines[len(lines)-1] == "" {
+		lines = lines[:len(lines)-1]
+	}
+	if len(lines) == 1 {
+		sb.WriteString("@@ -0,0 +1 @@\n")
+	} else {
+		fmt.Fprintf(&sb, "@@ -0,0 +1,%d @@\n", len(lines))
+	}
+	for _, l := range lines {
+		sb.WriteString("+" + l)
+	}
+	if !strings.HasSuffix(target, "\n") {
+		sb.WriteString("\n\\ No newline at end of file\n")
+	}
 	return sb.String(), nil
 }
 

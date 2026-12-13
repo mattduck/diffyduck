@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/mattduck/diffyduck/pkg/gitenv"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -57,6 +58,7 @@ func TestRealGit_DiffNewFile_SymlinkMatchesGit(t *testing.T) {
 		require.NoError(t, os.Symlink("../a.txt", filepath.Join(dir, name)))
 		cmd := exec.Command("git", "diff", "--no-index", "--", "/dev/null", name)
 		cmd.Dir = dir
+		cmd.Env = gitenv.Strip(os.Environ())
 		want, _ := cmd.Output() // exit 1: the files differ
 		require.Contains(t, string(want), "120000", name)
 
@@ -64,4 +66,24 @@ func TestRealGit_DiffNewFile_SymlinkMatchesGit(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, string(want), got, name)
 	}
+}
+
+// A link text holding newlines is diffed as that many lines, as git diffs a
+// blob: a two-line hunk, and the no-newline marker only when the text does
+// not end in one.
+func TestRealGit_DiffNewFile_SymlinkMultiLineTarget(t *testing.T) {
+	dir := initRepo(t)
+	commitFile(t, dir, "a.txt", "a\n", "A")
+	require.NoError(t, os.Symlink("x\ny", filepath.Join(dir, "two")))
+	require.NoError(t, os.Symlink("x\n", filepath.Join(dir, "one")))
+	g := NewWithDir(dir)
+
+	got, err := g.DiffNewFile("two")
+	require.NoError(t, err)
+	assert.Contains(t, got, "@@ -0,0 +1,2 @@\n+x\n+y\n\\ No newline at end of file\n")
+
+	got, err = g.DiffNewFile("one")
+	require.NoError(t, err)
+	assert.Contains(t, got, "@@ -0,0 +1 @@\n+x\n")
+	assert.NotContains(t, got, "No newline")
 }

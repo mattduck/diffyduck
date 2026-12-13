@@ -58,14 +58,28 @@ type cachedBranch struct {
 const maxCacheWriteAttempts = 10
 
 // find returns the PR numbered number in repo, matched by its canonical repo
-// or the repo it was looked up in.
+// or else by a repo it was looked up in. A canonical match wins, so an entry
+// that keeps a renamed repo's old name as a lookup repo does not hide the PR
+// of another repo that has since taken that name.
 func (d *cacheData) find(repo Repo, number int) *cachedPR {
-	for i := range d.PRs {
-		if c := &d.PRs[i]; c.Number == number && c.knownAs(repo) {
-			return c
-		}
+	if i := d.index(number, func(c *cachedPR) bool { return c.Repo.Same(repo) }); i >= 0 {
+		return &d.PRs[i]
+	}
+	if i := d.index(number, func(c *cachedPR) bool { return c.knownAs(repo) }); i >= 0 {
+		return &d.PRs[i]
 	}
 	return nil
+}
+
+// index returns the index of the first PR numbered number that match
+// accepts, or -1.
+func (d *cacheData) index(number int, match func(*cachedPR) bool) int {
+	for i := range d.PRs {
+		if d.PRs[i].Number == number && match(&d.PRs[i]) {
+			return i
+		}
+	}
+	return -1
 }
 
 // knownAs reports whether repo is c's canonical repo or one it was looked
@@ -129,11 +143,17 @@ func readCache(g Git) (string, *cacheData, error) {
 // found by its canonical pr.Repo and by every remote it was looked up
 // through, including one that still names a renamed repo.
 //
-// remote is the local remote the PR was fetched from. The head and base
-// recorded are what its LocalRefName and LocalBaseRefName hold when each
-// write is attempted, not pr's: a concurrent Resolve of the same PR may have
-// moved them since this one fetched, and Load needs the record to match
-// the refs. pr's are used only when a ref cannot be read.
+// remote is the local remote the PR was fetched from. A concurrent Resolve
+// of the same PR may have moved its LocalRefName since this one fetched
+// pr.HeadOID. If, when a write is attempted, that ref holds another head
+// and the cache already records that head, the record keeps that head and
+// its base, which the other Resolve recorded together; otherwise it takes
+// pr's. A head and a base from two fetches are never paired, so the worst a
+// race leaves is a Load miss, which refetches.
+//
+// When lookup redirected to pr.Repo (a renamed repo), an entry for the PR
+// recorded under lookup is from before the rename: it is merged into this
+// one rather than left to shadow it.
 //
 // It is a read-modify-write with compare-and-swap on the ref, retried a
 // bounded number of times when another process wrote in between.
@@ -151,25 +171,43 @@ func record(g Git, pr *PR, lookup Repo, remote, branch string) error {
 			HeadRefName:   pr.HeadRefName,
 			HeadRemoteRef: pr.HeadRemoteRef,
 		}
-		if oid, err := g.RevParse(LocalRefName(remote, pr.HeadRemoteRef)); err == nil {
-			entry.HeadOID = oid
+		// The entries this one replaces: the PR's under its canonical repo
+		// and, when lookup redirected to it, the PR's recorded under lookup
+		// before the rename (as its canonical repo, else as a lookup repo).
+		redirected := !lookup.IsZero() && !lookup.Same(pr.Repo)
+		replaced := func(c *cachedPR) bool {
+			return c.Repo.Same(pr.Repo) || redirected && c.Repo.Same(lookup)
 		}
-		if oid, err := g.RevParse(LocalBaseRefName(remote, pr.HeadRemoteRef)); err == nil {
-			entry.BaseOID = oid
+		if redirected && d.index(pr.Number, replaced) < 0 {
+			if i := d.index(pr.Number, func(c *cachedPR) bool { return c.knownAs(lookup) }); i >= 0 {
+				alias := d.PRs[i].Repo
+				replaced = func(c *cachedPR) bool { return c.Repo.Same(alias) }
+			}
 		}
-		c := d.find(pr.Repo, pr.Number)
-		if c == nil {
-			c = d.find(lookup, pr.Number)
+		var old []cachedPR
+		kept := make([]cachedPR, 0, len(d.PRs)+1)
+		for i := range d.PRs {
+			if d.PRs[i].Number == pr.Number && replaced(&d.PRs[i]) {
+				old = append(old, d.PRs[i])
+			} else {
+				kept = append(kept, d.PRs[i])
+			}
 		}
-		if c != nil {
-			entry.LookupRepos = c.LookupRepos
+		if moved, err := g.RevParse(LocalRefName(remote, pr.HeadRemoteRef)); err == nil && moved != pr.HeadOID {
+			for _, c := range old {
+				if c.HeadOID == moved {
+					entry.HeadOID, entry.BaseOID = c.HeadOID, c.BaseOID
+				}
+			}
+		}
+		for _, c := range old {
 			entry.addLookup(c.Repo) // the repo's old canonical name, after a rename
-			*c = entry
-		} else {
-			d.PRs = append(d.PRs, entry)
-			c = &d.PRs[len(d.PRs)-1]
+			for _, r := range c.LookupRepos {
+				entry.addLookup(r)
+			}
 		}
-		c.addLookup(lookup)
+		entry.addLookup(lookup)
+		d.PRs = append(kept, entry)
 		if branch != "" {
 			if b := d.findBranch(lookup, branch); b != nil {
 				b.Number = pr.Number

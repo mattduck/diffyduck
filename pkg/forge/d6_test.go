@@ -77,7 +77,8 @@ func TestLoadHitsThroughAnotherRemotesRefs(t *testing.T) {
 }
 
 // concurrentRefresh runs a second Resolve of the same PR (fetch h2, then
-// record) between this one's fetch and its record.
+// record) between this one's first cache write and its compare-and-swap, so
+// that write fails and record retries against the new cache.
 type concurrentRefresh struct {
 	githubURLs
 	t     *testing.T
@@ -87,22 +88,23 @@ type concurrentRefresh struct {
 	done  bool
 }
 
-func (c *concurrentRefresh) ReadRefBlob(ref string) (string, []byte, error) {
+func (c *concurrentRefresh) CompareAndSwapRef(ref, newOID, oldOID, reason string) (bool, error) {
 	if !c.done {
 		c.done = true
 		run(c.t, c.clone, "update-ref", LocalRefName("origin", c.pr.HeadRemoteRef), c.h2)
 		pr := *c.pr
 		pr.HeadOID = c.h2
 		if err := record(c.githubURLs, &pr, pr.Repo, "origin", ""); err != nil {
-			return "", nil, err
+			return false, err
 		}
 	}
-	return c.githubURLs.ReadRefBlob(ref)
+	return c.githubURLs.CompareAndSwapRef(ref, newOID, oldOID, reason)
 }
 
 // A refresh that fetched H1 and records after a concurrent one fetched and
 // recorded H2 records H2, which the head ref holds, so Load still hits
-// (RVW 2925033).
+// (RVW 2925033). The concurrent write lands after this one's first read, so
+// the head is chosen again on the retry (RVW 4610162).
 func TestRecordTakesHeadFromRefUnderCAS(t *testing.T) {
 	f := newPRFixture(t)
 	h2 := run(t, f.clone, "commit-tree", "-p", f.base, "-m", "H2", f.base+"^{tree}")
@@ -181,4 +183,103 @@ func TestResolveNoMergeBaseInFullClone(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "no common ancestor")
 	assert.NotContains(t, err.Error(), "shallow")
+}
+
+// A refresh that fetched H1/B1 and records after a concurrent one recorded
+// H2/B2, having overwritten the base ref with B1, keeps H2/B2 rather than
+// pairing H2 with B1; Load then misses on the base ref and refetches
+// (RVW 4588153).
+func TestRecordNeverPairsHeadAndBaseOfTwoFetches(t *testing.T) {
+	f := newPRFixture(t)
+	repo := Repo{Host: "github.com", Owner: "o", Name: "r"}
+	h2 := run(t, f.clone, "commit-tree", "-p", f.base, "-m", "H2", f.base+"^{tree}")
+	b1 := run(t, f.clone, "commit-tree", "-p", f.base, "-m", "B1", f.base+"^{tree}")
+	b2 := run(t, f.clone, "commit-tree", "-p", f.base, "-m", "B2", f.base+"^{tree}")
+	pr := &PR{Repo: repo, Number: 7, HeadRefName: "feat", HeadRemoteRef: "refs/pull/7/head"}
+	headRef, baseRef := LocalRefName("origin", pr.HeadRemoteRef), LocalBaseRefName("origin", pr.HeadRemoteRef)
+
+	other := *pr
+	other.HeadOID, other.BaseOID = h2, b2
+	run(t, f.clone, "update-ref", headRef, h2)
+	run(t, f.clone, "update-ref", baseRef, b2)
+	require.NoError(t, record(f.g, &other, repo, "origin", ""))
+
+	run(t, f.clone, "update-ref", baseRef, b1) // this refresh's base write
+	mine := *pr
+	mine.HeadOID, mine.BaseOID = f.head, b1
+	require.NoError(t, record(f.g, &mine, repo, "origin", ""))
+
+	_, d, err := readCache(f.g)
+	require.NoError(t, err)
+	c := d.find(repo, 7)
+	require.NotNil(t, c)
+	assert.Equal(t, []string{h2, b2}, []string{c.HeadOID, c.BaseOID})
+	_, ok, err := Load(f.g, pr7)
+	require.NoError(t, err)
+	assert.False(t, ok)
+}
+
+// An entry recorded before a rename, under the old name, is merged into the
+// renamed one when the PR is refreshed through the old name's redirect, so
+// a load through the old name finds the new head (RVW 4588518).
+func TestPreRenameEntryDoesNotShadowRefreshed(t *testing.T) {
+	renamed := Repo{Host: "github.com", Owner: "o", Name: "renamed"}
+	viaNew := Spec{Raw: "https://github.com/o/renamed/pull/7", Number: 7, URLRepo: renamed}
+	f := newPRFixture(t)
+	f.addRemote(t, "new", "https://github.com/o/renamed.git")
+	_, err := Resolve(context.Background(), f.g, f.forge, pr7) // before the rename
+	require.NoError(t, err)
+
+	f.forge.PRs[7].Repo = renamed
+	_, err = Resolve(context.Background(), f.g, f.forge, viaNew)
+	require.NoError(t, err)
+	run(t, f.author, "checkout", "-q", "feat")
+	h2 := commit(t, f.author, "E")
+	run(t, f.author, "push", "-q", f.remote, "feat:refs/pull/7/head")
+	f.forge.PRs[7].HeadOID = h2
+	_, err = Resolve(context.Background(), f.g, f.forge, pr7) // through the redirect
+	require.NoError(t, err)
+
+	_, d, err := readCache(f.g)
+	require.NoError(t, err)
+	assert.Len(t, d.PRs, 1)
+	loaded, ok, err := Load(f.g, pr7)
+	require.NoError(t, err)
+	require.True(t, ok)
+	assert.Equal(t, h2, loaded.HeadOID)
+	assert.Equal(t, renamed, loaded.PR.Repo)
+}
+
+// When a renamed repo's old name is taken by another repo, resolving that
+// repo's PR of the same number adds an entry for it rather than replacing
+// the renamed repo's, and each name loads its own PR (RVW 4588838).
+func TestReusedOldNameKeepsRenamedRepoEntry(t *testing.T) {
+	renamed := Repo{Host: "github.com", Owner: "o", Name: "renamed"}
+	reused := Repo{Host: "github.com", Owner: "o", Name: "r"}
+	viaNew := Spec{Raw: "https://github.com/o/renamed/pull/7", Number: 7, URLRepo: renamed}
+	f := newPRFixture(t)
+	f.addRemote(t, "new", "https://github.com/o/renamed.git")
+	f.forge.PRs[7].Repo = renamed
+	for _, spec := range []Spec{pr7, viaNew} {
+		_, err := Resolve(context.Background(), f.g, f.forge, spec)
+		require.NoError(t, err)
+	}
+
+	run(t, f.author, "checkout", "-q", "feat")
+	h3 := commit(t, f.author, "other repo's PR")
+	run(t, f.author, "push", "-q", f.remote, "feat:refs/pull/7/head")
+	f.forge.PRs[7].Repo, f.forge.PRs[7].HeadOID = reused, h3
+	_, err := Resolve(context.Background(), f.g, f.forge, pr7)
+	require.NoError(t, err)
+
+	loaded, ok, err := Load(f.g, viaNew)
+	require.NoError(t, err)
+	require.True(t, ok)
+	assert.Equal(t, renamed, loaded.PR.Repo)
+	assert.Equal(t, f.head, loaded.HeadOID)
+	loaded, ok, err = Load(f.g, pr7)
+	require.NoError(t, err)
+	require.True(t, ok)
+	assert.Equal(t, reused, loaded.PR.Repo)
+	assert.Equal(t, h3, loaded.HeadOID)
 }
