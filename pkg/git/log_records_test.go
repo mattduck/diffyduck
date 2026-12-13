@@ -157,3 +157,26 @@ func TestParseLogMetaOnly(t *testing.T) {
 	}, commits[0].Files)
 	assert.Equal(t, []FileStats{{Path: "b.go", Added: 1}}, commits[1].Files)
 }
+
+// A path that is exactly the record marker, after the first path, is a
+// file: a record starts only at an empty field, which no path is.
+func TestParseLogPathsOnly_ExactMarkerName(t *testing.T) {
+	commits := parseLogPathsOnly(record(CommitMeta{SHA: "aaa"}, nameOnly("A.go", recordMarker, "z.go")) +
+		record(CommitMeta{SHA: "bbb"}, nameOnly("b.go")))
+	require.Len(t, commits, 2)
+	assert.Equal(t, []FilePath{{"A.go"}, {recordMarker}, {"z.go"}}, commits[0].Files)
+	assert.Equal(t, []FilePath{{"b.go"}}, commits[1].Files)
+}
+
+// A patch of a file git diffs as text by attribute can hold NULs, adjacent
+// ones included; the diff keeps them all.
+func TestParseLogOutput_PatchWithNULs(t *testing.T) {
+	patch := "diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -1 +1 @@\n-a\x00b\n+a\x00\x00b\n"
+	commits := parseLogOutput(record(CommitMeta{SHA: "aaa"}, patch) +
+		record(CommitMeta{SHA: "bbb"}, "diff --git a/g b/g\n"))
+	require.Len(t, commits, 2)
+	assert.Equal(t, patch, commits[0].Diff)
+	assert.Equal(t, "diff --git a/g b/g\n", commits[1].Diff)
+	_, diff := parseShowOutput(record(CommitMeta{SHA: "aaa"}, patch))
+	assert.Equal(t, patch, diff)
+}

@@ -1096,7 +1096,7 @@ func (m Model) buildRows() []displayRow {
 					commitAdded += added
 					commitRemoved += removed
 				}
-				statsKnown = commitAdded > 0 || commitRemoved > 0 || commitFileCount == 0
+				statsKnown = commitAdded > 0 || commitRemoved > 0 || commitFileCount == 0 || commit.FilesLoaded
 			}
 
 			var aw, rw int

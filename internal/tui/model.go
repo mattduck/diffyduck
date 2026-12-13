@@ -1851,7 +1851,7 @@ func (m *Model) updateColumnWidths() {
 				commitAdded += added
 				commitRemoved += removed
 			}
-			statsKnown = commitAdded > 0 || commitRemoved > 0 || commitFileCount == 0
+			statsKnown = commitAdded > 0 || commitRemoved > 0 || commitFileCount == 0 || commit.FilesLoaded
 		}
 
 		var aw, rw int
@@ -3120,8 +3120,10 @@ func (m *Model) restoreNarrow(id reloadNarrowIdentity) {
 type foldSnapshot struct {
 	// If all commits are at the same level, store it here.
 	uniformCommitLevel *sidebyside.CommitFoldLevel
-	// Per-file overrides keyed by clean path (only for non-default levels).
-	fileOverrides map[string]sidebyside.FoldLevel
+	// Per-file levels keyed by foldFilePath. Two commits can touch one
+	// path, so commitFileOverrides (keyed by commitFileKey) is read first.
+	fileOverrides       map[string]sidebyside.FoldLevel
+	commitFileOverrides map[string]sidebyside.FoldLevel
 	// Per-commit overrides keyed by SHA.
 	commitOverrides map[string]sidebyside.CommitFoldLevel
 	// Per-commit info expansion keyed by SHA.
@@ -3131,9 +3133,10 @@ type foldSnapshot struct {
 // captureFoldState captures the current fold state using path/SHA keys.
 func (m *Model) captureFoldState() foldSnapshot {
 	snap := foldSnapshot{
-		fileOverrides:   make(map[string]sidebyside.FoldLevel),
-		commitOverrides: make(map[string]sidebyside.CommitFoldLevel),
-		infoExpanded:    make(map[string]bool),
+		fileOverrides:       make(map[string]sidebyside.FoldLevel),
+		commitFileOverrides: make(map[string]sidebyside.FoldLevel),
+		commitOverrides:     make(map[string]sidebyside.CommitFoldLevel),
+		infoExpanded:        make(map[string]bool),
 	}
 
 	// Check if all commits are at the same level
@@ -3157,11 +3160,14 @@ func (m *Model) captureFoldState() foldSnapshot {
 		}
 	}
 
-	// Capture per-file fold levels (keyed by clean path)
+	// Capture per-file fold levels, by path and by commit and path
 	for i := range m.files {
-		path := cleanFilePath(m.files[i].NewPath)
+		path := foldFilePath(m.files[i])
 		if path != "" {
 			snap.fileOverrides[path] = m.fileFoldLevel(i)
+			if sha := m.fileCommitSHA(i); sha != "" {
+				snap.commitFileOverrides[commitFileKey(sha, path)] = m.fileFoldLevel(i)
+			}
 		}
 	}
 
@@ -3173,6 +3179,47 @@ func (m *Model) captureFoldState() foldSnapshot {
 	}
 
 	return snap
+}
+
+// foldFilePath is the path a file's fold level is saved under: its new
+// path, or its old path for a deletion (whose NewPath is /dev/null), which is
+// the path the reloaded skeleton has.
+func foldFilePath(fp sidebyside.FilePair) string {
+	if fp.NewPath == "/dev/null" {
+		return cleanFilePath(fp.OldPath)
+	}
+	return cleanFilePath(fp.NewPath)
+}
+
+// commitFileKey keys a file's fold level by its commit and path.
+func commitFileKey(sha, path string) string { return sha + "\x00" + path }
+
+// fileCommitSHA returns the SHA of the commit holding file i, or "".
+func (m *Model) fileCommitSHA(i int) string {
+	if len(m.commits) == 0 || len(m.commitFileStarts) == 0 {
+		return ""
+	}
+	ci := m.commitForFile(i)
+	if ci >= len(m.commits) {
+		return ""
+	}
+	return m.commits[ci].Info.SHA
+}
+
+// savedFileFoldLevel returns the fold level snap holds for file i: the one
+// saved for the same commit and path, else the one saved for the path.
+func (m *Model) savedFileFoldLevel(snap foldSnapshot, i int) (sidebyside.FoldLevel, bool) {
+	path := foldFilePath(m.files[i])
+	if path == "" {
+		return 0, false
+	}
+	if sha := m.fileCommitSHA(i); sha != "" {
+		if level, ok := snap.commitFileOverrides[commitFileKey(sha, path)]; ok {
+			return level, true
+		}
+	}
+	level, ok := snap.fileOverrides[path]
+	return level, ok
 }
 
 // restoreFoldState restores fold state after a reload.
@@ -3190,8 +3237,7 @@ func (m *Model) restoreFoldState(snap foldSnapshot) {
 		}
 		// Re-apply per-file overrides (individual expansions within uniform commit level)
 		for i := range m.files {
-			path := cleanFilePath(m.files[i].NewPath)
-			if level, ok := snap.fileOverrides[path]; ok && path != "" {
+			if level, ok := m.savedFileFoldLevel(snap, i); ok {
 				m.setFileFoldLevel(i, level)
 			}
 		}
@@ -3222,8 +3268,7 @@ func (m *Model) restoreFoldState(snap foldSnapshot) {
 
 	// Re-apply per-file overrides
 	for i := range m.files {
-		path := cleanFilePath(m.files[i].NewPath)
-		if level, ok := snap.fileOverrides[path]; ok && path != "" {
+		if level, ok := m.savedFileFoldLevel(snap, i); ok {
 			m.setFileFoldLevel(i, level)
 		}
 	}
@@ -3260,7 +3305,7 @@ func (m *Model) loadExpandedCommitDiffs(snap foldSnapshot) {
 		m.setCommitsToLevel(i, i+1, level)
 		m.setCommitInfoExpanded(i, infoExpanded)
 		for j := m.commitFileStarts[i]; j < m.commitFileEnd(i); j++ {
-			if fl, ok := snap.fileOverrides[cleanFilePath(m.files[j].NewPath)]; ok {
+			if fl, ok := m.savedFileFoldLevel(snap, j); ok {
 				m.setFileFoldLevel(j, fl)
 			}
 		}

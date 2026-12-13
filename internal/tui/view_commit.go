@@ -262,9 +262,10 @@ func (m Model) renderCommitHeaderRow(row displayRow, isCursorRow bool) string {
 			totalAdded += added
 			totalRemoved += removed
 		}
-		// Stats are "loaded" if we computed non-zero values OR there are no files
-		// (zero stats with files could mean progressive loading not yet complete)
-		statsLoaded = totalAdded > 0 || totalRemoved > 0 || fileCount == 0
+		// Stats are "loaded" if we computed non-zero values, there are no
+		// files, or the files are a parsed diff (a mode-only change counts
+		// zero). Zero from skeleton files means stats are still loading.
+		statsLoaded = totalAdded > 0 || totalRemoved > 0 || fileCount == 0 || commit.FilesLoaded
 	}
 
 	// Cursor prefix

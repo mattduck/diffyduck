@@ -3,7 +3,9 @@ package tui
 import (
 	"fmt"
 	"path"
+	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/charmbracelet/lipgloss"
 	"github.com/mattduck/diffyduck/pkg/highlight"
@@ -11,10 +13,28 @@ import (
 	"github.com/mattduck/diffyduck/pkg/structure"
 )
 
+// displayPath escapes the control characters in a path (a newline, say) so
+// its header stays on one row: log skeletons hold the raw names git -z lists.
+func displayPath(p string) string {
+	if strings.IndexFunc(p, unicode.IsControl) < 0 {
+		return p
+	}
+	var b strings.Builder
+	for _, r := range p {
+		if unicode.IsControl(r) {
+			q := strconv.QuoteRune(r)
+			b.WriteString(q[1 : len(q)-1])
+		} else {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
 func formatFileHeader(fp sidebyside.FilePair) string {
 	// Strip a/ and b/ prefixes if present
-	old := strings.TrimPrefix(fp.OldPath, "a/")
-	new := strings.TrimPrefix(fp.NewPath, "b/")
+	old := displayPath(strings.TrimPrefix(fp.OldPath, "a/"))
+	new := displayPath(strings.TrimPrefix(fp.NewPath, "b/"))
 
 	if old == new || fp.OldPath == "/dev/null" {
 		return new

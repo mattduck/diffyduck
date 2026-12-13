@@ -346,7 +346,8 @@ func (g *RealGit) CommitCount(args ...string) (int, error) {
 // The log and show formats write each commit as a NUL-delimited record:
 // two NULs and recordMarker, then the metadata fields, each ending in a NUL.
 // The commands run with -z, so the file list that follows is NUL-delimited
-// too (a patch contains no NUL). Neither a commit message nor a filename can
+// too. A patch is not, but can hold a NUL (a file git diffs as text by
+// attribute), so it is taken from the record's raw text. Neither a commit message nor a filename can
 // hold a NUL, so no text in them can be read as a field or a record start:
 // a filename is never empty, so the empty field that precedes recordMarker
 // can't come from a file list, and the metadata fields are read by position.
@@ -363,10 +364,13 @@ var metaFormat = "%x00%x00" + recordMarker + "%x00" + strings.Join([]string{
 
 // logRecord is one commit's metadata and the NUL-delimited fields git wrote
 // after it (file paths, numstat rows or a patch), with empty fields dropped
-// and the newline git writes before the first one removed.
+// and the newline git writes before the first one removed. raw is the same
+// text unsplit, without the NULs that separate it from the metadata and the
+// next record, so a patch keeps any NULs of its own.
 type logRecord struct {
 	meta   *CommitMeta
 	fields []string
+	raw    string
 }
 
 // parseRecords splits output written with metaFormat and -z into commit
@@ -408,6 +412,11 @@ func parseRecords(output string) []logRecord {
 			}
 			rec.fields = append(rec.fields, field)
 		}
+		end := j
+		if end < len(tokens) {
+			end-- // the empty field that starts the next record
+		}
+		rec.raw = strings.Trim(strings.Join(tokens[i+1+recordFieldCount:end], "\x00"), "\x00")
 		if rec.meta.SHA != "" {
 			records = append(records, rec)
 		}
@@ -526,7 +535,7 @@ func parseShowOutput(output string) (*CommitMeta, string) {
 // "" when it has none (a combined merge diff, say). The patch follows the
 // metadata, so a patch quoted in the commit message is never taken for it.
 func recordDiff(rec logRecord) string {
-	patch := strings.Join(rec.fields, "\x00")
+	patch := strings.TrimPrefix(rec.raw, "\n")
 	if strings.HasPrefix(patch, "diff --git") {
 		return patch
 	}

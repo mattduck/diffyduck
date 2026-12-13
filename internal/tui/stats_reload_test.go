@@ -158,3 +158,98 @@ func TestHardReset_LogModeLeavesFoldedSkeletons(t *testing.T) {
 	m.handleHardReset()
 	assert.False(t, m.commits[0].FilesLoaded)
 }
+
+// A dfd show commit whose only change is a mode change counts zero lines:
+// its counts are known, not the +?/-? placeholder (RVW 1797151819058).
+func TestShowModeOnlyCommitCountsZero(t *testing.T) {
+	m := NewWithCommits([]sidebyside.CommitSet{{
+		Info:        sidebyside.CommitInfo{SHA: fmt.Sprintf("%040d", 1), Subject: "chmod"},
+		Files:       []sidebyside.FilePair{{OldPath: "a/run.sh", NewPath: "b/run.sh"}},
+		FoldLevel:   sidebyside.CommitFolded,
+		FilesLoaded: true,
+	}})
+	m.width, m.height = 100, 20
+	view := m.View()
+	assert.Contains(t, view, "chmod")
+	assert.NotContains(t, view, "+?")
+}
+
+// A header shows a control character in a raw (-z) path escaped, so the
+// file keeps one row (RVW 1797151824971).
+func TestFormatFileHeader_EscapesControlChars(t *testing.T) {
+	assert.Equal(t, `new\nline.go`, formatFileHeader(sidebyside.SkeletonFilePairNoStats("new\nline.go")))
+	assert.Equal(t, "café.go", formatFileHeader(sidebyside.SkeletonFilePairNoStats("café.go")))
+}
+
+const reloadDeletePatch = `diff --git a/gone.go b/gone.go
+deleted file mode 100644
+index 1111111..0000000
+--- a/gone.go
++++ /dev/null
+@@ -1,2 +0,0 @@
+-package main
+-func main() {}
+`
+
+// R keeps the hunks of a deleted file opened on its own: its fold is saved
+// under its old path, the one the reloaded skeleton has (RVW 1797151836502).
+func TestHardReset_LogModeKeepsOpenedDeletion(t *testing.T) {
+	skeleton := func() []sidebyside.CommitSet {
+		return []sidebyside.CommitSet{{
+			Info:      sidebyside.CommitInfo{SHA: "abc123", Subject: "commit"},
+			Files:     []sidebyside.FilePair{sidebyside.SkeletonFilePairNoStats("gone.go")},
+			FoldLevel: sidebyside.CommitFolded,
+		}}
+	}
+	mock := &git.MockGit{ShowOutput: reloadDeletePatch}
+	m := NewWithCommits(skeleton(), WithPagination(1, 100), WithGit(mock))
+	m.width, m.height = 80, 40
+	m.loadCommitDiff(0)
+	m.setCommitsToLevel(0, 1, sidebyside.CommitFileHeaders)
+	m.setFileFoldLevel(0, sidebyside.FoldHunks)
+	require.Equal(t, "/dev/null", m.files[0].NewPath)
+
+	m.reloadFn = func() ([]sidebyside.CommitSet, []Option, error) {
+		return skeleton(), []Option{WithPagination(1, 100)}, nil
+	}
+	m.handleHardReset()
+
+	assert.True(t, m.commits[0].FilesLoaded)
+	assert.NotEmpty(t, m.files[0].Pairs)
+	assert.Equal(t, sidebyside.FoldHunks, m.fileFoldLevel(0))
+}
+
+// R keeps each commit's own fold level for a path two commits touch: the
+// older commit's folded file.go doesn't close the newer one's (RVW
+// 1797151841996).
+func TestHardReset_LogModeFoldsPerCommitPath(t *testing.T) {
+	skeleton := func() []sidebyside.CommitSet {
+		var cs []sidebyside.CommitSet
+		for _, sha := range []string{"new111", "old222"} {
+			cs = append(cs, sidebyside.CommitSet{
+				Info:      sidebyside.CommitInfo{SHA: sha, Subject: sha},
+				Files:     []sidebyside.FilePair{sidebyside.SkeletonFilePairNoStats("file.go")},
+				FoldLevel: sidebyside.CommitFolded,
+			})
+		}
+		return cs
+	}
+	mock := &git.MockGit{ShowOutput: reloadTestPatch}
+	m := NewWithCommits(skeleton(), WithPagination(2, 100), WithGit(mock))
+	m.width, m.height = 80, 40
+	m.loadCommitDiff(0)
+	m.setCommitsToLevel(0, 2, sidebyside.CommitFileHeaders)
+	m.setFileFoldLevel(0, sidebyside.FoldHunks)
+
+	m.reloadFn = func() ([]sidebyside.CommitSet, []Option, error) {
+		return skeleton(), []Option{WithPagination(2, 100)}, nil
+	}
+	m.handleHardReset()
+
+	require.Len(t, m.commits, 2)
+	assert.True(t, m.commits[0].FilesLoaded)
+	assert.NotEmpty(t, m.files[0].Pairs)
+	assert.Equal(t, sidebyside.FoldHunks, m.fileFoldLevel(0))
+	assert.False(t, m.commits[1].FilesLoaded)
+	assert.Equal(t, sidebyside.FoldHeader, m.fileFoldLevel(m.commitFileStarts[1]))
+}
