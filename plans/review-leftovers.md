@@ -129,7 +129,7 @@ re-raise a won't-fix whose recorded reasoning holds.
   the end; no push.
 
 - r1 — log parsing and log/show counts (A, B) — done
-- r2 — FIFOs, paths and the git environment (C, D, I) — open
+- r2 — FIFOs, paths and the git environment (C, D, I) — done
 - r3 — PR cache (E) — open
 - r4 — snapshot index shifts, anchors and drafts (F) — open
 - r5 — snapshot races, reload identity, comment matching (G, H, J) — open
@@ -141,3 +141,13 @@ re-raise a won't-fix whose recorded reasoning holds.
 - DECISION: log and show use NUL-separated fields read by position, with -z; filenames come back unquoted, and the header escapes control characters when shown (stored paths stay raw for comment keys). Stats reads name the listed SHAs with the log's pathspec; commits built from a parsed diff take counts from their files. R reloads diffs only for commits shown at structure or hunk level; fold state is looked up by commit and path, with path-only as the fallback.
 - Risk: a NUL in a commit message (hash-object only), or NUL NUL DIFFYDUCK_COMMIT NUL inside a patch forced to diff as text, still starts a false record. Newline filenames not checked in a live terminal.
 - Moved to r2 as a new RND item: 1797151830913 (search highlight panics when lowercasing changes byte length; pre-existing).
+
+### r2 handover
+
+- Commits: 5753279 (search highlight panic), 69dd479 (FIFOs), 755c695 (git environment, D1), 5f2bd34 (merge-file pathspecs, `diff --all`, D5), 8c7ec4e (newline names, completion, alias paths), f17cad6 (sol review fixes). Review rvw-20261213-0912: 11 findings, all fixed.
+- Fixed all 12 RVW items plus r1's 1797151830913. 9816501 and 0867841 no longer reproduced at the base (8ad64fc had made scanner opens non-blocking); regression tests added and resolved as fixed. No won't-fix.
+- DECISION D5: `dfd diff --all` runs one `git diff <ref>` with untracked files intent-to-add in a temporary index (`--sparse` only in sparse checkouts), not a merge in Go; dfd's filterFiles is gone, so untracked files follow git's pathspec rules (a bare `foo.go` no longer matches `sub/foo.go`). Needs git 2.25, or 2.34 for sparse.
+- DECISION D1: rpt's diff/show listing keeps the inherited GIT_DIR, GIT_WORK_TREE, GIT_INDEX_FILE and GIT_COMMON_DIR, made absolute; CLAUDE.md and the astra r3 DECISION updated. `:(top,literal)` calls set GIT_LITERAL_PATHSPECS=0.
+- DECISION: `dfd status -S` reads a symlink as its link text (as git diffs it) and opens files O_NOFOLLOW; control characters in printed paths are Go-quoted; search folds text once with an offset map (linear).
+- Not tested: the O_NOFOLLOW symlink-swap race.
+- Moved to r3 as a new RND item: an untracked symlink to a FIFO still hangs `dfd status` inside git's `diff --no-index`.
