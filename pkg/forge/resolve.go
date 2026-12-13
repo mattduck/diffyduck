@@ -2,6 +2,7 @@ package forge
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -19,6 +20,8 @@ type Git interface {
 	RevParse(ref string) (string, error)
 	MergeBase(a, b string) (string, error)
 	UpdateRef(ref, oid string) error
+	IsShallow() bool
+	FetchDeepen(ctx context.Context, remote string, depth int, refspecs ...string) error
 	ReadRefBlob(ref string) (oid string, data []byte, err error)
 	WriteBlob(data []byte) (string, error)
 	CompareAndSwapRef(ref, newOID, oldOID, reason string) (swapped bool, err error)
@@ -27,10 +30,12 @@ type Git interface {
 // Resolved is a pull request whose commits are present locally.
 type Resolved struct {
 	PR *PR
-	// Remote is the local remote name the PR was fetched from.
+	// Remote is the local remote name the PR is looked up through.
 	Remote string
 	// LocalRef holds the PR head locally, e.g.
-	// refs/dfd/remotes/origin/pull/123/head.
+	// refs/dfd/remotes/origin/pull/123/head. After a cache hit (Load) it
+	// may be under another remote than Remote: the one whose refs hold the
+	// head last fetched.
 	LocalRef string
 	// HeadOID is the PR head commit. Views use it rather than LocalRef, so
 	// a fetch from another worktree cannot change what an open view shows.
@@ -74,7 +79,8 @@ type location struct {
 	upMerge  string
 	remote   string // the remote to query and fetch from
 	repo     Repo
-	lookup   string // for a Current spec, the branch name to look the PR up by
+	remotes  []string // every remote's name, sorted
+	lookup   string   // for a Current spec, the branch name to look the PR up by
 }
 
 func locate(g Git, spec Spec) (*location, error) {
@@ -96,6 +102,10 @@ func locate(g Git, spec Spec) (*location, error) {
 	if err != nil {
 		return nil, fmt.Errorf("list remotes: %w", err)
 	}
+	for name := range remotes {
+		loc.remotes = append(loc.remotes, name)
+	}
+	sort.Strings(loc.remotes)
 	loc.remote, loc.repo, err = pickRemote(spec, remotes, loc.upRemote)
 	if err != nil {
 		return nil, err
@@ -110,6 +120,17 @@ func locate(g Git, spec Spec) (*location, error) {
 		}
 	}
 	return loc, nil
+}
+
+// remotesFirst returns every remote's name, loc.remote first.
+func (loc *location) remotesFirst() []string {
+	out := []string{loc.remote}
+	for _, r := range loc.remotes {
+		if r != loc.remote {
+			out = append(out, r)
+		}
+	}
+	return out
 }
 
 // lookupPR asks the forge for spec's pull request.
@@ -137,15 +158,43 @@ func (loc *location) resolved(pr *PR, head, mb string) *Resolved {
 	return res
 }
 
+// mergeBase returns merge-base(PR base, head), or "" when git finds none.
 func mergeBase(g Git, pr *PR, head string) (string, error) {
 	mb, err := g.MergeBase(pr.BaseOID, head)
 	if err != nil {
 		return "", fmt.Errorf("merge base of PR #%d: %w", pr.Number, err)
 	}
-	if mb == "" {
-		return "", fmt.Errorf("PR #%d: head %s has no common ancestor with base %s", pr.Number, short(head), short(pr.BaseOID))
-	}
 	return mb, nil
+}
+
+// deepenSteps are the --deepen fetches deepenForMergeBase tries in turn;
+// each moves the shallow boundary that many commits further back.
+var deepenSteps = []int{64, 512, 4096}
+
+// deepenForMergeBase finds the merge base of PR base and head in a shallow
+// clone, where git stops at the shallow boundary: a base commit already
+// present (the clone's own tip, say) is not fetched again, so its history
+// stays cut off. It deepens both sides' history in steps until a merge base
+// appears or the repo is no longer shallow. With no merge base it returns
+// an error, naming the shallow clone when that is still the likely cause.
+func deepenForMergeBase(ctx context.Context, g Git, remote string, pr *PR, head string) (string, error) {
+	for _, depth := range deepenSteps {
+		if !g.IsShallow() {
+			break
+		}
+		if err := g.FetchDeepen(ctx, remote, depth, pr.BaseOID, head); err != nil {
+			return "", fmt.Errorf("deepen shallow clone for PR #%d from %s: %w", pr.Number, remote, err)
+		}
+		mb, err := mergeBase(g, pr, head)
+		if err != nil || mb != "" {
+			return mb, err
+		}
+	}
+	msg := fmt.Sprintf("PR #%d: head %s has no common ancestor with base %s", pr.Number, short(head), short(pr.BaseOID))
+	if g.IsShallow() {
+		msg += " (this is a shallow clone: git fetch --unshallow may find one)"
+	}
+	return "", errors.New(msg)
 }
 
 // Resolve looks spec up on the forge, fetches the PR head into LocalRefName
@@ -183,6 +232,11 @@ func Resolve(ctx context.Context, g Git, f Forge, spec Spec) (*Resolved, error) 
 	if err != nil {
 		return nil, err
 	}
+	if mb == "" {
+		if mb, err = deepenForMergeBase(ctx, g, loc.remote, pr, head); err != nil {
+			return nil, err
+		}
+	}
 
 	// Record what was fetched (head as fetched, which may be newer than
 	// what gh reported a moment earlier).
@@ -192,7 +246,7 @@ func Resolve(ctx context.Context, g Git, f Forge, spec Spec) (*Resolved, error) 
 	if spec.Current {
 		branch = loc.lookup
 	}
-	if err := record(g, &rec, loc.repo, branch); err != nil {
+	if err := record(g, &rec, loc.repo, loc.remote, branch); err != nil {
 		return nil, err
 	}
 	return loc.resolved(&rec, head, mb), nil

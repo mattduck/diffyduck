@@ -33,9 +33,13 @@ type cacheData struct {
 type cachedPR struct {
 	// Repo is the PR's canonical repo, as the forge reported it.
 	Repo Repo `json:"repo"`
-	// LookupRepo is the repo the PR was looked up in, from the remote's URL.
-	// It differs from Repo when the remote still names a renamed or moved
-	// repo, and Load looks the PR up by it (see find).
+	// LookupRepos are the repos the PR has been looked up in, from the
+	// remotes' URLs. One differs from Repo when a remote still names a
+	// renamed or moved repo; Load finds the PR by any of them (see find), so
+	// a lookup through one remote does not evict another's.
+	LookupRepos []Repo `json:"lookup_repos,omitempty"`
+	// LookupRepo is the single lookup repo older dfd versions wrote. readCache
+	// moves it into LookupRepos; it is never written.
 	LookupRepo    Repo   `json:"lookup_repo,omitempty"`
 	Number        int    `json:"number"`
 	HeadOID       string `json:"head_oid"`
@@ -57,12 +61,32 @@ const maxCacheWriteAttempts = 10
 // or the repo it was looked up in.
 func (d *cacheData) find(repo Repo, number int) *cachedPR {
 	for i := range d.PRs {
-		c := &d.PRs[i]
-		if c.Number == number && (c.Repo.Same(repo) || c.LookupRepo.Same(repo)) {
-			return &d.PRs[i]
+		if c := &d.PRs[i]; c.Number == number && c.knownAs(repo) {
+			return c
 		}
 	}
 	return nil
+}
+
+// knownAs reports whether repo is c's canonical repo or one it was looked
+// up in.
+func (c *cachedPR) knownAs(repo Repo) bool {
+	if c.Repo.Same(repo) {
+		return true
+	}
+	for _, r := range c.LookupRepos {
+		if r.Same(repo) {
+			return true
+		}
+	}
+	return false
+}
+
+// addLookup adds repo to c's lookup repos unless c is already known by it.
+func (c *cachedPR) addLookup(repo Repo) {
+	if !repo.IsZero() && !c.knownAs(repo) {
+		c.LookupRepos = append(c.LookupRepos, repo)
+	}
 }
 
 func (d *cacheData) findBranch(repo Repo, branch string) *cachedBranch {
@@ -91,39 +115,61 @@ func readCache(g Git) (string, *cacheData, error) {
 	if json.Unmarshal(raw, &parsed) != nil || parsed.Version != cacheVersion {
 		return oid, d, nil // corrupt: a miss, replaced by the next write
 	}
+	for i := range parsed.PRs {
+		c := &parsed.PRs[i]
+		c.addLookup(c.LookupRepo)
+		c.LookupRepo = Repo{}
+	}
 	return oid, &parsed, nil
 }
 
 // record stores pr in CacheRef, and maps branch to it when branch is set.
 // lookup is the repo the PR was looked up in (the remote's); the branch
-// mapping is keyed by it, and the PR can be found by it as well as by its
-// canonical pr.Repo, so a remote that still names a renamed repo hits.
+// mapping is keyed by it, and it joins the PR's lookup repos, so the PR is
+// found by its canonical pr.Repo and by every remote it was looked up
+// through, including one that still names a renamed repo.
+//
+// remote is the local remote the PR was fetched from. The head and base
+// recorded are what its LocalRefName and LocalBaseRefName hold when each
+// write is attempted, not pr's: a concurrent Resolve of the same PR may have
+// moved them since this one fetched, and Load needs the record to match
+// the refs. pr's are used only when a ref cannot be read.
+//
 // It is a read-modify-write with compare-and-swap on the ref, retried a
 // bounded number of times when another process wrote in between.
-func record(g Git, pr *PR, lookup Repo, branch string) error {
-	entry := cachedPR{
-		Repo:          pr.Repo,
-		LookupRepo:    lookup,
-		Number:        pr.Number,
-		HeadOID:       pr.HeadOID,
-		BaseOID:       pr.BaseOID,
-		HeadRefName:   pr.HeadRefName,
-		HeadRemoteRef: pr.HeadRemoteRef,
-	}
+func record(g Git, pr *PR, lookup Repo, remote, branch string) error {
 	for attempt := 0; attempt < maxCacheWriteAttempts; attempt++ {
 		oldOID, d, err := readCache(g)
 		if err != nil {
 			return fmt.Errorf("record PR #%d: %w", pr.Number, err)
 		}
-		c := d.find(lookup, pr.Number)
+		entry := cachedPR{
+			Repo:          pr.Repo,
+			Number:        pr.Number,
+			HeadOID:       pr.HeadOID,
+			BaseOID:       pr.BaseOID,
+			HeadRefName:   pr.HeadRefName,
+			HeadRemoteRef: pr.HeadRemoteRef,
+		}
+		if oid, err := g.RevParse(LocalRefName(remote, pr.HeadRemoteRef)); err == nil {
+			entry.HeadOID = oid
+		}
+		if oid, err := g.RevParse(LocalBaseRefName(remote, pr.HeadRemoteRef)); err == nil {
+			entry.BaseOID = oid
+		}
+		c := d.find(pr.Repo, pr.Number)
 		if c == nil {
-			c = d.find(pr.Repo, pr.Number) // recorded before lookup_repo
+			c = d.find(lookup, pr.Number)
 		}
 		if c != nil {
+			entry.LookupRepos = c.LookupRepos
+			entry.addLookup(c.Repo) // the repo's old canonical name, after a rename
 			*c = entry
 		} else {
 			d.PRs = append(d.PRs, entry)
+			c = &d.PRs[len(d.PRs)-1]
 		}
+		c.addLookup(lookup)
 		if branch != "" {
 			if b := d.findBranch(lookup, branch); b != nil {
 				b.Number = pr.Number
@@ -187,8 +233,17 @@ func Load(g Git, spec Spec) (res *Resolved, ok bool, err error) {
 	if spec.Current && c.HeadRefName != loc.lookup {
 		return nil, false, nil
 	}
-	if !refAt(g, LocalRefName(loc.remote, c.HeadRemoteRef), c.HeadOID) ||
-		!refAt(g, LocalBaseRefName(loc.remote, c.HeadRemoteRef), c.BaseOID) {
+	// The record holds the head last fetched through any remote. Any
+	// remote whose refs hold it will do: they keep its commits from gc.
+	remote := ""
+	for _, r := range loc.remotesFirst() {
+		if refAt(g, LocalRefName(r, c.HeadRemoteRef), c.HeadOID) &&
+			refAt(g, LocalBaseRefName(r, c.HeadRemoteRef), c.BaseOID) {
+			remote = r
+			break
+		}
+	}
+	if remote == "" {
 		return nil, false, nil
 	}
 	pr := &PR{
@@ -200,10 +255,12 @@ func Load(g Git, spec Spec) (res *Resolved, ok bool, err error) {
 		HeadRemoteRef: c.HeadRemoteRef,
 	}
 	mb, err := mergeBase(g, pr, c.HeadOID)
-	if err != nil {
+	if err != nil || mb == "" {
 		return nil, false, nil // a miss: Resolve refetches and reports
 	}
-	return loc.resolved(pr, c.HeadOID, mb), true, nil
+	res = loc.resolved(pr, c.HeadOID, mb)
+	res.LocalRef = LocalRefName(remote, c.HeadRemoteRef)
+	return res, true, nil
 }
 
 func refAt(g Git, ref, oid string) bool {

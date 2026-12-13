@@ -109,7 +109,7 @@ type racingWriter struct {
 func (r *racingWriter) CompareAndSwapRef(ref, newOID, oldOID, reason string) (bool, error) {
 	if !r.raced {
 		r.raced = true
-		if err := record(r.githubURLs, r.other, r.other.Repo, ""); err != nil {
+		if err := record(r.githubURLs, r.other, r.other.Repo, "origin", ""); err != nil {
 			return false, err
 		}
 	}

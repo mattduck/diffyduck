@@ -1808,7 +1808,25 @@ func (g *RealGit) BranchUpstream(branch string) (remote, merge string, err error
 // left alone: it is the user's, from their own last fetch. The fetch is
 // killed when ctx ends.
 func (g *RealGit) Fetch(ctx context.Context, remote string, refspecs ...string) error {
-	args := append([]string{"fetch", "--quiet", "--no-tags", "--no-write-fetch-head", remote}, refspecs...)
+	return g.fetch(ctx, remote, nil, refspecs)
+}
+
+// FetchDeepen is Fetch with --deepen=<depth>: in a shallow repository it
+// moves the shallow boundary of the fetched commits' history depth commits
+// further back.
+func (g *RealGit) FetchDeepen(ctx context.Context, remote string, depth int, refspecs ...string) error {
+	return g.fetch(ctx, remote, []string{"--deepen=" + strconv.Itoa(depth)}, refspecs)
+}
+
+// IsShallow reports whether the repository is a shallow clone.
+func (g *RealGit) IsShallow() bool {
+	out, err := g.command("rev-parse", "--is-shallow-repository").Output()
+	return err == nil && strings.TrimSpace(string(out)) == "true"
+}
+
+func (g *RealGit) fetch(ctx context.Context, remote string, opts, refspecs []string) error {
+	args := append([]string{"fetch", "--quiet", "--no-tags", "--no-write-fetch-head"}, opts...)
+	args = append(append(args, remote), refspecs...)
 	cmd := exec.CommandContext(ctx, "git", args...)
 	if g.Dir != "" {
 		cmd.Dir = g.Dir

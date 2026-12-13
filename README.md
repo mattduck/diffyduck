@@ -45,7 +45,8 @@ dfd asks the GitHub CLI (`gh`) about the PR, fetches its head into
 `refs/dfd/remotes/<remote>/pull/N/head` (so merged PRs with deleted branches
 still work) and records it in `refs/dfd/prs`. Later runs load it from there with
 no network and check `gh` in the background, saying in the status bar when the
-PR has new commits; `R` refetches. dfd shows `<merge-base>..<head>`. Comments
+PR has new commits; `R` refetches. dfd shows `<merge-base>..<head>`; in a
+shallow clone it deepens the history until it finds the merge base. Comments
 made there are tagged with the PR's branch and number.
 
 Press `C-h` inside dfd to see keybindings. Use `dfd config --init` to generate a
