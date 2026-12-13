@@ -132,7 +132,7 @@ re-raise a won't-fix whose recorded reasoning holds.
 - r2 — FIFOs, paths and the git environment (C, D, I) — done
 - r3 — PR cache (E) — done
 - r4 — snapshot index shifts, anchors and drafts (F) — done
-- r5 — snapshot races, reload identity, comment matching (G, H, J) — open
+- r5 — snapshot races, reload identity, comment matching (G, H, J) — done
 
 ### r1 handover
 
@@ -169,3 +169,13 @@ re-raise a won't-fix whose recorded reasoning holds.
 - DECISION 8569284: a new timeline arriving while a comment editor is open waits until the last editor closes; a stale one is dropped before it's deferred. Alternative (moving the draft by path and line) has no target when S turns the working-tree entry into a snapshot.
 - DECISION 8726708/8728312: the startup snapshot no longer relabels the shown entry (TestSnapshotCreatedMsg_ShortSHA deleted); S's entry carries the snapshot's short SHA. 8758296: a failed ls-files outside --all fails S/timeline with the error. 8757363: startup slots tracked per file, freed only by that file's highlight.
 - Not checked in a live terminal.
+
+### r5 handover
+
+- Commits: 9f379ec (snapshot builds, reload identity, file cap), c399961 (comment matching), 5b8a805 (sol review fixes). Review rvw-20261213-1009: 7 findings, 6 fixed, 1 left open.
+- Fixed 8727104, 8727404, 6314627, 6395754, 2967697, 6315361, 4787339, 4820539, 4787664. Won't-fix (D7): 2388625, noted at the cache-hit site in catfile.go (blobcache.go already documents it from 7988).
+- DECISION D2: outside --all only tracked paths count toward the cap; in --all untracked fill the rest. Long path lists are diffed in batches rather than falling back to the whole diff. An entry emptied by the cap is kept as a header, so its truncation stays visible.
+- DECISION: s doesn't cache the old timeline while a rebuild is pending. 6314627: results dropped by a chain counter bumped whenever R replaces the chain. 6395754: separators found by the first old/new line of the hunk below, then either, then ordinal.
+- DECISION D3/D4: provisional matches are a set of comment IDs (untouched by index shifts); the old pairs-only window is retried for non-blank lines too, so old anchors match exactly. `ticketdb.AnchorMatchesAt` exported. A comment edit keeps the text it opened on (`commentEditShown`) once a rematch moves it off the editor's line.
+- Risk: a comment whose file changed is rematched from the store, and disappears until its anchor matches somewhere.
+- Left open for Matt: 1797156762879 (under --all with >1000 files a tracked rename takes two cap slots, so truncation overcounts; needs `--name-status` parsing). Scope rvw-20261213-1009.
