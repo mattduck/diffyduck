@@ -131,6 +131,51 @@ func TestRealGit_MergeConflictFiles_Pathspec(t *testing.T) {
 	assert.Equal(t, []string{"a.go"}, some)
 }
 
+// Conflict files come back repo-relative and unquoted, and as literal
+// top-rooted pathspecs they name exactly those files from a subdirectory,
+// even with quotes, non-ASCII and glob characters (RVW 1797097762861).
+func TestRealGit_MergeConflictFiles_ExactPathsFromSubdirectory(t *testing.T) {
+	dir := initRepo(t)
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, "sub"), 0o755))
+	names := []string{"sub/a.go", "sub/q\"é*.go"}
+	extra := "sub/q\"éx.go" // matched by the glob in the second name
+	writeFile(t, dir, extra, "x0\n")
+	for _, n := range names {
+		writeFile(t, dir, n, "0\n")
+	}
+	runGit(t, dir, "add", ".")
+	runGit(t, dir, "commit", "-q", "-m", "base")
+	runGit(t, dir, "checkout", "-q", "-b", "side")
+	for _, n := range names {
+		writeFile(t, dir, n, "side\n")
+	}
+	writeFile(t, dir, extra, "x-side\n")
+	runGit(t, dir, "commit", "-q", "-am", "side")
+	runGit(t, dir, "checkout", "-q", "main")
+	for _, n := range names {
+		writeFile(t, dir, n, "main\n")
+	}
+	runGit(t, dir, "commit", "-q", "-am", "main")
+	runGitAllowFail(dir, "merge", "-q", "--no-ff", "side")
+	for _, n := range names {
+		writeFile(t, dir, n, "merged\n")
+	}
+	runGit(t, dir, "add", ".")
+	runGit(t, dir, "commit", "-q", "--no-edit")
+	sha := strings.TrimSpace(runGit(t, dir, "rev-parse", "HEAD"))
+
+	g := NewWithDir(filepath.Join(dir, "sub"))
+	files, err := g.MergeConflictFiles(sha, "--", "a.go", "q\"é*.go")
+	require.NoError(t, err)
+	assert.Equal(t, names, files)
+
+	out, err := g.Diff(append([]string{sha + "^", sha, "--"}, LiteralPathspecs(files)...)...)
+	require.NoError(t, err)
+	assert.Equal(t, 2, strings.Count(out, "diff --git "), out)
+	assert.Contains(t, out, "+++ b/sub/a.go")
+	assert.NotContains(t, out, `\303\251x.go`, "the glob character was taken as a pattern")
+}
+
 func runGitAllowFail(dir string, args ...string) {
 	cmd := NewWithDir(dir).command(args...)
 	_ = cmd.Run()
@@ -150,4 +195,63 @@ func TestRealGit_Fetch_LeavesFetchHead(t *testing.T) {
 	require.NoError(t, g.Fetch(context.Background(), "origin", "+refs/pull/3/head:refs/dfd/pull/3"))
 	_, err := os.Stat(filepath.Join(clone, ".git", "FETCH_HEAD"))
 	assert.True(t, os.IsNotExist(err), "the PR fetch must not write FETCH_HEAD")
+}
+
+// diffAllRepo has main tracking config.go and keep.go; topic deletes
+// config.go and edits keep.go. The working tree then holds config.go again
+// (untracked, edited), a new root file and a new file in sub/.
+func diffAllRepo(t *testing.T) string {
+	t.Helper()
+	dir := initRepo(t)
+	writeFile(t, dir, "config.go", "a\nb\n")
+	runGit(t, dir, "add", "config.go")
+	commitFile(t, dir, "keep.go", "x\n", "base")
+	runGit(t, dir, "checkout", "-q", "-b", "topic")
+	runGit(t, dir, "rm", "-q", "config.go")
+	commitFile(t, dir, "keep.go", "x\ny\n", "topic")
+	writeFile(t, dir, "config.go", "a\nb\nc\n")
+	writeFile(t, dir, "new.go", "new\n")
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, "sub"), 0o755))
+	writeFile(t, dir, "sub/u.go", "u\n")
+	return dir
+}
+
+// A file the ref tracks that is untracked here is one change from the ref's
+// content, not a deletion plus an addition (RVW 1797097762564, decision D5).
+// The real index is left alone.
+func TestRealGit_DiffWithUntracked_RefTrackedFileIsOneChange(t *testing.T) {
+	dir := diffAllRepo(t)
+	before := runGit(t, dir, "ls-files", "--stage")
+
+	out, err := NewWithDir(dir).DiffWithUntracked("main")
+	require.NoError(t, err)
+	assert.Equal(t, 1, strings.Count(out, "diff --git a/config.go b/config.go"), out)
+	assert.NotContains(t, out, "deleted file mode")
+	assert.Contains(t, out, " a\n b\n+c\n")
+	assert.Contains(t, out, "diff --git a/new.go b/new.go\nnew file mode")
+	assert.Contains(t, out, "diff --git a/sub/u.go b/sub/u.go")
+	assert.Contains(t, out, "diff --git a/keep.go b/keep.go")
+
+	assert.Equal(t, before, runGit(t, dir, "ls-files", "--stage"), "the real index changed")
+}
+
+// From a subdirectory, the pathspec selects untracked files as git selects
+// tracked ones: relative to that directory (RVW 1797098442824). Excludes
+// apply too.
+func TestRealGit_DiffWithUntracked_PathspecFromSubdirectory(t *testing.T) {
+	dir := diffAllRepo(t)
+	g := NewWithDir(filepath.Join(dir, "sub"))
+
+	out, err := g.DiffWithUntracked("main", "--", ".")
+	require.NoError(t, err)
+	assert.Contains(t, out, "diff --git a/sub/u.go b/sub/u.go")
+	assert.NotContains(t, out, "new.go")
+	assert.NotContains(t, out, "keep.go")
+
+	out, err = NewWithDir(dir).DiffWithUntracked("main", "--", ":!sub/**", ":!config.go")
+	require.NoError(t, err)
+	assert.Contains(t, out, "a/new.go")
+	assert.Contains(t, out, "a/keep.go")
+	assert.NotContains(t, out, "sub/u.go")
+	assert.NotContains(t, out, "config.go")
 }

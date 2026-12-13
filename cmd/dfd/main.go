@@ -646,74 +646,6 @@ func buildPathspec(paths, excludes []string) []string {
 	return result
 }
 
-// filterFiles filters a file list by include paths and exclude patterns.
-// If paths is empty, all files are included. Excludes remove matching files.
-// Used to filter untracked file lists in --all mode.
-func filterFiles(files []string, paths, excludes []string) []string {
-	if len(paths) == 0 && len(excludes) == 0 {
-		return files
-	}
-	var result []string
-	for _, f := range files {
-		if len(paths) > 0 && !matchesAnyPath(f, paths) {
-			continue
-		}
-		if matchesAnyExclude(f, excludes) {
-			continue
-		}
-		result = append(result, f)
-	}
-	return result
-}
-
-// matchesAnyPath returns true if the file matches any of the include paths.
-// Supports directory prefixes (e.g. "src/") and glob patterns (e.g. "*.go").
-func matchesAnyPath(file string, paths []string) bool {
-	for _, p := range paths {
-		// Directory prefix: "src/" matches "src/foo.go"
-		if strings.HasSuffix(p, "/") && strings.HasPrefix(file, p) {
-			return true
-		}
-		// Exact match
-		if file == p {
-			return true
-		}
-		// Glob match on the basename
-		if matched, _ := filepath.Match(p, filepath.Base(file)); matched {
-			return true
-		}
-		// Glob match on the full path
-		if matched, _ := filepath.Match(p, file); matched {
-			return true
-		}
-	}
-	return false
-}
-
-// matchesAnyExclude returns true if the file matches any exclude pattern.
-// Supports glob patterns and ** prefix matching (e.g. "vendor/**" matches "vendor/foo/bar.go").
-func matchesAnyExclude(file string, excludes []string) bool {
-	for _, e := range excludes {
-		// Handle ** patterns as prefix match: "vendor/**" → prefix "vendor/"
-		if strings.HasSuffix(e, "/**") {
-			prefix := strings.TrimSuffix(e, "/**") + "/"
-			if strings.HasPrefix(file, prefix) {
-				return true
-			}
-			continue
-		}
-		// Glob match on basename
-		if matched, _ := filepath.Match(e, filepath.Base(file)); matched {
-			return true
-		}
-		// Glob match on full path
-		if matched, _ := filepath.Match(e, file); matched {
-			return true
-		}
-	}
-	return false
-}
-
 // printUsage prints usage information. If cmd is non-empty, prints
 // subcommand-specific help; otherwise prints general usage.
 func printUsage(cmd string) {
@@ -1375,7 +1307,7 @@ func fetchDiffCommits(g *git.RealGit, args parsedArgs, pathspec []string, hasCon
 				if len(conflictFiles) > 0 {
 					parents := meta.ParentSHAs()
 					diffArgs := []string{parents[0], meta.SHA, "--"}
-					diffArgs = append(diffArgs, conflictFiles...)
+					diffArgs = append(diffArgs, git.LiteralPathspecs(conflictFiles)...)
 					output, err = g.Diff(diffArgs...)
 					if err != nil {
 						return nil, 0, "", "", fmt.Errorf("git diff (merge): %w", err)
@@ -1920,38 +1852,17 @@ func snapshotChainOptions(g git.Git, eligible bool, branch, baseSHA string) ([]t
 	return []tui.Option{tui.WithAutoSnapshots(true), tui.WithPersistedSnapshots(chain)}, true
 }
 
-// getDiffAll generates a diff that includes all changes: staged, unstaged, and untracked files.
-// This combines `git diff <baseRef>` (tracked changes) with diffs for untracked files.
-// Paths and excludes filter both the tracked diff and the untracked file list.
+// getDiffAll generates a diff that includes all changes: staged, unstaged, and
+// untracked files, against baseRef. git diffs the untracked files itself
+// (DiffWithUntracked marks them intent-to-add in a temporary index), so the
+// paths and excludes filter them exactly as they filter tracked files, and a
+// file baseRef tracks that is untracked here is one change, not a deletion
+// plus an addition.
 func getDiffAll(g *git.RealGit, baseRef string, paths, excludes []string) (string, error) {
-	// Start with git diff <baseRef> to get all tracked changes
-	diffArgs := []string{baseRef}
-	diffArgs = append(diffArgs, buildPathspec(paths, excludes)...)
-	output, err := g.Diff(diffArgs...)
+	output, err := g.DiffWithUntracked(baseRef, buildPathspec(paths, excludes)...)
 	if err != nil {
 		return "", fmt.Errorf("git diff %s: %w", baseRef, err)
 	}
-
-	// Get list of untracked files
-	untrackedFiles, err := g.ListUntrackedFiles()
-	if err != nil {
-		return "", fmt.Errorf("list untracked files: %w", err)
-	}
-
-	// Filter untracked files by paths and excludes
-	untrackedFiles = filterFiles(untrackedFiles, paths, excludes)
-
-	// Generate diffs for each untracked file and append
-	for _, file := range untrackedFiles {
-		newFileDiff, err := g.DiffNewFile(file)
-		if err != nil {
-			return "", fmt.Errorf("diff untracked file %s: %w", file, err)
-		}
-		if newFileDiff != "" {
-			output += newFileDiff
-		}
-	}
-
 	return output, nil
 }
 

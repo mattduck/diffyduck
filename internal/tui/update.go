@@ -2848,7 +2848,7 @@ func (m *Model) loadCommitDiff(commitIdx int) {
 			return
 		}
 		diffArgs := []string{commit.Info.SHA + "^", commit.Info.SHA, "--"}
-		diffArgs = append(diffArgs, conflictFiles...)
+		diffArgs = append(diffArgs, git.LiteralPathspecs(conflictFiles)...)
 		diffStr, err = m.git.Diff(diffArgs...)
 	} else {
 		// Normal commit: use git show

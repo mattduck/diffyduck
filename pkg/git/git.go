@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -117,8 +118,11 @@ func (g *RealGit) Show(args ...string) (string, error) {
 // These are files modified relative to all parents (typically conflict resolutions).
 // For non-merge commits this returns the same files as a normal show.
 // pathspec, when given (with its leading "--"), limits the files to it.
+// The paths are repo-relative and unquoted (read with -z and --no-relative,
+// so core.quotePath and diff.relative don't change them); pass them back to
+// git through LiteralPathspecs.
 func (g *RealGit) MergeConflictFiles(sha string, pathspec ...string) ([]string, error) {
-	args := append([]string{"show", "--name-only", "--format=", sha}, pathspec...)
+	args := append([]string{"show", "--name-only", "--no-relative", "-z", "--format=", sha}, pathspec...)
 	cmd := g.command(args...)
 	out, err := cmd.Output()
 	if err != nil {
@@ -130,14 +134,18 @@ func (g *RealGit) MergeConflictFiles(sha string, pathspec ...string) ([]string, 
 		}
 		return nil, err
 	}
+	return gitls.Parse(out), nil
+}
 
-	var files []string
-	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
-		if line != "" {
-			files = append(files, line)
-		}
+// LiteralPathspecs turns repo-relative paths, as git listed them, into
+// pathspecs that name exactly those paths: rooted at the top of the work
+// tree whatever the current directory, with glob characters taken literally.
+func LiteralPathspecs(paths []string) []string {
+	out := make([]string, len(paths))
+	for i, p := range paths {
+		out[i] = ":(top,literal)" + p
 	}
-	return files, nil
+	return out
 }
 
 // ShowWithMeta returns both commit metadata and diff output for a given commit.
@@ -905,29 +913,13 @@ func (g *RealGit) CreateSnapshot(parentSHA string, message string) (string, erro
 	tmpIndex := filepath.Join(tmpDir, "index")
 
 	// Seed the temporary index from the current one, so the snapshot starts
-	// from the staged state. --git-path index names the index git itself
-	// would use: an inherited GIT_INDEX_FILE when unpinned (an alternate
-	// index the caller selected), else the repository's (or linked
-	// worktree's) own. The path is relative to the command's directory.
-	cmd := g.command("rev-parse", "--git-path", "index")
-	indexOut, err := cmd.Output()
-	if err != nil {
-		return "", fmt.Errorf("get index path: %w", err)
-	}
-	realIndex := strings.TrimSpace(string(indexOut))
-	if !filepath.IsAbs(realIndex) && g.Dir != "" {
-		realIndex = filepath.Join(g.Dir, realIndex)
-	}
-
-	// Read the real index and copy it (if it exists)
-	if indexData, err := os.ReadFile(realIndex); err == nil {
-		if err := os.WriteFile(tmpIndex, indexData, 0600); err != nil {
-			return "", fmt.Errorf("copy index: %w", err)
-		}
+	// from the staged state.
+	if err := g.seedIndex(tmpIndex); err != nil {
+		return "", err
 	}
 
 	// Add all files (tracked + untracked) to the temporary index
-	cmd = g.commandWithEnv([]string{"GIT_INDEX_FILE=" + tmpIndex}, "add", "-A")
+	cmd := g.commandWithEnv([]string{"GIT_INDEX_FILE=" + tmpIndex}, "add", "-A")
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return "", fmt.Errorf("git add -A: %s", strings.TrimSpace(string(out)))
 	}
@@ -958,6 +950,85 @@ func (g *RealGit) CreateSnapshot(parentSHA string, message string) (string, erro
 	}
 
 	return strings.TrimSpace(string(commitOut)), nil
+}
+
+// seedIndex copies the index git would use to path, if there is one yet.
+// --git-path index names it: an inherited GIT_INDEX_FILE when unpinned (an
+// alternate index the caller selected), else the repository's (or linked
+// worktree's) own. The path is relative to the command's directory.
+func (g *RealGit) seedIndex(path string) error {
+	out, err := g.command("rev-parse", "--git-path", "index").Output()
+	if err != nil {
+		return fmt.Errorf("get index path: %w", err)
+	}
+	realIndex := strings.TrimSpace(string(out))
+	if !filepath.IsAbs(realIndex) && g.Dir != "" {
+		realIndex = filepath.Join(g.Dir, realIndex)
+	}
+	data, err := os.ReadFile(realIndex)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("read index: %w", err)
+	}
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		return fmt.Errorf("copy index: %w", err)
+	}
+	return nil
+}
+
+// DiffWithUntracked returns `git diff <baseRef> [pathspec]` as if every
+// untracked file (ignored files excluded) were tracked: each is marked
+// intent-to-add in a temporary copy of the index, so git itself diffs it
+// against baseRef. An untracked file absent from baseRef shows as a new file;
+// one that baseRef tracks (deleted from the index here, then recreated) shows
+// as one change from baseRef's content, not a deletion plus an addition. The
+// pathspec (with its leading "--") is applied by git to tracked and untracked
+// files alike, relative to the command's directory, and a symlink is diffed
+// as its link text. The real index is not touched.
+func (g *RealGit) DiffWithUntracked(baseRef string, pathspec ...string) (string, error) {
+	untracked, err := g.ListUntrackedFiles()
+	if err != nil {
+		return "", fmt.Errorf("list untracked files: %w", err)
+	}
+
+	tmpDir, err := os.MkdirTemp("", "dfd-diff-all-")
+	if err != nil {
+		return "", fmt.Errorf("temp index dir: %w", err)
+	}
+	defer os.RemoveAll(tmpDir)
+	tmpIndex := filepath.Join(tmpDir, "index")
+	if err := g.seedIndex(tmpIndex); err != nil {
+		return "", err
+	}
+	env := []string{"GIT_INDEX_FILE=" + tmpIndex}
+
+	if len(untracked) > 0 {
+		var specs bytes.Buffer
+		for _, p := range LiteralPathspecs(untracked) {
+			specs.WriteString(p)
+			specs.WriteByte(0)
+		}
+		cmd := g.commandWithEnv(env, "add", "--intent-to-add", "--pathspec-from-file=-", "--pathspec-file-nul")
+		cmd.Stdin = &specs
+		if out, err := cmd.CombinedOutput(); err != nil {
+			return "", fmt.Errorf("git add --intent-to-add: %s", strings.TrimSpace(string(out)))
+		}
+	}
+
+	args := append([]string{"diff"}, prependContextFlag(append([]string{baseRef}, pathspec...))...)
+	out, err := g.commandWithEnv(env, args...).Output()
+	if err != nil {
+		if exitErr, ok := err.(*exec.ExitError); ok {
+			return "", &GitError{
+				Command: "git diff",
+				Stderr:  strings.TrimSpace(string(exitErr.Stderr)),
+			}
+		}
+		return "", err
+	}
+	return string(out), nil
 }
 
 // DiffSnapshots returns the diff between two snapshot commits.

@@ -80,7 +80,7 @@ func TestLoadCommitDiff_MergeDiffUsesConflictFiles(t *testing.T) {
 
 	m.loadCommitDiff(0)
 	require.Len(t, rec.diffCalls, 1)
-	assert.Equal(t, []string{"abcdef123456^", "abcdef123456", "--", "a.go"}, rec.diffCalls[0])
+	assert.Equal(t, []string{"abcdef123456^", "abcdef123456", "--", ":(top,literal)a.go"}, rec.diffCalls[0])
 }
 
 // Move detection on a commit that fails to load keeps the load error and

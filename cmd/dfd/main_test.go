@@ -505,62 +505,6 @@ func TestBuildPathspec(t *testing.T) {
 	}
 }
 
-// filterFiles tests
-
-func TestFilterFiles(t *testing.T) {
-	files := []string{
-		"src/main.go",
-		"src/util.go",
-		"vendor/lib/foo.go",
-		"README.md",
-		"docs/guide.md",
-	}
-
-	tests := []struct {
-		name     string
-		paths    []string
-		excludes []string
-		want     []string
-	}{
-		{
-			"no filters",
-			nil, nil,
-			files,
-		},
-		{
-			"path prefix filter",
-			[]string{"src/"}, nil,
-			[]string{"src/main.go", "src/util.go"},
-		},
-		{
-			"glob filter",
-			[]string{"*.md"}, nil,
-			[]string{"README.md", "docs/guide.md"},
-		},
-		{
-			"exclude glob",
-			nil, []string{"*.md"},
-			[]string{"src/main.go", "src/util.go", "vendor/lib/foo.go"},
-		},
-		{
-			"exclude ** pattern",
-			nil, []string{"vendor/**"},
-			[]string{"src/main.go", "src/util.go", "README.md", "docs/guide.md"},
-		},
-		{
-			"path + exclude combined",
-			[]string{"src/"}, []string{"*_test.go"},
-			[]string{"src/main.go", "src/util.go"},
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got := filterFiles(files, tt.paths, tt.excludes)
-			assert.Equal(t, tt.want, got)
-		})
-	}
-}
-
 // Help and version tests
 
 func TestParseArgs_HelpFlag(t *testing.T) {
