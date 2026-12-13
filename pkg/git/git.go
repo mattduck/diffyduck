@@ -871,6 +871,12 @@ func (g *RealGit) DiffNewFile(path string) (string, error) {
 		cmd.Dir = root
 		dir = root
 	}
+	// git diff --no-index stats through a symlink and reads a FIFO target
+	// as a pipe, which blocks; diff a symlink as its link text instead, as
+	// git diffs a tracked one.
+	if fi, err := os.Lstat(filepath.Join(dir, path)); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+		return g.diffNewSymlink(filepath.Join(dir, path), path)
+	}
 	// git reads a path of "-" as stdin, even after "--", so a file named
 	// "-" is passed on stdin, keeping its name in the diff header.
 	if path == "-" {
@@ -899,6 +905,89 @@ func (g *RealGit) DiffNewFile(path string) (string, error) {
 	}
 
 	return string(out), nil
+}
+
+// diffNewSymlink returns the diff git prints for a new symlink at full (named
+// name in the header): mode 120000 and the link text as one line with no
+// trailing newline. It reads the link, never its target.
+func (g *RealGit) diffNewSymlink(full, name string) (string, error) {
+	target, err := os.Readlink(full)
+	if err != nil {
+		return "", err
+	}
+	cmd := g.command("hash-object", "--stdin")
+	cmd.Stdin = strings.NewReader(target)
+	out, err := cmd.Output()
+	if err != nil {
+		if exitErr, ok := err.(*exec.ExitError); ok {
+			return "", &GitError{Command: "git hash-object", Stderr: strings.TrimSpace(string(exitErr.Stderr))}
+		}
+		return "", err
+	}
+	oid := strings.TrimSpace(string(out))
+	zero := strings.Repeat("0", 7)
+	if len(oid) > 7 {
+		oid = oid[:7]
+	}
+	name = strings.TrimPrefix(filepath.ToSlash(name), "/")
+	a, b := cQuote("a/"+name), cQuote("b/"+name)
+	tab := "" // git ends a ---/+++ name holding a space with a tab
+	if strings.Contains(name, " ") {
+		tab = "\t"
+	}
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "diff --git %s %s\nnew file mode 120000\nindex %s..%s\n--- /dev/null\n+++ %s%s\n", a, b, zero, oid, b, tab)
+	fmt.Fprintf(&sb, "@@ -0,0 +1 @@\n+%s\n\\ No newline at end of file\n", target)
+	return sb.String(), nil
+}
+
+// cQuote quotes a path as git does with core.quotePath on (its default):
+// unchanged unless it holds a control character, a double quote, a
+// backslash or a non-ASCII byte, else double-quoted with C escapes.
+func cQuote(s string) string {
+	needs := false
+	for i := 0; i < len(s); i++ {
+		if c := s[i]; c < 0x20 || c == '"' || c == '\\' || c >= 0x7f {
+			needs = true
+			break
+		}
+	}
+	if !needs {
+		return s
+	}
+	var sb strings.Builder
+	sb.WriteByte('"')
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch c {
+		case '\a':
+			sb.WriteString(`\a`)
+		case '\b':
+			sb.WriteString(`\b`)
+		case '\t':
+			sb.WriteString(`\t`)
+		case '\n':
+			sb.WriteString(`\n`)
+		case '\v':
+			sb.WriteString(`\v`)
+		case '\f':
+			sb.WriteString(`\f`)
+		case '\r':
+			sb.WriteString(`\r`)
+		case '"':
+			sb.WriteString(`\"`)
+		case '\\':
+			sb.WriteString(`\\`)
+		default:
+			if c < 0x20 || c >= 0x7f {
+				fmt.Fprintf(&sb, "\\%03o", c)
+			} else {
+				sb.WriteByte(c)
+			}
+		}
+	}
+	sb.WriteByte('"')
+	return sb.String()
 }
 
 // prependContextFlag adds -U<DefaultContext> to args unless the user already specified a -U flag.
