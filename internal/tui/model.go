@@ -3672,9 +3672,11 @@ func (m *Model) shiftFileIndexMapsFrom(fromIdx, delta int) {
 // shiftForPrepend moves all state that names a file or commit by index
 // past files and commits newly put ahead of the existing ones
 // (insertSnapshotCommit): the file-indexed caches and comment threads, the
-// startup loads queued and in flight, move detection, and in each window the
-// narrow scope, the fold overrides and an open comment editor's line. Results
-// still in flight are moved as they arrive (fileIndexNow), not here.
+// startup loads queued and in flight, move detection (its cached results name
+// files by index too), and in each window the narrow scope, the fold overrides
+// and an open comment editor's line. A visual selection is ended: its anchor
+// is a row, and the rows ahead of it change. Results still in flight are
+// moved as they arrive (fileIndexNow), not here.
 func (m *Model) shiftForPrepend(files, commits int) {
 	m.shiftFileIndexMaps(files)
 	for i := range m.startupQueue {
@@ -3683,6 +3685,9 @@ func (m *Model) shiftForPrepend(files, commits int) {
 	m.startupInFlight = shiftIntKeys(m.startupInFlight, files)
 	m.moveDetectCommits = shiftIntKeys(m.moveDetectCommits, commits)
 	m.moveDetectResults = shiftIntKeys(m.moveDetectResults, commits)
+	for ci, r := range m.moveDetectResults {
+		m.moveDetectResults[ci] = shiftMoveResult(r, files)
+	}
 	for _, w := range m.windows {
 		if w.narrow.Active {
 			if w.narrow.CommitIdx >= 0 {
@@ -3698,20 +3703,40 @@ func (m *Model) shiftForPrepend(files, commits int) {
 		if w.commentMode {
 			w.commentKey.fileIndex += files
 		}
+		w.visualSelection = VisualSelection{}
 		w.rowsCacheValid = false
 	}
 }
 
-// shiftIntKeys returns m with every key moved by delta.
+// shiftIntKeys returns m with every index key moved by delta. A negative
+// key names no file or commit (move detection toggled on a separator is
+// keyed -1) and stays as it is.
 func shiftIntKeys[V any](m map[int]V, delta int) map[int]V {
 	if len(m) == 0 || delta == 0 {
 		return m
 	}
 	out := make(map[int]V, len(m))
 	for k, v := range m {
-		out[k+delta] = v
+		if k >= 0 {
+			k += delta
+		}
+		out[k] = v
 	}
 	return out
+}
+
+// shiftMoveResult returns r with the file index of every moved line moved
+// by files.
+func shiftMoveResult(r *movedetect.Result, files int) *movedetect.Result {
+	if r == nil || files == 0 {
+		return r
+	}
+	groups := make(map[movedetect.Key]int, len(r.Groups))
+	for k, g := range r.Groups {
+		k.FileIndex += files
+		groups[k] = g
+	}
+	return &movedetect.Result{Groups: groups, MaxGroup: r.MaxGroup}
 }
 
 // shiftFileIndexMaps shifts all file-indexed map keys by the given offset.

@@ -356,17 +356,18 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, m.clearStatusAfter(now)
 
 	case SnapshotHistoryReadyMsg:
-		if m.anyCommentEditorOpen() {
-			// Swapping the view would drop the draft: wait until the
-			// editor closes (releaseDeferredHistory). A later timeline
-			// replaces this one.
-			m.deferredHistory = &msg
-			return m, nil
-		}
 		m.logf("SnapshotHistoryReadyMsg: err=%v commits=%d showSnapshots=%v gen=%d/%d", msg.Err, len(msg.Commits), m.showSnapshots, msg.Gen, m.reloadGen)
 		// Built for a view since replaced (R, or s back to the normal view):
-		// installing it would undo that.
+		// installing it would undo that. Checked before deferring, so a
+		// stale result can't take the place of a current deferred one.
 		if msg.Gen != m.reloadGen || !m.showSnapshots {
+			return m, nil
+		}
+		if m.anyCommentEditorOpen() {
+			// Swapping the view would drop the draft: wait until the
+			// editor closes (releaseDeferredHistory), which checks the
+			// generation again. A later current timeline replaces this one.
+			m.deferredHistory = &msg
 			return m, nil
 		}
 		if msg.Err != nil {

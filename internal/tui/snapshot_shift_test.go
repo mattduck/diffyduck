@@ -7,6 +7,7 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/mattduck/diffyduck/pkg/git"
+	"github.com/mattduck/diffyduck/pkg/movedetect"
 	"github.com/mattduck/diffyduck/pkg/sidebyside"
 	"github.com/mattduck/diffyduck/pkg/ticketdb"
 	"github.com/stretchr/testify/assert"
@@ -288,4 +289,60 @@ func TestInsertSnapshotCommit_StartupSlotsFollowTheirFiles(t *testing.T) {
 	assert.Equal(t, map[int]bool{1: true, 2: true}, m.startupInFlight)
 	m, _ = updateModel(t, m, hl)
 	assert.Equal(t, map[int]bool{1: true}, m.startupInFlight)
+}
+
+// A stale timeline arriving after a current one was deferred doesn't take
+// its place: the current one is still swapped in when the editor closes.
+func TestSnapshotHistoryReady_StaleDoesNotReplaceDeferred(t *testing.T) {
+	m := sizedModel(NewWithCommits([]sidebyside.CommitSet{fileCommit("old timeline", "a.go")}))
+	m.showSnapshots = true
+	m.reloadGen = 2
+	openDraft(&m, 0, "x")
+	m, _ = updateModel(t, m, SnapshotHistoryReadyMsg{Gen: m.reloadGen,
+		Commits: []sidebyside.CommitSet{fileCommit("new timeline", "b.go")}})
+	m, _ = updateModel(t, m, SnapshotHistoryReadyMsg{Gen: m.reloadGen - 1,
+		Commits: []sidebyside.CommitSet{fileCommit("stale timeline", "c.go")}})
+
+	m, _ = updateModel(t, m, tea.KeyMsg{Type: tea.KeyEsc})
+	assert.Equal(t, "new timeline", m.commits[0].Info.Subject)
+}
+
+// Cached move-detection results name their lines' files by index, so they
+// move with their files and the old commit keeps its highlights.
+func TestInsertSnapshotCommit_MoveResultsFollowTheirFiles(t *testing.T) {
+	m := sizedModel(NewWithCommits([]sidebyside.CommitSet{fileCommit("c0", "a.go")}))
+	m.moveDetectCommits = map[int]bool{0: true}
+	m.moveDetectResults = map[int]*movedetect.Result{0: {
+		Groups: map[movedetect.Key]int{{FileIndex: 0, PairIndex: 0, Side: 0}: 1}, MaxGroup: 1}}
+
+	m.insertSnapshotCommit(fileCommit("snap", "n.go"))
+
+	r := m.moveDetectResultForFile(1)
+	require.NotNil(t, r)
+	assert.Equal(t, map[movedetect.Key]int{{FileIndex: 1, PairIndex: 0, Side: 0}: 1}, r.Groups)
+	assert.Nil(t, m.moveDetectResultForFile(0), "the new snapshot has no move detection")
+}
+
+// Move detection toggled on a separator row is keyed -1, which names no
+// commit: a prepend leaves it there rather than turning it on for the new
+// snapshot.
+func TestInsertSnapshotCommit_SeparatorMoveToggleStaysOffSnapshot(t *testing.T) {
+	m := sizedModel(NewWithCommits([]sidebyside.CommitSet{fileCommit("c0", "a.go")}))
+	m.moveDetectCommits = map[int]bool{-1: true}
+
+	m.insertSnapshotCommit(fileCommit("snap", "n.go"))
+
+	assert.False(t, m.moveDetectCommits[0])
+	assert.True(t, m.moveDetectCommits[-1])
+}
+
+// A visual selection's anchor is a row, and a prepend puts rows ahead of
+// it, so the selection ends rather than cover the new snapshot's rows.
+func TestInsertSnapshotCommit_EndsVisualSelection(t *testing.T) {
+	m := sizedModel(NewWithCommits([]sidebyside.CommitSet{fileCommit("c0", "a.go")}))
+	m.w().visualSelection = VisualSelection{Active: true, AnchorRow: 3}
+
+	m.insertSnapshotCommit(fileCommit("snap", "n.go"))
+
+	assert.False(t, m.w().visualSelection.Active)
 }
