@@ -48,8 +48,8 @@ free text.
 - 7734337: a filename that starts with a marker shifts the stats onto the wrong file.
 
 ### B. Log and show counts after a concurrent commit or a reload (cmd/dfd, tui)
-- 7067734: if HEAD moves between the paths read and numstat, rows keep `+?` / `-?` permanently.
-- 7067733: R in a filtered `dfd show` replaces its counts with counts from other files.
+- 7734030: if HEAD moves between the paths read and numstat, rows keep `+?` / `-?` permanently.
+- 7733718: R in a filtered `dfd show` replaces its counts with counts from other files.
 - 8794314: R in log mode loses the hunks of an expanded commit.
 
 ### C. Blocking on FIFOs and non-regular files
@@ -90,7 +90,7 @@ commentKey), and give each snapshot entry a stable identity for anchors.
 - 8727404: an empty build result exits snapshot mode and rejects the new timeline.
 - 6314627: switching A → B → A with R lets an old snapshot overwrite the newer one. Needs an R counter.
 - 6395754: R lands on the wrong hunk separator when a new hunk appears above it. Key separators by hunk line, not by ordinal.
-- 7062967: a status result expires behind the search prompt without ever showing.
+- 2967697: a status result expires behind the search prompt without ever showing.
 - 6315361: decision D2.
 
 ### H. TUI comment matching: decisions D3 and D4, plus one small fix
