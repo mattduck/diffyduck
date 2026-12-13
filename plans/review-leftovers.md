@@ -119,4 +119,17 @@ re-raise a won't-fix whose recorded reasoning holds.
 
 ## Rounds
 
-(Handovers go here.)
+- Ticket: `leftovers-1213` (local tag; RND items `--prefix RND --ticket leftovers-1213`,
+  scopes `leftovers-1213-r1`…`r5`)
+- Branch: `matt/leftovers-1213/review-leftovers`, off local `main` at `602ffd1`; not pushed
+- Round reviews: correctness with sol
+- Final review (md-finish, no PR): correctness with astra. Don't re-raise a finding
+  resolved as won't-fix (the reasons are in the handovers below and in the commits'
+  DECISION lines) unless the recorded reasoning is wrong. Run `make check` once at
+  the end; no push.
+
+- r1 — log parsing and log/show counts (A, B) — open
+- r2 — FIFOs, paths and the git environment (C, D, I) — open
+- r3 — PR cache (E) — open
+- r4 — snapshot index shifts, anchors and drafts (F) — open
+- r5 — snapshot races, reload identity, comment matching (G, H, J) — open
