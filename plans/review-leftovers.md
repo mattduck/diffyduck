@@ -131,7 +131,7 @@ re-raise a won't-fix whose recorded reasoning holds.
 - r1 — log parsing and log/show counts (A, B) — done
 - r2 — FIFOs, paths and the git environment (C, D, I) — done
 - r3 — PR cache (E) — done
-- r4 — snapshot index shifts, anchors and drafts (F) — open
+- r4 — snapshot index shifts, anchors and drafts (F) — done
 - r5 — snapshot races, reload identity, comment matching (G, H, J) — open
 
 ### r1 handover
@@ -160,3 +160,12 @@ re-raise a won't-fix whose recorded reasoning holds.
 - DECISION: `DiffNewFile` builds an untracked symlink's diff from its link text (git's `diff --no-index` itself hangs on a symlink to a FIFO). Shallow clones deepen by 64, 512, 4096, then fail with an `--unshallow` hint.
 - Not checked: deepening against real GitHub (file:// only), a real gh rename redirect.
 - Left open for Matt: 1797154589376 (a part-way deepen, or any shallow clone, can find an older common ancestor than the real merge base; pre-existing, needs design), 1797154590124 (swapping a file for a FIFO symlink between Lstat and git's read still hangs `dfd status`; needs reading in Go or a timeout). IDs in scope rvw-20261213-0932.
+
+### r4 handover
+
+- Commits: 9a17b93 (snapshot index shifts, anchors, drafts), c6912d5 (sol review fixes). Review rvw-20261213-0950: 4 findings, all fixed.
+- Fixed all 8 RVW items (7727710, 8568923, 8569284, 8728312, 8726708, 8570938, 8758296, 8757363). No won't-fix.
+- DECISION: one shared `shiftForPrepend` moves narrow scope, editor commentKey, thread maps, fold overrides and move detection on an S insert; negative keys (separator rows) never shift. An active visual selection ends on insert rather than moving its anchor.
+- DECISION 8569284: a new timeline arriving while a comment editor is open waits until the last editor closes; a stale one is dropped before it's deferred. Alternative (moving the draft by path and line) has no target when S turns the working-tree entry into a snapshot.
+- DECISION 8726708/8728312: the startup snapshot no longer relabels the shown entry (TestSnapshotCreatedMsg_ShortSHA deleted); S's entry carries the snapshot's short SHA. 8758296: a failed ls-files outside --all fails S/timeline with the error. 8757363: startup slots tracked per file, freed only by that file's highlight.
+- Not checked in a live terminal.
