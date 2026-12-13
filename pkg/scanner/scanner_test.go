@@ -1,6 +1,7 @@
 package scanner_test
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -411,5 +412,40 @@ func TestScanFilesMarkers_SkipsAbsentAndNonRegular(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("scan blocked on the FIFO")
+	}
+}
+
+// An error one worker finds is returned even when other paths are FIFOs: the
+// non-blocking open means no worker can sit on a pipe while wg.Wait holds the
+// error back (RVW 1797069816501).
+func TestScanFilesMarkers_ErrorWithFIFOs(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can read a mode-000 file")
+	}
+	dir := t.TempDir()
+	locked := writeFile(t, dir, "locked.go", "package p\n")
+	if err := os.Chmod(locked, 0); err != nil {
+		t.Fatal(err)
+	}
+	paths := []string{locked}
+	for i := range 32 {
+		fifo := filepath.Join(dir, fmt.Sprintf("pipe%d.go", i))
+		if err := syscall.Mkfifo(fifo, 0o644); err != nil {
+			t.Skip("mkfifo:", err)
+		}
+		paths = append(paths, fifo)
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := scanner.ScanFilesMarkers(paths, scanner.DefaultMarkers())
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err == nil || !strings.Contains(err.Error(), "locked.go") {
+			t.Errorf("got err %v, want the error for locked.go", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("scan blocked on a FIFO")
 	}
 }

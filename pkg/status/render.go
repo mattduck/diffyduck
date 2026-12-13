@@ -3,10 +3,12 @@ package status
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"github.com/mattduck/diffyduck/pkg/diff"
 	"github.com/mattduck/diffyduck/pkg/highlight"
@@ -650,11 +652,37 @@ func concat(slices ...[]FileChange) []FileChange {
 	return out
 }
 
-// ReadWorkingFile returns a function that reads files relative to a working directory.
+// ReadWorkingFile returns a function that reads files relative to a working
+// directory the way git diffs them: a symlink reads as its target text (git
+// stores and diffs the link, not what it points at), and anything else that
+// isn't a regular file (a FIFO, a device, a directory) is an error. The read
+// never follows a link, so a tracked symlink to a FIFO can't block it.
 func ReadWorkingFile(workDir string) func(path string) (string, error) {
 	return func(path string) (string, error) {
 		fullPath := filepath.Join(workDir, path)
-		data, err := os.ReadFile(fullPath)
+		info, err := os.Lstat(fullPath)
+		if err != nil {
+			return "", err
+		}
+		switch {
+		case info.Mode()&os.ModeSymlink != 0:
+			return os.Readlink(fullPath)
+		case !info.Mode().IsRegular():
+			return "", fmt.Errorf("%s: not a regular file", fullPath)
+		}
+		// Open non-blocking and re-check through the descriptor, so a FIFO
+		// swapped in after the Lstat can't block the read either.
+		f, err := os.OpenFile(fullPath, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+		if err != nil {
+			return "", err
+		}
+		defer f.Close()
+		if fi, err := f.Stat(); err != nil {
+			return "", err
+		} else if !fi.Mode().IsRegular() {
+			return "", fmt.Errorf("%s: not a regular file", fullPath)
+		}
+		data, err := io.ReadAll(f)
 		if err != nil {
 			return "", err
 		}
