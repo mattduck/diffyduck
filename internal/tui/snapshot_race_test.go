@@ -86,6 +86,34 @@ func TestSnapshotHistoryReady_EmptyStaleBuildWaitsForNewer(t *testing.T) {
 	assert.Equal(t, "s2", m.commits[0].SnapshotNewRef)
 }
 
+// RVW 1797156762531: an older build's error doesn't leave the snapshot view
+// while a newer build S asked for is still coming.
+func TestSnapshotHistoryReady_OlderBuildErrorWaitsForNewer(t *testing.T) {
+	g := &historyGit{MockGit: &git.MockGit{}, infos: []git.SnapshotInfo{{SHA: "s1"}},
+		diffs: map[string]string{}, createSHA: "tmp"}
+	m := NewWithCommits([]sidebyside.CommitSet{fileCommit("normal", "n.go")},
+		WithAutoSnapshots(true), WithBaseSHA("base"), WithBranch("main"),
+		WithPersistedSnapshots([]string{"s1"}), WithGit(g))
+	m.keys = DefaultKeyMap()
+	m, build := updateModel(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("s")})
+	early := build().(SnapshotHistoryReadyMsg)
+	early.Commits, early.Err = nil, fmt.Errorf("listing snapshot refs failed")
+
+	m, newer := updateModel(t, m, SnapshotDiffReadyMsg{CommitSet: fileCommit("Diff 1", "f.go"), SnapshotSHA: "s2",
+		PrevRef: "s1", Branch: "main", BaseSHA: "base", Gen: m.reloadGen})
+	require.NotNil(t, newer)
+
+	m, cmd := updateModel(t, m, early)
+	assert.True(t, m.showSnapshots, "the old build's error doesn't leave the view")
+	assert.Nil(t, cmd)
+
+	g.infos = append(g.infos, git.SnapshotInfo{SHA: "s2"})
+	g.diffs["s1..s2"] = genTestDiff
+	m, _ = updateModel(t, m, findHistoryMsg(newer))
+	require.NotNil(t, m.snapshotViewCommits)
+	assert.Equal(t, "s2", m.commits[0].SnapshotNewRef)
+}
+
 // An empty stale build with no newer build pending asks for one.
 func TestSnapshotHistoryReady_EmptyStaleBuildAsksForNewer(t *testing.T) {
 	g := &historyGit{MockGit: &git.MockGit{}, infos: []git.SnapshotInfo{{SHA: "s1"}},

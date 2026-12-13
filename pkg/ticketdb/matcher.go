@@ -36,18 +36,7 @@ const ContextLines = 2
 // added below it.
 func FindCommentPosition(c *Comment, fileLines []string) MatchResult {
 	blank := c.Context.Line == ""
-	// The window's shape is compared too: equal flattened text with the
-	// same number of lines above and below is the same window, but a window
-	// with the target at another offset (["", "", "tail"] read one line up)
-	// can flatten the same.
-	anchorAt := func(i int) bool {
-		if fileLines[i-1] != c.Context.Line {
-			return false
-		}
-		ctx := extractContext(fileLines, i)
-		return len(ctx.Above) == len(c.Context.Above) && len(ctx.Below) == len(c.Context.Below) &&
-			ctx.ComputeAnchor() == c.Anchor
-	}
+	anchorAt := func(i int) bool { return AnchorMatchesAt(c, fileLines, i) }
 
 	// First, try exact anchor match at original position
 	if c.Line > 0 && c.Line <= len(fileLines) && anchorAt(c.Line) {
@@ -101,6 +90,21 @@ func FindCommentPosition(c *Comment, fileLines []string) MatchResult {
 
 // ExtractContextForLine extracts the line content and surrounding context
 // for a given line number in a file. Line numbers are 1-based.
+// AnchorMatchesAt reports whether c's anchor matches fileLines at line
+// (1-based): the line's text and its context window are the ones c was
+// saved with. The window's shape is compared too: equal flattened text with
+// the same number of lines above and below is the same window, but a window
+// with the target at another offset (["", "", "tail"] read one line up) can
+// flatten the same.
+func AnchorMatchesAt(c *Comment, fileLines []string, line int) bool {
+	if line < 1 || line > len(fileLines) || fileLines[line-1] != c.Context.Line {
+		return false
+	}
+	ctx := extractContext(fileLines, line)
+	return len(ctx.Above) == len(c.Context.Above) && len(ctx.Below) == len(c.Context.Below) &&
+		ctx.ComputeAnchor() == c.Anchor
+}
+
 func ExtractContextForLine(fileLines []string, lineNum int) LineContext {
 	return extractContext(fileLines, lineNum)
 }

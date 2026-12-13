@@ -157,7 +157,9 @@ func (m *Model) startComment() bool {
 			newLineNum: row.commentLineNum,
 		}
 		m.w().commentEditID = row.commentID
+		m.w().commentEditShown = ""
 		if existing := m.findCommentInThread(m.w().commentKey, row.commentID); existing != nil {
+			m.w().commentEditShown = existing.Text
 			m.w().commentInput = existing.Text
 			m.w().commentCursor = len(existing.Text)
 		} else {
@@ -171,6 +173,7 @@ func (m *Model) startComment() bool {
 			newLineNum: row.pair.New.Num,
 		}
 		m.w().commentEditID = ""
+		m.w().commentEditShown = ""
 		m.w().commentInput = ""
 		m.w().commentCursor = 0
 	} else {
@@ -267,10 +270,7 @@ func (m *Model) submitComment() {
 			// Empty text = delete this specific comment, every copy of it
 			// (a comment can show on several revisions of a file).
 			// Already deleted elsewhere is what was asked for.
-			var shown string
-			if c := m.findCommentInThread(key, editID); c != nil {
-				shown = c.Text
-			}
+			shown := m.editShownText(key, editID)
 			if err := m.deletePersistedCommentIfUnchanged(editID, shown); err != nil && !errors.Is(err, ticketdb.ErrCommentNotFound) {
 				m.commentWriteFailed("deleted", err)
 				return
@@ -322,6 +322,7 @@ func (m *Model) submitComment() {
 	m.w().commentCursor = 0
 	m.w().commentScroll = 0
 	m.w().commentEditID = ""
+	m.w().commentEditShown = ""
 
 	// Rebuild row cache for ALL windows so they all see the new comment.
 	// Each window's cursor is preserved on its same logical row.
@@ -335,6 +336,7 @@ func (m *Model) cancelComment() {
 	m.w().commentCursor = 0
 	m.w().commentScroll = 0
 	m.w().commentEditID = ""
+	m.w().commentEditShown = ""
 }
 
 // canComment returns true if the given row can have a comment attached.

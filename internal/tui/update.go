@@ -376,6 +376,11 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.snapshotBuild.pending = false // the newest build asked for
 		}
 		if msg.Err != nil {
+			if msg.ChainLen < m.snapshotBuild.chainLen && m.snapshotBuildPending() {
+				// A newer build (S) is coming: it may succeed, and leaving
+				// the view now would drop it.
+				return m, nil
+			}
 			now := time.Now()
 			m.statusMessage = "Failed to load snapshot history"
 			m.statusMessageTime = now

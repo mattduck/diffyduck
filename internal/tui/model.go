@@ -140,6 +140,30 @@ func (m Model) findCommentInThread(key commentKey, id string) *ticketdb.Comment 
 	return nil
 }
 
+// editShownText is the text the TUI showed for comment id being edited at
+// key: its copy in key's thread, or, when a rematch has moved it from there
+// since the edit began, the text captured then. The stale-text checks of a
+// save or delete compare the stored text with it.
+func (m Model) editShownText(key commentKey, id string) string {
+	if c := m.findCommentInThread(key, id); c != nil {
+		return c.Text
+	}
+	if m.w().commentEditID == id {
+		return m.w().commentEditShown
+	}
+	return ""
+}
+
+// commentShown reports whether any thread shows comment id.
+func (m Model) commentShown(id string) bool {
+	for _, thread := range m.comments {
+		if threadHasComment(thread, id) {
+			return true
+		}
+	}
+	return false
+}
+
 // removeCommentFromThread removes a comment by ID from the thread.
 // If the thread becomes empty, the map entry is deleted.
 func (m *Model) removeCommentFromThread(key commentKey, id string) {
@@ -176,6 +200,16 @@ func (m *Model) replaceCommentEverywhere(c *ticketdb.Comment) {
 // in the index to its stored path, and is matched again against the files
 // loaded, so it shows under its stored file.
 func (m *Model) applyStoredComment(c *ticketdb.Comment) {
+	if c.File == "" {
+		// tdb edit made it a standalone issue: no file's thread holds it.
+		m.removeCommentEverywhere(c.ID)
+		if m.commentIndex != nil {
+			m.commentIndex.RemoveID(c.ID)
+		}
+		delete(m.loadedCommentIDs, c.ID)
+		delete(m.provisionalComments, c.ID)
+		return
+	}
 	m.replaceCommentEverywhere(c)
 	moved := false
 	for key, thread := range m.comments {
@@ -184,22 +218,18 @@ func (m *Model) applyStoredComment(c *ticketdb.Comment) {
 			moved = true
 		}
 	}
-	if m.commentIndex != nil && c.File != "" && !slices.Contains(m.commentIndex.Get(c.File), c.ID) {
+	if m.commentIndex != nil && !slices.Contains(m.commentIndex.Get(c.File), c.ID) {
 		m.commentIndex.RemoveID(c.ID)
 		m.commentIndex.Add(c.File, c.ID)
+		// Its file changed, so a copy left on a file that holds both paths
+		// (a rename) may sit on the old line: match it again everywhere.
+		m.removeCommentEverywhere(c.ID)
 		moved = true
 	}
 	if !moved {
 		return
 	}
-	stillShown := false
-	for _, thread := range m.comments {
-		if threadHasComment(thread, c.ID) {
-			stillShown = true
-			break
-		}
-	}
-	if !stillShown {
+	if !m.commentShown(c.ID) {
 		delete(m.loadedCommentIDs, c.ID)
 		delete(m.provisionalComments, c.ID)
 		m.matchCommentsForFiles(0, len(m.files))
@@ -365,6 +395,9 @@ type Window struct {
 	commentScroll int        // vertical scroll offset in comment editor
 	commentKey    commentKey // identifies which line the comment is attached to
 	commentEditID string     // ID of comment being edited ("" = new comment)
+	// commentEditShown is the edited comment's text when the edit began, for
+	// the stale-text check if the comment has since left commentKey's thread.
+	commentEditShown string
 
 	// Visual selection mode (per-window so each split can have independent selection)
 	visualSelection VisualSelection
@@ -3004,6 +3037,7 @@ func (m *Model) resetViewState() {
 		w.commentScroll = 0
 		w.commentKey = commentKey{}
 		w.commentEditID = ""
+		w.commentEditShown = ""
 		w.visualSelection = VisualSelection{}
 	}
 }
