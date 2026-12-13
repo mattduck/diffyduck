@@ -128,8 +128,16 @@ re-raise a won't-fix whose recorded reasoning holds.
   DECISION lines) unless the recorded reasoning is wrong. Run `make check` once at
   the end; no push.
 
-- r1 — log parsing and log/show counts (A, B) — open
+- r1 — log parsing and log/show counts (A, B) — done
 - r2 — FIFOs, paths and the git environment (C, D, I) — open
 - r3 — PR cache (E) — open
 - r4 — snapshot index shifts, anchors and drafts (F) — open
 - r5 — snapshot races, reload identity, comment matching (G, H, J) — open
+
+### r1 handover
+
+- Commits: af0e41e (NUL-delimited log/show records, SHA-pinned stats reads), 1cc2900 (sol review fixes). Review rvw-20261213-0846: 7 findings, 6 fixed, 1 moved to r2.
+- Fixed all 7 RVW items (7764065, 7815203, 8442518, 7734337, 7734030, 7733718, 8794314). No won't-fix.
+- DECISION: log and show use NUL-separated fields read by position, with -z; filenames come back unquoted, and the header escapes control characters when shown (stored paths stay raw for comment keys). Stats reads name the listed SHAs with the log's pathspec; commits built from a parsed diff take counts from their files. R reloads diffs only for commits shown at structure or hunk level; fold state is looked up by commit and path, with path-only as the fallback.
+- Risk: a NUL in a commit message (hash-object only), or NUL NUL DIFFYDUCK_COMMIT NUL inside a patch forced to diff as text, still starts a false record. Newline filenames not checked in a live terminal.
+- Moved to r2 as a new RND item: 1797151830913 (search highlight panics when lowercasing changes byte length; pre-existing).
