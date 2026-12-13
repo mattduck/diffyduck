@@ -182,6 +182,11 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			// Apply stats to commits
 			for i := range m.commits {
 				sha := m.commits[i].Info.SHA
+				if m.commits[i].FilesLoaded {
+					// Counted from its parsed diff (see commitNeedsStats),
+					// which is limited to the diff's pathspec.
+					continue
+				}
 				if stats, ok := msg.Stats[sha]; ok {
 					m.commits[i].TotalAdded = stats.TotalAdded
 					m.commits[i].TotalRemoved = stats.TotalRemoved

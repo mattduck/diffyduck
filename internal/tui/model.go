@@ -1145,10 +1145,19 @@ func (m Model) createSnapshot() tea.Cmd {
 	}
 }
 
+// commitNeedsStats reports whether a commit's line counts are still to be
+// read with git log --numstat. A commit whose files are loaded from its
+// parsed diff (dfd show, or a log commit already expanded) takes its counts
+// from those files: they are limited to the same pathspec as the diff, which
+// a numstat read of the commit need not be.
+func commitNeedsStats(c sidebyside.CommitSet) bool {
+	return c.Info.HasMetadata() && c.Info.SHA != "" && !c.StatsLoaded && !c.FilesLoaded
+}
+
 // needsStatsLoad returns true if any commit needs stats to be loaded.
 func (m Model) needsStatsLoad() bool {
 	for _, commit := range m.commits {
-		if commit.Info.HasMetadata() && !commit.StatsLoaded {
+		if commitNeedsStats(commit) {
 			return true
 		}
 	}
@@ -1165,7 +1174,7 @@ const statsFirstPageSize = 60
 // aren't loaded, or len(m.commits) when all are.
 func (m Model) firstCommitNeedingStats() int {
 	for i, commit := range m.commits {
-		if !commit.StatsLoaded {
+		if commitNeedsStats(commit) {
 			return i
 		}
 	}
@@ -1185,13 +1194,22 @@ func (m Model) fetchInitialCommitStats() []tea.Cmd {
 	if remaining <= 0 {
 		return nil
 	}
+	var cmds []tea.Cmd
 	if remaining <= statsFirstPageSize {
-		return []tea.Cmd{m.fetchCommitStatsRange(start, remaining)}
+		cmds = []tea.Cmd{m.fetchCommitStatsRange(start, remaining)}
+	} else {
+		cmds = []tea.Cmd{
+			m.fetchCommitStatsRange(start, statsFirstPageSize),
+			m.fetchCommitStatsRange(start+statsFirstPageSize, remaining-statsFirstPageSize),
+		}
 	}
-	return []tea.Cmd{
-		m.fetchCommitStatsRange(start, statsFirstPageSize),
-		m.fetchCommitStatsRange(start+statsFirstPageSize, remaining-statsFirstPageSize),
+	var out []tea.Cmd
+	for _, cmd := range cmds {
+		if cmd != nil {
+			out = append(out, cmd)
+		}
 	}
+	return out
 }
 
 // fetchCommitStats returns a command that fetches stats for every commit from
@@ -1207,15 +1225,33 @@ func (m Model) fetchCommitStats() tea.Cmd {
 	return m.fetchCommitStatsRange(start, len(m.commits)-start)
 }
 
-// fetchCommitStatsRange returns a command that fetches stats for count
-// commits starting at startOffset, asynchronously.
+// fetchCommitStatsRange returns a command that fetches stats for the
+// commits that need them among count commits starting at startOffset,
+// asynchronously, or nil when none do. The read names those commits by SHA
+// (with the log's pathspec) rather than walking the log again, so a commit
+// made since the list was read can't take their place.
 func (m Model) fetchCommitStatsRange(startOffset, count int) tea.Cmd {
-	// Capture git interface for closure
 	gitClient := m.git
-	logArgs := m.logArgs
+	if gitClient == nil {
+		return nil
+	}
+	end := startOffset + count
+	if end > len(m.commits) {
+		end = len(m.commits)
+	}
+	var shas []string
+	for i := startOffset; i < end; i++ {
+		if commitNeedsStats(m.commits[i]) {
+			shas = append(shas, m.commits[i].Info.SHA)
+		}
+	}
+	if len(shas) == 0 {
+		return nil
+	}
+	pathspec := m.logPathspec
 
 	return func() tea.Msg {
-		commits, err := gitClient.LogMetaOnlyRange(startOffset, count, logArgs...)
+		commits, err := gitClient.LogStatsForCommits(shas, pathspec...)
 		if err != nil {
 			return CommitStatsLoadedMsg{Stats: nil}
 		}
@@ -3193,6 +3229,44 @@ func (m *Model) restoreFoldState(snap foldSnapshot) {
 	}
 }
 
+// loadExpandedCommitDiffs loads the diff of each skeleton commit (log mode)
+// whose restored fold state shows content: the commit at structure or hunks,
+// or one of its files unfolded to them. Without it a commit expanded before R
+// would come back with its fold level but no hunks. Loading replaces the
+// commit's files, so their fold levels are applied again afterwards.
+func (m *Model) loadExpandedCommitDiffs(snap foldSnapshot) {
+	if m.git == nil {
+		return
+	}
+	for i := range m.commits {
+		if m.commits[i].FilesLoaded {
+			continue
+		}
+		level := m.commitFoldLevel(i)
+		need := level >= sidebyside.CommitFileStructure
+		start, end := m.commitFileStarts[i], m.commitFileEnd(i)
+		for j := start; j < end && !need; j++ {
+			fl := m.fileFoldLevel(j)
+			need = fl == sidebyside.FoldHunks || fl == sidebyside.FoldStructure
+		}
+		if !need {
+			continue
+		}
+		infoExpanded := m.isCommitInfoExpanded(i)
+		m.loadCommitDiff(i)
+		if !m.commits[i].FilesLoaded {
+			continue // the failure is in the status bar; skeleton kept
+		}
+		m.setCommitsToLevel(i, i+1, level)
+		m.setCommitInfoExpanded(i, infoExpanded)
+		for j := m.commitFileStarts[i]; j < m.commitFileEnd(i); j++ {
+			if fl, ok := snap.fileOverrides[cleanFilePath(m.files[j].NewPath)]; ok {
+				m.setFileFoldLevel(j, fl)
+			}
+		}
+	}
+}
+
 // handleHardReset reloads the diff/log data from git using the same invocation args.
 // Preserves cursor position and fold state across the reload.
 func (m *Model) handleHardReset() tea.Cmd {
@@ -3269,8 +3343,10 @@ func (m *Model) handleHardReset() tea.Cmd {
 	m.loadingMoreCommits = false
 	m.totalCommitCount = 0
 
-	// 9. Restore fold state
+	// 9. Restore fold state, then load the diffs of the commits it shows
+	// expanded: the reloaded log commits are skeletons with no hunks.
 	m.restoreFoldState(foldState)
+	m.loadExpandedCommitDiffs(foldState)
 
 	// 10. Recalculate layout
 	m.calculateTotalLines()

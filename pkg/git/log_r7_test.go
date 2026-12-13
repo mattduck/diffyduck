@@ -11,42 +11,6 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// A commit message line that looks like a metadata marker stays body text:
-// it must not replace the commit's SHA or other fields.
-func TestParseMeta_BodyMarkerLinesStayInBody(t *testing.T) {
-	block := strings.Join([]string{
-		metaSHA + "aaaa",
-		metaAuthor + "Jane",
-		metaEmail + "j@x",
-		metaDate + "2024-01-01T00:00:00Z",
-		metaSubject + "subject",
-		metaBodyStart,
-		metaSHA + "bbbb",
-		metaAuthor + "Mallory",
-		metaSubject + "other",
-		"diff --git a/x b/x",
-		metaBodyEnd,
-		metaRefs + "HEAD -> main",
-		metaParents + "p1",
-	}, "\n") + "\n"
-
-	meta, files := parsePathsOnlyOutput(block + "\nfile.go\n")
-	assert.Equal(t, "aaaa", meta.SHA)
-	assert.Equal(t, "Jane", meta.Author)
-	assert.Equal(t, "subject", meta.Subject)
-	assert.Equal(t, "p1", meta.Parents)
-	assert.Contains(t, meta.Body, metaSHA+"bbbb")
-	assert.Equal(t, []FilePath{{Path: "file.go"}}, files)
-
-	smeta, _ := parseMetaOnlyOutput(block)
-	assert.Equal(t, "aaaa", smeta.SHA)
-
-	show, diff := parseShowOutput(block + "diff --git a/f b/f\n")
-	assert.Equal(t, "aaaa", show.SHA)
-	assert.Contains(t, show.Body, "diff --git a/x b/x", "a diff line in the message is body text")
-	assert.True(t, strings.HasPrefix(diff, "diff --git a/f b/f"), diff)
-}
-
 func TestRealGit_LogPathsOnly_BodyCannotRedirectSHA(t *testing.T) {
 	dir := initRepo(t)
 	writeFile(t, dir, "a.txt", "a\n")

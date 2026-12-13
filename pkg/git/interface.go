@@ -55,6 +55,11 @@ type Git interface {
 	// Extra args are appended to the git log command (e.g. ref ranges, pathspecs).
 	LogMetaOnlyRange(skip, limit int, args ...string) ([]CommitWithStats, error)
 
+	// LogStatsForCommits returns metadata and per-file stats for exactly the
+	// given commits, in that order, limited to pathspec (with its leading
+	// "--"). It doesn't walk history, so a moved ref can't change the set.
+	LogStatsForCommits(shas []string, pathspec ...string) ([]CommitWithStats, error)
+
 	// LogPathsOnly returns commit metadata with file paths only (no stats or patches).
 	// This is the fastest option for large histories.
 	// Extra args are appended to the git log command (e.g. ref ranges, pathspecs).

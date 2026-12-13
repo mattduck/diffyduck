@@ -93,49 +93,6 @@ func (c *CommitMeta) ParentSHAs() []string {
 	return strings.Fields(c.Parents)
 }
 
-// Delimiters used in custom format output for reliable parsing.
-const (
-	metaCommitStart = "DIFFYDUCK_COMMIT_START"
-	metaSHA         = "DIFFYDUCK_SHA:"
-	metaAuthor      = "DIFFYDUCK_AUTHOR:"
-	metaEmail       = "DIFFYDUCK_EMAIL:"
-	metaDate        = "DIFFYDUCK_DATE:"
-	metaSubject     = "DIFFYDUCK_SUBJECT:"
-	metaBodyStart   = "DIFFYDUCK_BODY_START"
-	metaBodyEnd     = "DIFFYDUCK_BODY_END"
-	metaRefs        = "DIFFYDUCK_REFS:"
-	metaParents     = "DIFFYDUCK_PARENTS:"
-)
-
-// showMetaFormat is the git format string for extracting commit metadata.
-var showMetaFormat = strings.Join([]string{
-	metaSHA + "%H",
-	metaAuthor + "%an",
-	metaEmail + "%ae",
-	metaDate + "%aI",
-	metaSubject + "%s",
-	metaBodyStart,
-	"%b",
-	metaBodyEnd,
-	metaRefs + "%D",
-	metaParents + "%P",
-}, "%n") + "%n"
-
-// logMetaFormat is the git format string for log with commit boundary markers.
-var logMetaFormat = strings.Join([]string{
-	metaCommitStart,
-	metaSHA + "%H",
-	metaAuthor + "%an",
-	metaEmail + "%ae",
-	metaDate + "%aI",
-	metaSubject + "%s",
-	metaBodyStart,
-	"%b",
-	metaBodyEnd,
-	metaRefs + "%D",
-	metaParents + "%P",
-}, "%n") + "%n"
-
 // Show returns the diff output for a given commit reference.
 // Args are passed through to git show (e.g., ref, paths).
 func (g *RealGit) Show(args ...string) (string, error) {
@@ -187,7 +144,7 @@ func (g *RealGit) MergeConflictFiles(sha string, pathspec ...string) ([]string, 
 // The first return value is the parsed commit metadata.
 // The second return value is the diff output (starting from "diff --git").
 func (g *RealGit) ShowWithMeta(args ...string) (*CommitMeta, string, error) {
-	gitArgs := append([]string{"show", "--format=" + showMetaFormat}, prependContextFlag(args)...)
+	gitArgs := append([]string{"show", "-z", "--format=" + metaFormat}, prependContextFlag(args)...)
 	cmd := g.command(gitArgs...)
 
 	out, err := cmd.Output()
@@ -212,8 +169,9 @@ func (g *RealGit) LogWithMeta(n int, args ...string) ([]CommitWithDiff, error) {
 	gitArgs := []string{
 		"log",
 		"-p", // include patches
+		"-z",
 		fmt.Sprintf("-n%d", n),
-		"--format=" + logMetaFormat,
+		"--format=" + metaFormat,
 	}
 	gitArgs = append(gitArgs, args...)
 	cmd := g.command(gitArgs...)
@@ -244,8 +202,9 @@ func (g *RealGit) LogMetaOnlyRange(skip, limit int, args ...string) ([]CommitWit
 	gitArgs := []string{
 		"log",
 		"--numstat", // gives "added<tab>removed<tab>path" per file
+		"-z",
 		fmt.Sprintf("-n%d", limit),
-		"--format=" + logMetaFormat,
+		"--format=" + metaFormat,
 	}
 	if skip > 0 {
 		gitArgs = append(gitArgs, fmt.Sprintf("--skip=%d", skip))
@@ -267,6 +226,36 @@ func (g *RealGit) LogMetaOnlyRange(skip, limit int, args ...string) ([]CommitWit
 	return parseLogMetaOnly(string(out)), nil
 }
 
+// LogStatsForCommits returns metadata and per-file stats for exactly the
+// commits named by shas, in that order, limited to pathspec (with its leading
+// "--"). Unlike LogMetaOnlyRange it does not walk history, so a ref that
+// moved since the SHAs were read can't change which commits are counted. The
+// SHAs go to git on stdin, so any number fits.
+func (g *RealGit) LogStatsForCommits(shas []string, pathspec ...string) ([]CommitWithStats, error) {
+	if len(shas) == 0 {
+		return nil, nil
+	}
+	gitArgs := []string{"log", "--no-walk=unsorted", "--stdin", "--numstat", "-z", "--format=" + metaFormat}
+	if len(pathspec) == 0 {
+		pathspec = []string{"--"}
+	}
+	gitArgs = append(gitArgs, pathspec...)
+	cmd := g.command(gitArgs...)
+	cmd.Stdin = strings.NewReader(strings.Join(shas, "\n") + "\n")
+
+	out, err := cmd.Output()
+	if err != nil {
+		if exitErr, ok := err.(*exec.ExitError); ok {
+			return nil, &GitError{
+				Command: "git log --no-walk",
+				Stderr:  strings.TrimSpace(string(exitErr.Stderr)),
+			}
+		}
+		return nil, err
+	}
+	return parseLogMetaOnly(string(out)), nil
+}
+
 // LogPathsOnly returns commit metadata with file paths only (no stats or patches).
 // This is the fastest option for large histories since git only needs to list files.
 // Use LogMetaOnly or fetch stats separately when per-file stats are needed.
@@ -274,8 +263,9 @@ func (g *RealGit) LogPathsOnly(n int, args ...string) ([]CommitWithPaths, error)
 	gitArgs := []string{
 		"log",
 		"--name-only", // gives just file paths, no stats
+		"-z",
 		fmt.Sprintf("-n%d", n),
-		"--format=" + logMetaFormat,
+		"--format=" + metaFormat,
 	}
 	gitArgs = append(gitArgs, args...)
 	cmd := g.command(gitArgs...)
@@ -300,8 +290,9 @@ func (g *RealGit) LogPathsOnlyRange(skip, limit int, args ...string) ([]CommitWi
 	gitArgs := []string{
 		"log",
 		"--name-only",
+		"-z",
 		fmt.Sprintf("-n%d", limit),
-		"--format=" + logMetaFormat,
+		"--format=" + metaFormat,
 	}
 	if skip > 0 {
 		gitArgs = append(gitArgs, fmt.Sprintf("--skip=%d", skip))
@@ -352,187 +343,132 @@ func (g *RealGit) CommitCount(args ...string) (int, error) {
 	return count, nil
 }
 
-// parseLogPathsOnly parses git log --name-only output into commits with paths.
+// The log and show formats write each commit as a NUL-delimited record:
+// two NULs and recordMarker, then the metadata fields, each ending in a NUL.
+// The commands run with -z, so the file list that follows is NUL-delimited
+// too (a patch contains no NUL). Neither a commit message nor a filename can
+// hold a NUL, so no text in them can be read as a field or a record start:
+// a filename is never empty, so the empty field that precedes recordMarker
+// can't come from a file list, and the metadata fields are read by position.
+const recordMarker = "DIFFYDUCK_COMMIT"
+
+// recordFieldCount is the number of metadata fields after recordMarker.
+const recordFieldCount = 8
+
+// metaFormat is the git format string for one commit record. Its fields, in
+// order, are read by parseRecords.
+var metaFormat = "%x00%x00" + recordMarker + "%x00" + strings.Join([]string{
+	"%H", "%an", "%ae", "%aI", "%s", "%b", "%D", "%P",
+}, "%x00") + "%x00"
+
+// logRecord is one commit's metadata and the NUL-delimited fields git wrote
+// after it (file paths, numstat rows or a patch), with empty fields dropped
+// and the newline git writes before the first one removed.
+type logRecord struct {
+	meta   *CommitMeta
+	fields []string
+}
+
+// parseRecords splits output written with metaFormat and -z into commit
+// records. Text before the first record (the header git show prints for an
+// annotated tag) is skipped.
+func parseRecords(output string) []logRecord {
+	tokens := strings.Split(output, "\x00")
+	isStart := func(i int) bool {
+		return i >= 1 && i < len(tokens) && tokens[i] == recordMarker && tokens[i-1] == ""
+	}
+	var records []logRecord
+	i := 1
+	for i < len(tokens) && !isStart(i) {
+		i++
+	}
+	for i < len(tokens) {
+		if i+recordFieldCount >= len(tokens) {
+			break // a truncated record
+		}
+		f := tokens[i+1 : i+1+recordFieldCount]
+		rec := logRecord{meta: &CommitMeta{
+			SHA:     f[0],
+			Author:  f[1],
+			Email:   f[2],
+			Date:    f[3],
+			Subject: f[4],
+			Body:    strings.TrimSpace(f[5]),
+			Refs:    f[6],
+			Parents: f[7],
+		}}
+		j := i + 1 + recordFieldCount
+		for ; j < len(tokens) && !isStart(j); j++ {
+			if tokens[j] == "" {
+				continue
+			}
+			field := tokens[j]
+			if len(rec.fields) == 0 {
+				field = strings.TrimPrefix(field, "\n")
+			}
+			rec.fields = append(rec.fields, field)
+		}
+		if rec.meta.SHA != "" {
+			records = append(records, rec)
+		}
+		i = j
+	}
+	return records
+}
+
+// parseLogPathsOnly parses git log --name-only -z output into commits with
+// paths.
 func parseLogPathsOnly(output string) []CommitWithPaths {
 	var results []CommitWithPaths
-
-	// Split by commit start marker
-	parts := strings.Split(output, metaCommitStart+"\n")
-
-	for _, part := range parts {
-		if strings.TrimSpace(part) == "" {
-			continue
+	for _, rec := range parseRecords(output) {
+		var files []FilePath
+		for _, p := range rec.fields {
+			files = append(files, FilePath{Path: p})
 		}
-
-		meta, files := parsePathsOnlyOutput(part)
-		if meta.SHA != "" {
-			results = append(results, CommitWithPaths{
-				Meta:  meta,
-				Files: files,
-			})
-		}
+		results = append(results, CommitWithPaths{Meta: rec.meta, Files: files})
 	}
-
 	return results
 }
 
-// parsePathsOnlyOutput parses a single commit's metadata and name-only output.
-func parsePathsOnlyOutput(output string) (*CommitMeta, []FilePath) {
-	p := newMetaParser()
-	var files []FilePath
-	for _, line := range strings.Split(output, "\n") {
-		if p.line(line) {
-			continue
-		}
-		// Non-empty lines after body are file paths
-		if line != "" {
-			files = append(files, FilePath{Path: line})
-		}
-	}
-	return p.finish(), files
-}
-
-// metaParser reads the metadata block written by showMetaFormat and
-// logMetaFormat. The header fields (SHA to subject) are read only before the
-// body starts, inside the body only the body end marker is recognised, and
-// after the body only refs and parents are read. So a commit message line that
-// looks like a marker (DIFFYDUCK_SHA:<other sha>, say) stays body text and
-// cannot replace a field.
-type metaParser struct {
-	meta  *CommitMeta
-	body  []string
-	state int // metaStateHeader, metaStateBody or metaStateTrailer
-}
-
-const (
-	metaStateHeader = iota
-	metaStateBody
-	metaStateTrailer
-)
-
-func newMetaParser() *metaParser { return &metaParser{meta: &CommitMeta{}} }
-
-// inBody reports whether the parser is inside the commit message body.
-func (p *metaParser) inBody() bool { return p.state == metaStateBody }
-
-// line consumes one line, returning false when it is not metadata (a file
-// path or numstat line after the trailer, for the callers that list files).
-func (p *metaParser) line(line string) bool {
-	switch p.state {
-	case metaStateBody:
-		if line == metaBodyEnd {
-			p.state = metaStateTrailer
-		} else {
-			p.body = append(p.body, line)
-		}
-		return true
-	case metaStateHeader:
-		switch {
-		case strings.HasPrefix(line, metaSHA):
-			p.meta.SHA = strings.TrimPrefix(line, metaSHA)
-			return true
-		case strings.HasPrefix(line, metaAuthor):
-			p.meta.Author = strings.TrimPrefix(line, metaAuthor)
-			return true
-		case strings.HasPrefix(line, metaEmail):
-			p.meta.Email = strings.TrimPrefix(line, metaEmail)
-			return true
-		case strings.HasPrefix(line, metaDate):
-			p.meta.Date = strings.TrimPrefix(line, metaDate)
-			return true
-		case strings.HasPrefix(line, metaSubject):
-			p.meta.Subject = strings.TrimPrefix(line, metaSubject)
-			return true
-		case line == metaBodyStart:
-			p.state = metaStateBody
-			return true
-		}
-	}
-	// Header or trailer: refs and parents follow the body.
-	switch {
-	case strings.HasPrefix(line, metaRefs):
-		p.meta.Refs = strings.TrimPrefix(line, metaRefs)
-		return true
-	case strings.HasPrefix(line, metaParents):
-		p.meta.Parents = strings.TrimPrefix(line, metaParents)
-		return true
-	}
-	return false
-}
-
-// finish sets the body and returns the metadata.
-func (p *metaParser) finish() *CommitMeta {
-	p.meta.Body = strings.TrimSpace(strings.Join(p.body, "\n"))
-	return p.meta
-}
-
-// parseLogMetaOnly parses git log --numstat output into commits with stats.
+// parseLogMetaOnly parses git log --numstat -z output into commits with
+// stats.
 func parseLogMetaOnly(output string) []CommitWithStats {
 	var results []CommitWithStats
-
-	// Split by commit start marker
-	parts := strings.Split(output, metaCommitStart+"\n")
-
-	for _, part := range parts {
-		if strings.TrimSpace(part) == "" {
-			continue
-		}
-
-		meta, files := parseMetaOnlyOutput(part)
-		if meta.SHA != "" {
-			results = append(results, CommitWithStats{
-				Meta:  meta,
-				Files: files,
-			})
-		}
+	for _, rec := range parseRecords(output) {
+		results = append(results, CommitWithStats{Meta: rec.meta, Files: parseNumstatFields(rec.fields)})
 	}
-
 	return results
 }
 
-// parseMetaOnlyOutput parses a single commit's metadata and numstat output.
-func parseMetaOnlyOutput(output string) (*CommitMeta, []FileStats) {
-	p := newMetaParser()
+// parseNumstatFields parses the -z numstat fields of one commit. A row is
+// "added<tab>removed<tab>path"; a rename or copy is "added<tab>removed<tab>"
+// followed by the old and new paths as two more fields, and is reported
+// under the new path (the one --name-only lists). Binary files report -1.
+func parseNumstatFields(fields []string) []FileStats {
 	var files []FileStats
-	for _, line := range strings.Split(output, "\n") {
-		if p.line(line) {
+	for i := 0; i < len(fields); i++ {
+		parts := strings.SplitN(fields[i], "\t", 3)
+		if len(parts) != 3 {
 			continue
 		}
-		// Try to parse as numstat line: "added<tab>removed<tab>path"
-		if fs := parseNumstatLine(line); fs != nil {
-			files = append(files, *fs)
+		path := parts[2]
+		if path == "" {
+			if i+2 >= len(fields) {
+				break
+			}
+			path = fields[i+2]
+			i += 2
 		}
+		added, removed := -1, -1 // -1 indicates binary
+		if parts[0] != "-" {
+			fmt.Sscanf(parts[0], "%d", &added)
+		}
+		if parts[1] != "-" {
+			fmt.Sscanf(parts[1], "%d", &removed)
+		}
+		files = append(files, FileStats{Path: path, Added: added, Removed: removed})
 	}
-	return p.finish(), files
-}
-
-// parseNumstatLine parses a single numstat line like "10\t5\tpath/to/file".
-// Returns nil if the line is not a valid numstat line.
-func parseNumstatLine(line string) *FileStats {
-	if line == "" {
-		return nil
-	}
-
-	parts := strings.Split(line, "\t")
-	if len(parts) != 3 {
-		return nil
-	}
-
-	added := -1 // -1 indicates binary
-	removed := -1
-
-	if parts[0] != "-" {
-		fmt.Sscanf(parts[0], "%d", &added)
-	}
-	if parts[1] != "-" {
-		fmt.Sscanf(parts[1], "%d", &removed)
-	}
-
-	return &FileStats{
-		Path:    parts[2],
-		Added:   added,
-		Removed: removed,
-	}
+	return files
 }
 
 // CommitWithDiff holds a commit's metadata and its diff output.
@@ -566,52 +502,38 @@ type CommitWithPaths struct {
 	Files []FilePath
 }
 
-// parseLogOutput splits git log output into multiple commits.
+// parseLogOutput parses git log -p -z output into commits with their diffs.
 func parseLogOutput(output string) []CommitWithDiff {
 	var results []CommitWithDiff
-
-	// Split by commit start marker
-	parts := strings.Split(output, metaCommitStart+"\n")
-
-	for _, part := range parts {
-		if strings.TrimSpace(part) == "" {
-			continue
-		}
-
-		meta, diff := parseShowOutput(part)
-		if meta.SHA != "" {
-			results = append(results, CommitWithDiff{
-				Meta: meta,
-				Diff: diff,
-			})
-		}
+	for _, rec := range parseRecords(output) {
+		results = append(results, CommitWithDiff{Meta: rec.meta, Diff: recordDiff(rec)})
 	}
-
 	return results
 }
 
-// parseShowOutput splits git show output into metadata and diff portions.
-// The diff starts at the first "diff --git" line outside the commit message.
+// parseShowOutput parses git show -z output into the first commit's
+// metadata and diff. With no commit record (a blob, say) the metadata is
+// empty.
 func parseShowOutput(output string) (*CommitMeta, string) {
-	p := newMetaParser()
-	lines := strings.Split(output, "\n")
-	diffStartIdx := -1
-	for i, line := range lines {
-		if !p.inBody() && strings.HasPrefix(line, "diff --git") {
-			diffStartIdx = i
-			break
-		}
-		p.line(line)
+	records := parseRecords(output)
+	if len(records) == 0 {
+		return &CommitMeta{}, ""
 	}
-	meta := p.finish()
+	return records[0].meta, recordDiff(records[0])
+}
 
-	// Extract diff portion
-	var diff string
-	if diffStartIdx >= 0 {
-		diff = strings.Join(lines[diffStartIdx:], "\n")
+// recordDiff returns a record's patch from its first "diff --git" line, or
+// "" when it has none (a combined merge diff, say). The patch follows the
+// metadata, so a patch quoted in the commit message is never taken for it.
+func recordDiff(rec logRecord) string {
+	patch := strings.Join(rec.fields, "\x00")
+	if strings.HasPrefix(patch, "diff --git") {
+		return patch
 	}
-
-	return meta, diff
+	if i := strings.Index(patch, "\ndiff --git"); i >= 0 {
+		return patch[i+1:]
+	}
+	return ""
 }
 
 // Diff returns the diff output.

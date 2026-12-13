@@ -16,7 +16,7 @@ type MockGit struct {
 	DiffOutput string
 	DiffError  error
 	LogOutput  []CommitWithDiff  // output for LogWithMeta
-	LogStats   []CommitWithStats // output for LogMetaOnly
+	LogStats   []CommitWithStats // output for LogMetaOnly, and by SHA for LogStatsForCommits
 	LogPaths   []CommitWithPaths // output for LogPathsOnly
 	LogError   error
 	// FileContents maps "ref:path" to file content for GetFileContent.
@@ -38,6 +38,7 @@ type MockGit struct {
 	MergeConflictFilesVal []string          // return value for MergeConflictFiles
 	MergeConflictFilesErr error             // error for MergeConflictFiles
 	MergeConflictCalls    [][]string        // pathspec passed to each MergeConflictFiles call
+	LogStatsCalls         []LogStatsCall    // calls to LogStatsForCommits, in order
 
 	// Snapshot ref mock data
 	SnapshotRefUpdates    []SnapshotRefUpdate // calls to UpdateSnapshotRef, in order
@@ -98,6 +99,36 @@ func (m *MockGit) LogMetaOnlyRange(skip, limit int, args ...string) ([]CommitWit
 		end = len(m.LogStats)
 	}
 	return m.LogStats[skip:end], nil
+}
+
+// LogStatsCall records one MockGit.LogStatsForCommits call.
+type LogStatsCall struct {
+	SHAs     []string
+	Pathspec []string
+}
+
+// LogStatsForCommits returns the LogStats entries whose SHA is requested,
+// in the requested order, and records the call.
+func (m *MockGit) LogStatsForCommits(shas []string, pathspec ...string) ([]CommitWithStats, error) {
+	m.LogStatsCalls = append(m.LogStatsCalls, LogStatsCall{
+		SHAs: append([]string(nil), shas...), Pathspec: append([]string(nil), pathspec...),
+	})
+	if m.LogError != nil {
+		return nil, m.LogError
+	}
+	bySHA := make(map[string]CommitWithStats, len(m.LogStats))
+	for _, c := range m.LogStats {
+		if c.Meta != nil {
+			bySHA[c.Meta.SHA] = c
+		}
+	}
+	var out []CommitWithStats
+	for _, sha := range shas {
+		if c, ok := bySHA[sha]; ok {
+			out = append(out, c)
+		}
+	}
+	return out, nil
 }
 
 // LogPathsOnly returns the preconfigured log paths output.
