@@ -140,6 +140,9 @@ type SnapshotCreatedMsg struct {
 	// for another key (R moved to a new branch or base) is dropped.
 	Branch  string
 	BaseSHA string
+	// ChainGen is Model.snapshotChainGen when the snapshot was taken: a
+	// result for a chain R has since replaced is dropped.
+	ChainGen uint64
 }
 
 // SnapshotDiffReadyMsg is sent when a snapshot diff has been computed.
@@ -151,6 +154,7 @@ type SnapshotDiffReadyMsg struct {
 	Branch      string               // the chain's branch, as SnapshotCreatedMsg
 	BaseSHA     string               // the chain's base, as SnapshotCreatedMsg
 	Gen         uint64               // view generation when S was pressed
+	ChainGen    uint64               // snapshot chain generation, as SnapshotCreatedMsg
 }
 
 // SnapshotCreatedSilentMsg is sent when a snapshot was taken silently (not in snapshot view).

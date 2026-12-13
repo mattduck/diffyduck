@@ -224,7 +224,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case SnapshotCreatedMsg:
-		if msg.Branch != m.branch || msg.BaseSHA != m.baseSHA {
+		if msg.ChainGen != m.snapshotChainGen || msg.Branch != m.branch || msg.BaseSHA != m.baseSHA {
 			return m, nil // taken for the chain R has since replaced
 		}
 		if msg.Err != nil {
@@ -263,7 +263,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case SnapshotDiffReadyMsg:
-		if msg.Branch != m.branch || msg.BaseSHA != m.baseSHA {
+		if msg.ChainGen != m.snapshotChainGen || msg.Branch != m.branch || msg.BaseSHA != m.baseSHA {
 			return m, nil // taken for the chain R has since replaced
 		}
 		// S from the normal view switched to a snapshot view that is built
@@ -307,8 +307,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, m.buildSnapshotHistoryCmd()
 		}
 
-		// Check for "no changes" case (a persist warning takes the status bar)
-		if len(msg.CommitSet.Files) == 0 {
+		// Check for "no changes" case (a persist warning takes the status
+		// bar). An entry whose files were all left out by the cap still
+		// goes in, so the truncation notice counts them.
+		if len(msg.CommitSet.Files) == 0 && msg.CommitSet.TruncatedFileCount == 0 {
 			if persistFailed {
 				return m, nil
 			}
@@ -370,11 +372,23 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.deferredHistory = &msg
 			return m, nil
 		}
+		if msg.ChainLen >= m.snapshotBuild.chainLen {
+			m.snapshotBuild.pending = false // the newest build asked for
+		}
 		if msg.Err != nil {
 			now := time.Now()
 			m.statusMessage = "Failed to load snapshot history"
 			m.statusMessageTime = now
 			return m, tea.Batch(m.clearStatusAfter(now), m.leaveSnapshotView())
+		}
+		if len(msg.Commits) == 0 && msg.ChainLen < len(m.snapshots) {
+			// Built before a snapshot that may hold changes: no entries
+			// says nothing about the chain now, so wait for a build that
+			// includes it rather than leave the view.
+			if m.snapshotBuildPending() && m.snapshotBuild.chainLen >= len(m.snapshots) {
+				return m, nil
+			}
+			return m, m.buildSnapshotHistoryCmd()
 		}
 		if len(msg.Commits) == 0 {
 			if msg.Warning != nil {
@@ -534,10 +548,28 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
+// statusHiddenByPrompt reports whether an open prompt is showing in place of
+// the status message (renderStatusBar).
+func (m Model) statusHiddenByPrompt() bool {
+	if m.searchMode {
+		return true
+	}
+	return m.w().commentMode && m.statusMessage != m.statusError
+}
+
 func (m Model) handleKeyMsg(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
-	// Clear stale status message on any keypress (after minimum display time)
-	if m.statusMessage != "" && time.Since(m.statusMessageTime) >= statusMessageMinDuration {
-		m.statusMessage = ""
+	// Clear stale status message on any keypress (after minimum display
+	// time). A prompt that hides the status bar (search, or the comment
+	// editor for a message that isn't an error, which its help line shows)
+	// keeps the message unseen: its display time starts again, so it shows
+	// once the prompt closes.
+	if m.statusMessage != "" {
+		switch {
+		case m.statusHiddenByPrompt():
+			m.statusMessageTime = time.Now()
+		case time.Since(m.statusMessageTime) >= statusMessageMinDuration:
+			m.statusMessage = ""
+		}
 	}
 
 	// Handle comment input mode first (highest priority)
@@ -980,9 +1012,13 @@ type cursorRowIdentity struct {
 	// For content rows, the line numbers to match
 	oldNum int
 	newNum int
-	// For separator rows (top, middle, bottom), which separator of that kind
-	// within the file (0-indexed), so the cursor keeps its separator rather
-	// than landing on the file's first one
+	// For separator rows (top, middle, bottom): the first old and new line
+	// numbers of the hunk that follows (0 when there is none, as for a
+	// trailing separator), so the cursor keeps its separator when a hunk
+	// appears above it; and which separator of that kind within the file
+	// (0-indexed), the fallback when the hunk's lines changed too
+	separatorOld   int
+	separatorNew   int
 	separatorIndex int
 }
 
@@ -1044,14 +1080,17 @@ func (m Model) getCursorRowIdentity() cursorRowIdentity {
 		}
 	}
 
-	// For separator rows, count the file's separators of this kind above it
+	// For separator rows, the hunk below it, and the file's separators of
+	// this kind above it
 	separatorIndex := 0
+	var separatorOld, separatorNew int
 	if isSeparatorRowKind(row.kind) {
 		for i := cursorPos - 1; i >= 0 && rows[i].fileIndex == row.fileIndex; i-- {
 			if rows[i].kind == row.kind {
 				separatorIndex++
 			}
 		}
+		separatorOld, separatorNew = hunkStartBelow(rows, cursorPos)
 	}
 
 	// For commit info body rows, count which row this is within the info section
@@ -1075,6 +1114,8 @@ func (m Model) getCursorRowIdentity() cursorRowIdentity {
 		commitInfoBodyIndex: commitInfoBodyIndex,
 		structuralDiffIndex: structuralDiffIndex,
 		separatorIndex:      separatorIndex,
+		separatorOld:        separatorOld,
+		separatorNew:        separatorNew,
 		commentLineNum:      row.commentLineNum,
 		commentID:           row.commentID,
 		commentRowIndex:     row.commentRowIndex,
@@ -1110,6 +1151,13 @@ func (m Model) findRowOrNearestAbove(identity cursorRowIdentity) int {
 	// Track structural diff rows seen per file for matching specific rows
 	structuralDiffSeen := 0
 	lastFileIndexForStructDiff := -2 // Start with invalid value
+
+	// A separator is found by the hunk that follows it, then by ordinal.
+	if isSeparatorRowKind(identity.kind) {
+		if i, ok := findSeparatorRow(rows, identity); ok {
+			return i
+		}
+	}
 
 	// Separators of the identity's kind seen in its file
 	separatorsSeen := 0
@@ -1214,6 +1262,73 @@ func (m Model) findRowOrNearestAbove(identity cursorRowIdentity) int {
 // isSeparatorRowKind reports whether kind is one of a hunk separator's rows.
 func isSeparatorRowKind(kind RowKind) bool {
 	return kind == RowKindSeparatorTop || kind == RowKindSeparator || kind == RowKindSeparatorBottom
+}
+
+// hunkStartBelow returns the first old and new line numbers of the hunk
+// that follows the separator row at pos (0 for a side with none, or both
+// when no hunk follows in the file).
+func hunkStartBelow(rows []displayRow, pos int) (oldNum, newNum int) {
+	file := rows[pos].fileIndex
+	i := pos + 1
+	for i < len(rows) && rows[i].fileIndex == file && isSeparatorRowKind(rows[i].kind) {
+		i++
+	}
+	for ; i < len(rows) && rows[i].fileIndex == file && !isSeparatorRowKind(rows[i].kind); i++ {
+		if rows[i].kind != RowKindContent {
+			continue
+		}
+		if oldNum == 0 {
+			oldNum = rows[i].pair.Old.Num
+		}
+		if newNum == 0 {
+			newNum = rows[i].pair.New.Num
+		}
+		if oldNum > 0 && newNum > 0 {
+			break
+		}
+	}
+	return oldNum, newNum
+}
+
+// findSeparatorRow finds the separator of identity's kind and file that
+// precedes the same hunk: by both its first old and new line numbers, else
+// by either one (an edit above shifts the new side only, an edit to the
+// base the old side only). A separator with no hunk below (trailing)
+// matches only another such one. Reports false when none does, so the
+// caller falls back to the separator's ordinal.
+func findSeparatorRow(rows []displayRow, identity cursorRowIdentity) (int, bool) {
+	type candidate struct{ pos, oldNum, newNum int }
+	var cands []candidate
+	for i, row := range rows {
+		if row.kind == identity.kind && row.fileIndex == identity.fileIndex {
+			o, n := hunkStartBelow(rows, i)
+			cands = append(cands, candidate{i, o, n})
+		}
+	}
+	trailing := identity.separatorOld == 0 && identity.separatorNew == 0
+	for _, c := range cands {
+		if c.oldNum == identity.separatorOld && c.newNum == identity.separatorNew {
+			return c.pos, true
+		}
+	}
+	if trailing {
+		return 0, false
+	}
+	if identity.separatorOld > 0 {
+		for _, c := range cands {
+			if c.oldNum == identity.separatorOld {
+				return c.pos, true
+			}
+		}
+	}
+	if identity.separatorNew > 0 {
+		for _, c := range cands {
+			if c.newNum == identity.separatorNew {
+				return c.pos, true
+			}
+		}
+	}
+	return 0, false
 }
 
 // For blank rows, blanksSeen tracks how many blanks we've seen for this file.
@@ -3037,6 +3152,7 @@ func (m *Model) handleSnapshot() tea.Cmd {
 	baseSHA := m.baseSHA
 	branch := m.branch
 	gen := m.reloadGen
+	chainGen := m.snapshotChainGen
 	allMode := m.allMode
 	pathspec := append([]string(nil), m.snapshotPathspec...)
 	prevSnapshot := m.snapshots[len(m.snapshots)-1]
@@ -3050,7 +3166,7 @@ func (m *Model) handleSnapshot() tea.Cmd {
 	message := fmt.Sprintf("dfd: %s @ %s", baseShort, dateStr)
 
 	return func() tea.Msg {
-		ready := SnapshotDiffReadyMsg{PrevRef: prevSnapshot, Branch: branch, BaseSHA: baseSHA, Gen: gen}
+		ready := SnapshotDiffReadyMsg{PrevRef: prevSnapshot, Branch: branch, BaseSHA: baseSHA, Gen: gen, ChainGen: chainGen}
 		newSnapshot, err := gitClient.CreateSnapshot(prevSnapshot, message)
 		if err != nil {
 			ready.Err = err
@@ -3065,12 +3181,12 @@ func (m *Model) handleSnapshot() tea.Cmd {
 			ready.Err = err
 			return ready
 		}
-		files, truncated, err := snapshotDiffFiles(gitClient, prevSnapshot, newSnapshot, pathspec, untracked)
+		files, truncated, err := snapshotDiffFiles(gitClient, prevSnapshot, newSnapshot, pathspec, untracked, allMode)
 		if err != nil {
 			ready.Err = err
 			return ready
 		}
-		if len(files) == 0 {
+		if len(files) == 0 && truncated == 0 {
 			ready.CommitSet = sidebyside.CommitSet{
 				Info: sidebyside.CommitInfo{Subject: "No changes since last snapshot"},
 			}

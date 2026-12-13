@@ -359,8 +359,8 @@ func TestHardReset_RederivesCommentBranch(t *testing.T) {
 	assert.Equal(t, "pinned", m.currentBranch)
 }
 
-// The S path never asks for the untracked listing in --all; outside it, an
-// untracked file is left out of S's diff (as from the timeline).
+// Outside --all an untracked file is left out of S's diff (as from the
+// timeline); in --all it stays.
 func TestSnapshotDiffFiles_LeavesOutUntracked(t *testing.T) {
 	two := genTestDiff + strings.ReplaceAll(genTestDiff, "f.go", "u.go")
 	g := &untrackedGit{historyGit: historyGit{MockGit: &git.MockGit{}, diffs: map[string]string{"s1..s2": two}},
@@ -369,7 +369,7 @@ func TestSnapshotDiffFiles_LeavesOutUntracked(t *testing.T) {
 
 	untracked, err := untrackedSet(g, false)
 	require.NoError(t, err)
-	files, _, err := snapshotDiffFiles(g, "s1", "s2", nil, untracked)
+	files, _, err := snapshotDiffFiles(g, "s1", "s2", nil, untracked, false)
 	require.NoError(t, err)
 	require.Len(t, files, 1)
 	assert.Equal(t, "b/f.go", files[0].NewPath)
@@ -377,7 +377,7 @@ func TestSnapshotDiffFiles_LeavesOutUntracked(t *testing.T) {
 
 	untracked, err = untrackedSet(g, true)
 	require.NoError(t, err)
-	files, _, err = snapshotDiffFiles(g, "s1", "s2", nil, untracked)
+	files, _, err = snapshotDiffFiles(g, "s1", "s2", nil, untracked, true)
 	require.NoError(t, err)
 	assert.Len(t, files, 2)
 }

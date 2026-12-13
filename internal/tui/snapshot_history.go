@@ -20,7 +20,9 @@ import (
 // tree to tree, since a snapshot holds untracked files that `git diff
 // <snapshot>` would show as deleted. Every diff is limited to pathspec (the
 // CLI's paths, with its leading "--"), and outside allMode files untracked
-// now are left out of every diff. An entry with no files is left out.
+// now are left out of every diff. An entry with no files is left out, unless
+// files were left out of it by diff.MaxFiles: it stays, so the timeline's
+// truncation notice counts them.
 //
 // The returned error is non-nil when the working-tree entry or a historical
 // entry couldn't be built: the other entries are still returned, and the
@@ -42,8 +44,8 @@ func BuildSnapshotHistory(g git.Git, infos []git.SnapshotInfo, baseSHA string, p
 	if err == nil {
 		var files []sidebyside.FilePair
 		var truncated int
-		files, truncated, err = snapshotDiffFiles(g, lastSnapshot, tempSnapshot, pathspec, untracked)
-		if err == nil && len(files) > 0 {
+		files, truncated, err = snapshotDiffFiles(g, lastSnapshot, tempSnapshot, pathspec, untracked, allMode)
+		if err == nil && (len(files) > 0 || truncated > 0) {
 			commits = append(commits, snapshotCommit(sidebyside.CommitInfo{Subject: workingTreeSubject},
 				files, truncated, sidebyside.CommitFileHeaders, lastSnapshot, tempSnapshot))
 		}
@@ -63,7 +65,7 @@ func BuildSnapshotHistory(g git.Git, infos []git.SnapshotInfo, baseSHA string, p
 			oldRef = infos[i-1].SHA
 		}
 		info := infos[i]
-		files, truncated, err := snapshotDiffFiles(g, oldRef, info.SHA, pathspec, untracked)
+		files, truncated, err := snapshotDiffFiles(g, oldRef, info.SHA, pathspec, untracked, allMode)
 		if err != nil {
 			failed++
 			if firstFailure == nil {
@@ -71,7 +73,7 @@ func BuildSnapshotHistory(g git.Git, infos []git.SnapshotInfo, baseSHA string, p
 			}
 			continue
 		}
-		if len(files) == 0 {
+		if len(files) == 0 && truncated == 0 {
 			continue
 		}
 		short := info.SHA
@@ -123,16 +125,18 @@ func snapshotCommit(info sidebyside.CommitInfo, files []sidebyside.FilePair, tru
 	return c
 }
 
-// untrackedSet returns the repo-relative paths git doesn't track now, or nil
-// in allMode (snapshots hold every file, via git add -A, and outside --all
-// the untracked ones are left out of the snapshot diffs). A failed listing
-// is an error: going on without it would show untracked files outside --all.
+// untrackedSet returns the repo-relative paths git doesn't track now. Outside
+// allMode they are left out of the snapshot diffs, and a failed listing is an
+// error: going on without it would show untracked files. In allMode
+// (snapshots hold every file, via git add -A) the set only decides which
+// files a diff over diff.MaxFiles keeps, tracked first, so a failed listing
+// leaves it nil and the diff keeps git's first files.
 func untrackedSet(g git.Git, allMode bool) (map[string]bool, error) {
-	if allMode {
-		return nil, nil
-	}
 	files, err := g.ListUntrackedFiles()
 	if err != nil {
+		if allMode {
+			return nil, nil
+		}
 		return nil, fmt.Errorf("listing untracked files: %w", err)
 	}
 	if len(files) == 0 {
@@ -148,64 +152,128 @@ func untrackedSet(g git.Git, allMode bool) (map[string]bool, error) {
 // snapshotDiffFiles diffs two snapshot trees, limited to pathspec, and
 // returns the file pairs and the number of files left out by diff.MaxFiles.
 //
-// Files in untracked are left out of the diff git produces, not filtered
-// after parsing: a list of names (-z, so real names under core.quotePath, and
+// untracked holds the paths git doesn't track now (untrackedSet). Outside
+// allMode they are left out of the diff git produces, not filtered after
+// parsing: a list of names (-z, so real names under core.quotePath, and
 // without rename detection, so a tracked file renamed to an untracked path
 // still shows as deleted) picks the paths to keep, and the diff is limited
-// to them. Filtering after parsing would let untracked files fill the
-// diff.MaxFiles cap and push tracked edits out. When more than diff.MaxFiles
-// paths remain, or their names would make a long command line
-// (maxKeptPathspecBytes), the diff is taken whole and filtered after parsing.
-func snapshotDiffFiles(g git.Git, oldRef, newRef string, pathspec []string, untracked map[string]bool) ([]sidebyside.FilePair, int, error) {
-	args := pathspec
-	if len(untracked) > 0 {
-		nameArgs := append([]string{"--name-only", "-z", "--no-renames"}, pathspec...)
-		names, err := g.DiffSnapshots(oldRef, newRef, nameArgs...)
-		if err != nil {
-			return nil, 0, err
-		}
-		var kept []string
-		keptBytes := 0
-		dropped := false
-		for _, p := range strings.Split(names, "\x00") {
-			if p == "" {
-				continue
-			}
-			if untracked[p] {
-				dropped = true
-				continue
-			}
-			kept = append(kept, p)
-			keptBytes += len(p) + len(":(top,literal)") + 1
-		}
-		if dropped {
-			if len(kept) == 0 {
-				return nil, 0, nil
-			}
-			if len(kept) <= diff.MaxFiles && keptBytes <= maxKeptPathspecBytes {
-				// The names are repo-relative and taken as written, so the
-				// pathspec must be too, wherever dfd runs from.
-				args = []string{"--"}
-				for _, p := range kept {
-					args = append(args, ":(top,literal)"+p)
-				}
-			}
+// to them. In allMode they stay in, but a diff over diff.MaxFiles keeps the
+// tracked paths first and fills the rest of the cap with untracked ones, so
+// untracked files can't push every tracked edit out. Either way the paths
+// past the cap are counted as truncated. A long list of names is diffed in
+// several calls (maxKeptPathspecBytes each).
+func snapshotDiffFiles(g git.Git, oldRef, newRef string, pathspec []string, untracked map[string]bool, allMode bool) ([]sidebyside.FilePair, int, error) {
+	if len(untracked) == 0 || allMode {
+		// Nothing to leave out. Over the cap with untracked files around,
+		// the diff is taken again below, tracked files first.
+		files, truncated, err := diffSnapshotPaths(g, oldRef, newRef, [][]string{pathspec})
+		if err != nil || truncated == 0 || len(untracked) == 0 {
+			return files, truncated, err
 		}
 	}
 
-	out, err := g.DiffSnapshots(oldRef, newRef, args...)
+	nameArgs := append([]string{"--name-only", "-z", "--no-renames"}, pathspec...)
+	names, err := g.DiffSnapshots(oldRef, newRef, nameArgs...)
 	if err != nil {
 		return nil, 0, err
 	}
-	if out == "" {
+	var all []string
+	trackedCount, untrackedCount := 0, 0
+	for _, p := range strings.Split(names, "\x00") {
+		if p == "" {
+			continue
+		}
+		all = append(all, p)
+		if untracked[p] {
+			untrackedCount++
+		} else {
+			trackedCount++
+		}
+	}
+	if untrackedCount == 0 {
+		// No untracked files in this diff: git's own order and the
+		// parser's cap already keep tracked files.
+		files, truncated, err := diffSnapshotPaths(g, oldRef, newRef, [][]string{pathspec})
+		return FilterUntrackedFiles(files, untracked), truncated, err
+	}
+
+	// Keep tracked paths up to the cap, then (in allMode) untracked ones,
+	// in git's order.
+	keepTracked := min(trackedCount, diff.MaxFiles)
+	keepUntracked := 0
+	if allMode {
+		keepUntracked = min(untrackedCount, diff.MaxFiles-keepTracked)
+	}
+	candidates := trackedCount
+	if allMode {
+		candidates += untrackedCount
+	}
+	truncated := candidates - keepTracked - keepUntracked
+	var kept []string
+	for _, p := range all {
+		if untracked[p] {
+			if keepUntracked > 0 {
+				kept = append(kept, p)
+				keepUntracked--
+			}
+		} else if keepTracked > 0 {
+			kept = append(kept, p)
+			keepTracked--
+		}
+	}
+	if len(kept) == 0 {
+		return nil, truncated, nil
+	}
+
+	// The names are repo-relative and taken as written, so the pathspec
+	// must be too, wherever dfd runs from.
+	var batches [][]string
+	batch := []string{"--"}
+	batchBytes := 0
+	for _, p := range kept {
+		spec := ":(top,literal)" + p
+		if len(batch) > 1 && batchBytes+len(spec)+1 > maxKeptPathspecBytes {
+			batches = append(batches, batch)
+			batch, batchBytes = []string{"--"}, 0
+		}
+		batch = append(batch, spec)
+		batchBytes += len(spec) + 1
+	}
+	batches = append(batches, batch)
+
+	files, parsedTruncated, err := diffSnapshotPaths(g, oldRef, newRef, batches)
+	if err != nil {
+		return nil, 0, err
+	}
+	if !allMode {
+		files = FilterUntrackedFiles(files, untracked)
+	}
+	return files, truncated + parsedTruncated, nil
+}
+
+// diffSnapshotPaths diffs oldRef to newRef once per argument list in
+// batches, and parses the outputs together, as one diff.
+func diffSnapshotPaths(g git.Git, oldRef, newRef string, batches [][]string) ([]sidebyside.FilePair, int, error) {
+	var out strings.Builder
+	for _, args := range batches {
+		o, err := g.DiffSnapshots(oldRef, newRef, args...)
+		if err != nil {
+			return nil, 0, err
+		}
+		if o != "" && out.Len() > 0 && !strings.HasSuffix(out.String(), "\n") {
+			out.WriteString("\n")
+		}
+		out.WriteString(o)
+	}
+	if out.Len() == 0 {
 		return nil, 0, nil
 	}
-	d, err := diff.Parse(out)
+	d, err := diff.Parse(out.String())
 	if err != nil {
 		return nil, 0, err
 	}
 	files, truncated := sidebyside.TransformDiff(d)
-	return FilterUntrackedFiles(files, untracked), truncated, nil
+	return files, truncated, nil
 }
 
 // FilterUntrackedFiles removes files from the list whose paths match

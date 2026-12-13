@@ -414,19 +414,23 @@ type Model struct {
 	clipboard Clipboard // clipboard interface for copy/paste
 
 	// Comment data - shared across windows (the actual stored comments)
-	commentDisplayMode  CommentDisplayMode                 // which comments to display (unresolved/all/none)
-	collapsedComments   map[string]bool                    // individually collapsed comments, keyed by comment ID
-	comments            map[commentKey][]*ticketdb.Comment // comment threads per line (sorted by Created asc)
-	commentStore        *ticketdb.Store                    // git-backed persistent storage
-	commentIndex        *ticketdb.Index                    // full index loaded once at startup
-	loadedCommentIDs    map[string]bool                    // tracks fetched comment IDs to avoid re-reads
-	commentBranchFilter CommentBranchFilter                // branch-based comment filter mode
-	currentBranch       string                             // current branch name for comment filtering
-	pr                  *PRInfo                            // the pull request being viewed, if any (tags new comments)
-	allStoreComments    []*ticketdb.Comment                // all comments from store (nil until loaded; loaded after first paint)
-	storeCommentsLoad   storeCommentsLoad                  // the after-first-paint load of allStoreComments
-	cachedUnresolved    int                                // cached count of included unresolved comments
-	cachedResolved      int                                // cached count of included resolved comments
+	commentDisplayMode CommentDisplayMode                 // which comments to display (unresolved/all/none)
+	collapsedComments  map[string]bool                    // individually collapsed comments, keyed by comment ID
+	comments           map[commentKey][]*ticketdb.Comment // comment threads per line (sorted by Created asc)
+	commentStore       *ticketdb.Store                    // git-backed persistent storage
+	commentIndex       *ticketdb.Index                    // full index loaded once at startup
+	loadedCommentIDs   map[string]bool                    // tracks fetched comment IDs to avoid re-reads
+	// provisionalComments holds the IDs shown by a text-only match (the
+	// line's text, not its anchor). They aren't marked loaded, so a later
+	// exact match on another file moves the comment there.
+	provisionalComments map[string]bool
+	commentBranchFilter CommentBranchFilter // branch-based comment filter mode
+	currentBranch       string              // current branch name for comment filtering
+	pr                  *PRInfo             // the pull request being viewed, if any (tags new comments)
+	allStoreComments    []*ticketdb.Comment // all comments from store (nil until loaded; loaded after first paint)
+	storeCommentsLoad   storeCommentsLoad   // the after-first-paint load of allStoreComments
+	cachedUnresolved    int                 // cached count of included unresolved comments
+	cachedResolved      int                 // cached count of included resolved comments
 
 	// Conflict state
 	hasConflicts bool // true when repo is in a merge/rebase/cherry-pick conflict state
@@ -472,12 +476,17 @@ type Model struct {
 	// snapshotChainSupplied is set by WithPersistedSnapshots, so a reload
 	// can tell a chain read for it from one kept from before.
 	snapshotChainSupplied bool
-	showSnapshots         bool     // true when snapshot view is currently displayed
-	snapshots             []string // list of snapshot commit SHAs (index 0 is initial snapshot)
-	snapshotCount         int      // counter for "Diff N" naming
-	allMode               bool     // true if --all flag was used (include untracked files in snapshots)
-	baseSHA               string   // SHA of the base ref we're diffing against (for keying snapshot refs)
-	branch                string   // current branch name (for scoping snapshot refs)
+	// snapshotChainGen is bumped each time R replaces the snapshot chain
+	// (a new branch or base, or a re-read). A snapshot taken for an older
+	// chain is dropped even when its branch and base match again (A → B →
+	// A), so it can't be saved over the newer chain's tip.
+	snapshotChainGen uint64
+	showSnapshots    bool     // true when snapshot view is currently displayed
+	snapshots        []string // list of snapshot commit SHAs (index 0 is initial snapshot)
+	snapshotCount    int      // counter for "Diff N" naming
+	allMode          bool     // true if --all flag was used (include untracked files in snapshots)
+	baseSHA          string   // SHA of the base ref we're diffing against (for keying snapshot refs)
+	branch           string   // current branch name (for scoping snapshot refs)
 	// snapshotPathspec limits the snapshot timeline and S's diffs to the
 	// CLI's paths ("--" first), as the normal diff is.
 	snapshotPathspec []string
@@ -489,6 +498,9 @@ type Model struct {
 	// open: swapping it in would drop the draft, so it waits until no
 	// editor is open (releaseDeferredHistory).
 	deferredHistory *SnapshotHistoryReadyMsg
+	// snapshotBuild is the newest timeline build asked for
+	// (buildSnapshotHistoryCmd) and whether its result is still to come.
+	snapshotBuild snapshotBuildState
 
 	// Help screen
 	helpMode   bool     // true when help screen is displayed
@@ -924,32 +936,33 @@ func NewWithCommits(commits []sidebyside.CommitSet, opts ...Option) Model {
 	s.Spinner.FPS = time.Second / 6 // 6 fps
 
 	m := Model{
-		commits:            commits,
-		windows:            []*Window{newWindow()}, // start with one window
-		activeWindowIdx:    0,
-		windowSplitRatio:   0.5,  // default 50/50 vertical split
-		windowSplitRatioH:  0.5,  // default 50/50 horizontal split
-		windowSplitV:       true, // default to vertical split when created
-		keys:               DefaultKeyMap(),
-		hscrollStep:        DefaultHScrollStep,
-		chordTimeout:       time.Duration(config.DefaultChordTimeoutMs) * time.Millisecond,
-		expandAllBudget:    config.DefaultExpandAllBudget,
-		autoUnfoldLimit:    config.DefaultAutoUnfoldLimit,
-		moveDetectMin:      config.DefaultMoveDetectMin,
-		highlighter:        highlight.New(),
-		highlightSpans:     make(map[int]*FileHighlight),
-		structureMaps:      make(map[int]*FileStructure),
-		inlineDiffCache:    make(map[inlineDiffKey]inlineDiffResult),
-		spinner:            s,
-		loadingFiles:       make(map[int]time.Time),
-		focused:            true,
-		focusColour:        false,
-		clipboard:          &SystemClipboard{},
-		comments:           make(map[commentKey][]*ticketdb.Comment),
-		collapsedComments:  make(map[string]bool),
-		loadedCommentIDs:   make(map[string]bool),
-		maxNewContentWidth: 90,   // sensible default; recalculated on 'r' refresh
-		maxLineNumSeen:     9999, // default gives 4-digit gutter; recalculated on 'r' refresh
+		commits:             commits,
+		windows:             []*Window{newWindow()}, // start with one window
+		activeWindowIdx:     0,
+		windowSplitRatio:    0.5,  // default 50/50 vertical split
+		windowSplitRatioH:   0.5,  // default 50/50 horizontal split
+		windowSplitV:        true, // default to vertical split when created
+		keys:                DefaultKeyMap(),
+		hscrollStep:         DefaultHScrollStep,
+		chordTimeout:        time.Duration(config.DefaultChordTimeoutMs) * time.Millisecond,
+		expandAllBudget:     config.DefaultExpandAllBudget,
+		autoUnfoldLimit:     config.DefaultAutoUnfoldLimit,
+		moveDetectMin:       config.DefaultMoveDetectMin,
+		highlighter:         highlight.New(),
+		highlightSpans:      make(map[int]*FileHighlight),
+		structureMaps:       make(map[int]*FileStructure),
+		inlineDiffCache:     make(map[inlineDiffKey]inlineDiffResult),
+		spinner:             s,
+		loadingFiles:        make(map[int]time.Time),
+		focused:             true,
+		focusColour:         false,
+		clipboard:           &SystemClipboard{},
+		comments:            make(map[commentKey][]*ticketdb.Comment),
+		collapsedComments:   make(map[string]bool),
+		loadedCommentIDs:    make(map[string]bool),
+		provisionalComments: make(map[string]bool),
+		maxNewContentWidth:  90,   // sensible default; recalculated on 'r' refresh
+		maxLineNumSeen:      9999, // default gives 4-digit gutter; recalculated on 'r' refresh
 		// Column width defaults - recalculated on 'r' refresh
 		cachedCommitFileCount:    2,   // "99" files
 		cachedCommitAddWidth:     5,   // "+9999"
@@ -1144,10 +1157,11 @@ func (m Model) createSnapshot() tea.Cmd {
 	message := fmt.Sprintf("dfd: %s @ %s", baseShort, dateStr)
 
 	branch := m.branch
+	chainGen := m.snapshotChainGen
 	return func() tea.Msg {
 		sha, err := gitClient.CreateSnapshot(parentSHA, message)
 		return SnapshotCreatedMsg{SHA: sha, PrevRef: prevRef, Subject: message, Date: dateStr, Err: err,
-			Branch: branch, BaseSHA: baseSHA}
+			Branch: branch, BaseSHA: baseSHA, ChainGen: chainGen}
 	}
 }
 
@@ -2915,6 +2929,7 @@ func (m *Model) resetViewState() {
 
 	m.comments = make(map[commentKey][]*ticketdb.Comment)
 	m.loadedCommentIDs = make(map[string]bool)
+	m.provisionalComments = make(map[string]bool)
 
 	for _, w := range m.windows {
 		w.narrow = NarrowScope{}
@@ -3397,12 +3412,17 @@ func (m *Model) handleHardReset() tea.Cmd {
 	var snapshotCmd tea.Cmd
 	if m.branch == oldBranch && m.baseSHA == oldBase && !m.snapshotChainSupplied {
 		m.snapshots, m.snapshotCount = oldSnapshots, oldSnapshotCount
-	} else if m.autoSnapshots && m.git != nil {
-		// A chain supplied for the same key is a re-read after a failed
-		// one (snapshots were off), so it starts again as at startup too.
-		// A new branch or base: its chain (WithPersistedSnapshots) carries
-		// on from a snapshot of the working tree, as at startup.
-		snapshotCmd = m.createSnapshot()
+	} else {
+		// A new chain: a snapshot still being taken for the old one is
+		// dropped when it lands, even if it names this branch and base.
+		m.snapshotChainGen++
+		if m.autoSnapshots && m.git != nil {
+			// A chain supplied for the same key is a re-read after a failed
+			// one (snapshots were off), so it starts again as at startup too.
+			// A new branch or base: its chain (WithPersistedSnapshots) carries
+			// on from a snapshot of the working tree, as at startup.
+			snapshotCmd = m.createSnapshot()
+		}
 	}
 
 	m.loadingMoreCommits = false
@@ -3484,11 +3504,19 @@ func (m *Model) handleSnapshotToggle() tea.Cmd {
 		m.logf("handleSnapshotToggle: off (snapshot view shown=%v)", m.snapshotViewCommits != nil)
 		// Cache the snapshot view with any S additions. If it was still
 		// being built, the normal view is showing and nothing is cached;
-		// the swap below drops the pending build's result.
+		// the swap below drops the pending build's result. A timeline
+		// being built again (S on its working-tree entry) is stale: it
+		// lacks the snapshot the rebuild was for, so it isn't cached and
+		// the next s builds it.
 		if m.snapshotViewCommits != nil {
-			m.snapshotViewCommits = make([]sidebyside.CommitSet, len(m.commits))
-			copy(m.snapshotViewCommits, m.commits)
+			if m.snapshotBuildPending() {
+				m.snapshotViewCommits = nil
+			} else {
+				m.snapshotViewCommits = make([]sidebyside.CommitSet, len(m.commits))
+				copy(m.snapshotViewCommits, m.commits)
+			}
 		}
+		m.snapshotBuild.pending = false
 		if m.normalViewCommits != nil {
 			return m.swapToView(m.normalViewCommits)
 		}
@@ -3556,6 +3584,7 @@ func (m *Model) buildSnapshotHistoryCmd() tea.Cmd {
 	snapshots := append([]string(nil), m.snapshots...)
 	gen := m.reloadGen
 	debugLog := m.debugLog // capture for closure
+	m.snapshotBuild = snapshotBuildState{pending: true, gen: gen, chainLen: len(snapshots)}
 
 	logf := func(format string, args ...interface{}) {
 		if debugLog != nil {
@@ -3587,6 +3616,21 @@ func (m *Model) buildSnapshotHistoryCmd() tea.Cmd {
 		logf("buildSnapshotHistoryCmd: returning %d commits (warning: %v)", len(commits), warn)
 		return SnapshotHistoryReadyMsg{Commits: commits, Warning: warn, Gen: gen, ChainLen: len(snapshots)}
 	}
+}
+
+// snapshotBuildState records the newest timeline build asked for: the view
+// generation and chain length it was asked in, and whether its result is
+// still to come.
+type snapshotBuildState struct {
+	pending  bool
+	gen      uint64
+	chainLen int
+}
+
+// snapshotBuildPending reports whether a timeline build asked for in the
+// current view generation hasn't returned yet.
+func (m *Model) snapshotBuildPending() bool {
+	return m.snapshotBuild.pending && m.snapshotBuild.gen == m.reloadGen
 }
 
 // appendUnsavedSnapshots adds to the saved chain (infos) the snapshots this
