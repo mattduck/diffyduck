@@ -228,10 +228,14 @@ func (m *Model) loadCommentIndex() {
 // given file range. Files with no Pairs (skeletons) are silently skipped.
 // Uses the cached index to determine which comments are relevant, and
 // loadedCommentIDs to avoid re-fetching on fold/unfold cycles. An ID is
-// marked loaded only once it matches a line (or has no stored comment), so a
-// comment that doesn't match one file (say, the wrong commit's version of it)
-// is tried again when another file comes in.
-// Returns the number of newly matched ticketdb.
+// marked loaded only once its anchor matches a line (or it has no stored
+// comment), so a comment that doesn't match one file (say, the wrong
+// commit's version of it) is tried again when another file comes in.
+//
+// A match on the line's text alone is provisional (provisionalComments): the
+// comment is shown there, once, but not marked loaded, so a later anchor
+// match on another file (its own revision) moves it there.
+// Returns the number of newly matched comments.
 func (m *Model) matchCommentsForFiles(startIdx, endIdx int) int {
 	if m.commentStore == nil || m.commentIndex == nil {
 		return 0
@@ -297,9 +301,16 @@ func (m *Model) matchCommentsForFiles(startIdx, endIdx int) int {
 	}
 
 	// Match comments to file positions. Matched IDs are marked loaded after
-	// the loop, so every file in this range that holds the line shows it.
+	// the loop, so every file in this range that holds the line by its
+	// anchor shows it. Text-only matches wait until every anchor match is
+	// known: a comment with one isn't shown by its text anywhere.
+	type textMatch struct {
+		key commentKey
+		c   *ticketdb.Comment
+	}
 	loaded := 0
-	var matched []string
+	exact := make(map[string]bool)
+	var textOnly []textMatch
 	for _, mapping := range mappings {
 		file := m.files[mapping.fileIdx]
 		fileLines := getFileLinesForMatching(file)
@@ -313,7 +324,7 @@ func (m *Model) matchCommentsForFiles(startIdx, endIdx int) int {
 				continue
 			}
 
-			result := ticketdb.FindCommentPosition(c, fileLines)
+			result := findCommentPositionInFile(c, file, fileLines)
 			if !result.Found {
 				continue
 			}
@@ -322,13 +333,31 @@ func (m *Model) matchCommentsForFiles(startIdx, endIdx int) int {
 				fileIndex:  mapping.fileIdx,
 				newLineNum: result.Line,
 			}
+			if !result.Exact {
+				textOnly = append(textOnly, textMatch{key, c})
+				continue
+			}
+			if m.provisionalComments[id] {
+				// Shown by its text on another file until now: move it.
+				m.removeCommentEverywhere(id)
+				delete(m.provisionalComments, id)
+			}
 			m.appendCommentToThread(key, c)
-			matched = append(matched, id)
+			exact[id] = true
 			loaded++
 		}
 	}
-	for _, id := range matched {
+	for id := range exact {
 		m.loadedCommentIDs[id] = true
+	}
+	for _, tm := range textOnly {
+		id := tm.c.ID
+		if exact[id] || m.provisionalComments[id] {
+			continue // never shown twice
+		}
+		m.appendCommentToThread(tm.key, tm.c)
+		m.provisionalComments[id] = true
+		loaded++
 	}
 
 	return loaded
@@ -350,6 +379,7 @@ func (m *Model) reloadComments() int {
 	m.commentIndex = nil
 	m.comments = make(map[commentKey][]*ticketdb.Comment)
 	m.loadedCommentIDs = make(map[string]bool)
+	m.provisionalComments = make(map[string]bool)
 	m.allStoreComments = nil // force re-fetch from store
 	// The synchronous read below supersedes any pending startup load and
 	// already holds the mutations queued for it, so drop both.
@@ -369,6 +399,35 @@ func (m *Model) matchCommentsForLoadedContent(fileIdx int) int {
 		return 0
 	}
 	return m.matchCommentsForFiles(fileIdx, fileIdx+1)
+}
+
+// findCommentPositionInFile finds where comment c shows in file, whose lines
+// for matching are fileLines (getFileLinesForMatching). When those come from
+// the file's full content, a comment saved before the full content was used
+// may have its anchor hashed over the pairs' lines only (gaps empty): an
+// anchor match there, on a line a pair holds, is accepted as exact too.
+// Stored anchors are left as they are.
+func findCommentPositionInFile(c *ticketdb.Comment, file sidebyside.FilePair, fileLines []string) ticketdb.MatchResult {
+	result := ticketdb.FindCommentPosition(c, fileLines)
+	if result.Exact || len(file.NewContent) == 0 {
+		return result
+	}
+	pairLines := pairLinesForMatching(file)
+	legacy := ticketdb.FindCommentPosition(c, pairLines)
+	if !legacy.Exact || !pairHoldsNewLine(file, legacy.Line) || fileLines[legacy.Line-1] != pairLines[legacy.Line-1] {
+		return result
+	}
+	return legacy
+}
+
+// pairHoldsNewLine reports whether one of file's pairs shows new-side line n.
+func pairHoldsNewLine(file sidebyside.FilePair, n int) bool {
+	for _, p := range file.Pairs {
+		if p.New.Num == n {
+			return true
+		}
+	}
+	return false
 }
 
 // getFileLinesForMatching extracts file lines suitable for comment matching.

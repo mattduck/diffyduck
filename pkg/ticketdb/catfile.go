@@ -273,6 +273,10 @@ func (s *Store) readComments(ids []string, withIndex bool) ([]*Comment, readStat
 		if _, done := contents[sha]; done {
 			continue
 		}
+		// A hit is not checked against `git replace`: the tree still names
+		// this SHA and the cached bytes still hash to it, so a replace ref
+		// over a comment blob is seen only by a cold read. Accepted, as on
+		// blobCache: nothing replaces comment blobs.
 		if data, ok := cache.get(sha); ok {
 			contents[sha] = data
 			st.hits++

@@ -222,7 +222,7 @@ func (m *Model) toggleResolveComment() bool {
 			m.setStatusError(fmt.Sprintf("Comment not updated: %v", err))
 			return true
 		default:
-			m.replaceCommentEverywhere(stored)
+			m.applyStoredComment(stored)
 			m.upsertStoreComment(stored)
 		}
 	}
@@ -291,7 +291,7 @@ func (m *Model) submitComment() {
 				return
 			}
 			if c != nil {
-				m.replaceCommentEverywhere(c)
+				m.applyStoredComment(c)
 				m.upsertStoreComment(c)
 			}
 		}

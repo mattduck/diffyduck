@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"slices"
 	"sort"
 	"time"
 
@@ -167,6 +168,62 @@ func (m *Model) replaceCommentEverywhere(c *ticketdb.Comment) {
 			}
 		}
 	}
+}
+
+// applyStoredComment puts c, as a write to the store returned it, in place
+// of its in-memory copies. A comment the store now holds under another file
+// (tdb edit moved it) leaves the threads of files it no longer names, moves
+// in the index to its stored path, and is matched again against the files
+// loaded, so it shows under its stored file.
+func (m *Model) applyStoredComment(c *ticketdb.Comment) {
+	m.replaceCommentEverywhere(c)
+	moved := false
+	for key, thread := range m.comments {
+		if !m.fileHoldsCommentPath(key.fileIndex, c.File) && threadHasComment(thread, c.ID) {
+			m.removeCommentFromThread(key, c.ID)
+			moved = true
+		}
+	}
+	if m.commentIndex != nil && c.File != "" && !slices.Contains(m.commentIndex.Get(c.File), c.ID) {
+		m.commentIndex.RemoveID(c.ID)
+		m.commentIndex.Add(c.File, c.ID)
+		moved = true
+	}
+	if !moved {
+		return
+	}
+	stillShown := false
+	for _, thread := range m.comments {
+		if threadHasComment(thread, c.ID) {
+			stillShown = true
+			break
+		}
+	}
+	if !stillShown {
+		delete(m.loadedCommentIDs, c.ID)
+		delete(m.provisionalComments, c.ID)
+		m.matchCommentsForFiles(0, len(m.files))
+	}
+}
+
+// fileHoldsCommentPath reports whether file fileIdx is the file a comment
+// stored under path belongs to (by its new or old path). A thread whose
+// file index isn't a file (a key from elsewhere) is left alone.
+func (m Model) fileHoldsCommentPath(fileIdx int, path string) bool {
+	if fileIdx < 0 || fileIdx >= len(m.files) || path == "" {
+		return true
+	}
+	f := m.files[fileIdx]
+	return cleanFilePath(f.NewPath) == path || (f.OldPath != "" && cleanFilePath(f.OldPath) == path)
+}
+
+func threadHasComment(thread []*ticketdb.Comment, id string) bool {
+	for _, tc := range thread {
+		if tc.ID == id {
+			return true
+		}
+	}
+	return false
 }
 
 // removeCommentEverywhere removes every in-memory copy of a comment by ID.
