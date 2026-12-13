@@ -1,0 +1,122 @@
+# Plan: close out the open review findings
+
+Source: `tdb list --prefix RVW --all-branches --kind comment -n`. On `main` at `b183b73`
+there are 41 open findings:
+
+- 30 left open by the astra-1103 work: 16 from the final review (rvw-20261212-1755),
+  and 14 that rounds 3, 5, 6 and 7 left open (rvw-…-1620/1656/1721/1745).
+- 11 from the older, smaller review scopes (rvw-20261212-0607…1042), which the
+  astra-1103 plan put out of scope.
+
+Each finding is listed below by the last 7 digits of its ID. To read the full body,
+run `tdb list --all-branches --json -n | jq -r '.[] | select(.id|endswith("<suffix>")) | .body'`.
+Run the finding's reproduction before you fix it.
+
+Conventions from astra-1103 still apply. Commit titles are `fix: <summary>`, with no
+ticket, and the commit's Context names the RVW IDs it covers. Verify with `go test` on
+the packages you touched, plus `gofmt -l` and `go vet`. Run `make check` once at the
+end. Keep `plans/review-flow.md` untracked. Resolve every finding: either fix it, or
+give the reason it won't be fixed in the round's handover.
+
+## Decisions
+
+Matt has agreed the recommendation for every decision (D1–D7).
+For D1 the rule is to honour whatever git itself would honour. For D2, the
+`[N files truncated]` notice must also survive when the cap leaves an entry with
+no files to show.
+
+| # | Decision | Findings | Recommendation |
+|---|---|---|---|
+| D1 (agreed) | Which git environment we support. Rounds 1 and 3 strip GIT_DIR, GIT_WORK_TREE and GIT_INDEX_FILE. That breaks a GIT_DIR and GIT_WORK_TREE that point at different repos (rpt), and an inherited alternate index (snapshots). | 8284885, 8794914 | Honour both. rpt keeps a GIT_DIR or GIT_WORK_TREE the user set, as pkg/git already does, and strips them only when it runs `git -C` against another directory. CreateSnapshot seeds its temporary index from the inherited GIT_INDEX_FILE. |
+| D2 (agreed) | What a snapshot does when it's over the file cap. At the moment, untracked files can push out every tracked edit, and the entry disappears with no notice. | 6315361 | Keep tracked paths first, fill up to the cap with untracked paths, and mark the entry as truncated. |
+| D3 (agreed) | Whether a text-only comment match counts as final. A fallback match on the wrong revision marks the comment loaded, which hides its exact match later. | 4787339 | Make it provisional, so a later exact match moves the comment. |
+| D4 (agreed) | What to do about blank-line anchors saved before 052. Their old context hash no longer matches once the full file content is used. | 4820539 | Also accept the old window's hash. Don't migrate the stored anchors. |
+| D5 (agreed) | What `diff --all <ref>` shows for a file that the ref tracks but is untracked here. Today it shows a deletion and an addition. | 7762564 | Merge the two into one entry: the ref's content against the working file. |
+| D6 (agreed) | How far the PR cache supports several remotes, renamed repos and concurrent refreshes. | 7764363, 2925033, 2925623, 2925902 | Keep a set of lookup repos for each entry, and on load accept any remote's head ref that matches. Under the CAS, record the head that was actually fetched. The extra fetch through a second remote costs speed only: won't-fix. |
+| D7 (agreed) | What happens to a replace ref over a cached comment blob. A warm cache ignores the replace ref. | 2388625 | Won't-fix, for the same reason as 7988: nothing replaces comment blobs. Document it next to blobCache. |
+
+## Groups
+
+### A. Log and commit parsing: markers in messages and filenames (pkg/git)
+Text in a commit message or a filename can still be read as one of the `DIFFYDUCK_*`
+markers. One fix covers all four findings: change the log, show and paths-only formats
+to NUL-delimited fields and records (`%x00`, `-z`), and stop matching markers in
+free text.
+- 7764065: a marker in a message splits one log entry into two.
+- 7815203: BODY_END in a message turns a patch quoted in the message into the commit's diff.
+- 8442518: a file named `DIFFYDUCK_PARENTS:…` overwrites the parent list and hides the commit's files.
+- 7734337: a filename that starts with a marker shifts the stats onto the wrong file.
+
+### B. Log and show counts after a concurrent commit or a reload (cmd/dfd, tui)
+- 7067734: if HEAD moves between the paths read and numstat, rows keep `+?` / `-?` permanently.
+- 7067733: R in a filtered `dfd show` replaces its counts with counts from other files.
+- 8794314: R in log mode loses the hunks of an expanded commit.
+
+### C. Blocking on FIFOs and non-regular files
+A shared fix: check the file with Lstat/Stat and read regular files only, or open them
+with O_NONBLOCK. Make sure scan errors get through even when another worker is blocked.
+- 7764974: `dfd status -S` hangs on a symlink to a FIFO.
+- 9816501: in the scanner, a worker blocked on a FIFO hides an error another worker has already found.
+- 0867841: in `tdb list`, a blocked marker scan hides a comment-store error.
+
+### D. Paths and pathspecs
+- 7762861: merge-conflict filenames are reinterpreted as pathspecs relative to the current directory. Fix with `:(top,literal)` and `-z`.
+- 8442824: `dfd diff --all <ref> -- .` from a subdirectory drops untracked files.
+- 8285191: with an rpt config directory alias, a path from history that's missing from the checkout is dropped.
+- 2725570: a filename with a newline prints as two entries (rpt diff/show, dfd status).
+- 2725275: in bash completion, Tab after an escaped common prefix such as `release\&` finds nothing.
+- 7762564: decision D5.
+
+### E. PR cache and forge (pkg/forge): decision D6
+- 7764363, 2925033, 2925623, 2925902: see D6.
+- 5855566: in a shallow clone, the PR fetch succeeds but no merge base is found. Deepen
+  the base, or fetch it, when the merge base is missing.
+
+### F. Snapshot timeline: index shifts, anchors and drafts (tui)
+When S inserts a snapshot, file and commit indices move under state that's still open.
+Do this in one pass: shift every index together (narrow scope, the editor's
+commentKey), and give each snapshot entry a stable identity for anchors.
+- 7727710: after a prepend, the narrow scope points at the wrong commit or file and the view is blank.
+- 8568923: the open editor's commentKey.fileIndex isn't shifted, so the draft saves against another file.
+- 8569284: swapToView erases an open draft.
+- 8728312: a comment on an incremental S entry anchors on HEAD with an empty CommitSHA.
+- 8726708: T's pairs are labelled with U's SHA, so a comment saves against the wrong commit.
+- 8570938: the batch content path skips the comment rematch.
+- 8758296: a failed ls-files quietly behaves like `--all` and lets untracked files in.
+- 8757363: highlight requests after an insert get past MaxStartupConcurrent.
+
+### G. Snapshot timeline: build races and reload identity (tui)
+- 8727104: `s` during an S rebuild caches the old working-tree row.
+- 8727404: an empty build result exits snapshot mode and rejects the new timeline.
+- 6314627: switching A → B → A with R lets an old snapshot overwrite the newer one. Needs an R counter.
+- 6395754: R lands on the wrong hunk separator when a new hunk appears above it. Key separators by hunk line, not by ordinal.
+- 7062967: a status result expires behind the search prompt without ever showing.
+- 6315361: decision D2.
+
+### H. TUI comment matching: decisions D3 and D4, plus one small fix
+- 4787339: D3.
+- 4820539: D4.
+- 4787664: after a comment moves file in `tdb edit`, a TUI edit or resolve keeps it under the old file. Fix by re-keying from the stored path after the write.
+
+### I. Git environment contract: decision D1
+- 8284885, 8794914.
+
+### J. Won't-fix candidate
+- 2388625: D7.
+
+## Proposed rounds (for md-rounds)
+
+| Round | Groups | Items | Notes |
+|---|---|---|---|
+| 1 | A, B | 7 | pkg/git and cmd/dfd. The NUL format change comes first, and B builds on it. |
+| 2 | C, D, I | 11 | Small, independent fixes on files and paths. Needs D1 and D5. |
+| 3 | E | 5 | pkg/forge only. Needs D6. |
+| 4 | F | 8 | The largest round. Write the shared index shift first. |
+| 5 | G, H, J | 10 | Needs D2, D3, D4 and D7. |
+
+Round reviews: correctness with sol. Final review: correctness with astra, told not to
+re-raise a won't-fix whose recorded reasoning holds.
+
+## Rounds
+
+(Handovers go here.)
