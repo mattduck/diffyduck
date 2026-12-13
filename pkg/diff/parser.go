@@ -36,6 +36,10 @@ func Parse(input string) (*Diff, error) {
 	var currentHunk *Hunk
 	var fileLineCount int
 	var inTruncatedGitDiff bool // true if we saw a diff --git but couldn't create a file due to limit.
+	// Lines the current hunk's header says are still to come on each side.
+	// While any are, a line is hunk content even if it reads like a header:
+	// an added "++ x" is written "+++ x", a removed "-- x" "--- x".
+	var oldLeft, newLeft int
 
 	// saveFile saves the current file to the diff, respecting MaxFiles limit.
 	// Returns true if the file was saved, false if we've hit the limit.
@@ -53,6 +57,8 @@ func Parse(input string) (*Diff, error) {
 
 	for i := 0; i < len(lines); i++ {
 		line := lines[i]
+		inHunkBody := currentHunk != nil && (oldLeft > 0 || newLeft > 0) && len(line) > 0 &&
+			(line[0] == '+' || line[0] == '-' || line[0] == ' ')
 
 		// Start of a new file diff
 		if diffHeaderRe.MatchString(line) {
@@ -142,7 +148,7 @@ func Parse(input string) (*Diff, error) {
 		}
 
 		// Old file path (--- line).
-		if m := oldFileRe.FindStringSubmatch(line); m != nil {
+		if m := oldFileRe.FindStringSubmatch(line); m != nil && !inHunkBody {
 			// If we're in a truncated git diff block, this --- is for the same file
 			// that was already counted as truncated in the diff --git handler
 			if inTruncatedGitDiff {
@@ -200,7 +206,7 @@ func Parse(input string) (*Diff, error) {
 				}
 				// Don't create a new file, just update OldPath below
 			}
-			currentFile.OldPath = m[1]
+			currentFile.OldPath = headerPath(m[1])
 			continue
 		}
 
@@ -210,9 +216,9 @@ func Parse(input string) (*Diff, error) {
 		}
 
 		// New file path
-		if m := newFileRe.FindStringSubmatch(line); m != nil {
+		if m := newFileRe.FindStringSubmatch(line); m != nil && !inHunkBody {
 			if currentFile != nil {
-				currentFile.NewPath = m[1]
+				currentFile.NewPath = headerPath(m[1])
 			}
 			continue
 		}
@@ -228,6 +234,7 @@ func Parse(input string) (*Diff, error) {
 				NewStart: mustAtoi(m[3]),
 				NewCount: atoiOrDefault(m[4], 1),
 			}
+			oldLeft, newLeft = currentHunk.OldCount, currentHunk.NewCount
 			continue
 		}
 
@@ -238,6 +245,15 @@ func Parse(input string) (*Diff, error) {
 
 		// Diff content lines
 		if currentHunk != nil && currentFile != nil && len(line) > 0 {
+			switch line[0] {
+			case '+':
+				newLeft--
+			case '-':
+				oldLeft--
+			case ' ':
+				oldLeft--
+				newLeft--
+			}
 			// Always count added/removed lines for accurate stats
 			switch line[0] {
 			case '+':
@@ -282,6 +298,15 @@ func Parse(input string) (*Diff, error) {
 	saveFile()
 
 	return diff, nil
+}
+
+// headerPath returns the path of a ---/+++ header line. Git ends an unquoted
+// path that holds a space with a tab (a path with a real tab is quoted).
+func headerPath(p string) string {
+	if !strings.HasPrefix(p, `"`) {
+		return strings.TrimSuffix(p, "\t")
+	}
+	return p
 }
 
 func mustAtoi(s string) int {

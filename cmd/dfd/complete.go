@@ -388,6 +388,8 @@ _dfd_dequote() {
 }
 
 _dfd_completions() {
+    # _dfd_dequote sets REPLY: keep the caller's own REPLY intact.
+    local REPLY
     # Keep --flag=value as one word
     COMP_WORDBREAKS="${COMP_WORDBREAKS//=/}"
 

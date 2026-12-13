@@ -224,7 +224,7 @@ func readViolationContext(file, cfgRoot string, targetLine int) (above []string,
 // [dim dir/][bold file][dim :linenum][dim :] [dim RPT ][cyan type][dim (][red code][dim )] message
 // For built-in rule codes the RPT prefix is omitted and just the code is shown.
 func formatViolationOneline(v scanner.Violation, displayRoot string, vs violationStyles) string {
-	displayPath := relTo(displayRoot, v.File)
+	displayPath := terminalPath(relTo(displayRoot, v.File))
 	path := styleViolationPath(displayPath, v.Line, vs)
 	var keyword string
 	if rpconfig.IsBuiltinCode(v.Code) {

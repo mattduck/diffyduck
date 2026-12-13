@@ -295,6 +295,8 @@ _rpt_dequote() {
 }
 
 _rpt_completions() {
+    # _rpt_dequote sets REPLY: keep the caller's own REPLY intact.
+    local REPLY
     COMP_WORDBREAKS="${COMP_WORDBREAKS//=/}"
 
     # COMP_WORDS holds the words as typed, so a candidate this function

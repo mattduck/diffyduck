@@ -144,12 +144,16 @@ func (m Model) findCommentInThread(key commentKey, id string) *ticketdb.Comment 
 // key: its copy in key's thread, or, when a rematch has moved it from there
 // since the edit began, the text captured then. The stale-text checks of a
 // save or delete compare the stored text with it.
+//
+// The text captured when the edit began comes first: a rematch can replace
+// the thread's copy with the store's newer text at the same key, which would
+// let a stale draft pass the check.
 func (m Model) editShownText(key commentKey, id string) string {
+	if m.w().commentEditID == id && m.w().commentEditShown != "" {
+		return m.w().commentEditShown
+	}
 	if c := m.findCommentInThread(key, id); c != nil {
 		return c.Text
-	}
-	if m.w().commentEditID == id {
-		return m.w().commentEditShown
 	}
 	return ""
 }
@@ -210,8 +214,21 @@ func (m *Model) applyStoredComment(c *ticketdb.Comment) {
 		delete(m.provisionalComments, c.ID)
 		return
 	}
+	heldLine, held := 0, false
+	for _, thread := range m.comments {
+		for _, tc := range thread {
+			if tc.ID == c.ID {
+				heldLine, held = tc.Line, true
+			}
+		}
+	}
 	m.replaceCommentEverywhere(c)
 	moved := false
+	if held && heldLine != c.Line {
+		// tdb edit moved it within its file: the copies sit on the old line.
+		m.removeCommentEverywhere(c.ID)
+		moved = true
+	}
 	for key, thread := range m.comments {
 		if !m.fileHoldsCommentPath(key.fileIndex, c.File) && threadHasComment(thread, c.ID) {
 			m.removeCommentFromThread(key, c.ID)
@@ -3113,15 +3130,15 @@ func (m *Model) getReloadCursorIdentity() reloadCursorIdentity {
 		id.filePath = cleanFilePath(m.files[fi].NewPath)
 	}
 
-	// Translate commitIndex → commitSHA
-	if ci >= 0 && ci < len(m.commits) {
-		id.commitSHA = m.commits[ci].Info.SHA
-	} else if fi >= 0 {
-		// For file-level rows, derive commit from file
+	// Translate commitIndex → commitSHA. A file-level row takes its file's
+	// commit: some (hunk separators) leave commitIndex at zero.
+	if fi >= 0 {
 		derived := m.commitForFile(fi)
 		if derived >= 0 && derived < len(m.commits) {
 			id.commitSHA = m.commits[derived].Info.SHA
 		}
+	} else if ci >= 0 && ci < len(m.commits) {
+		id.commitSHA = m.commits[ci].Info.SHA
 	}
 
 	return id

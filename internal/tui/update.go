@@ -368,7 +368,11 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.anyCommentEditorOpen() {
 			// Swapping the view would drop the draft: wait until the
 			// editor closes (releaseDeferredHistory), which checks the
-			// generation again. A later current timeline replaces this one.
+			// generation again. A later current timeline replaces this one,
+			// but one built over a shorter chain doesn't replace a longer.
+			if d := m.deferredHistory; d != nil && d.Gen == msg.Gen && d.ChainLen > msg.ChainLen {
+				return m, nil
+			}
 			m.deferredHistory = &msg
 			return m, nil
 		}
@@ -2977,7 +2981,9 @@ func (m *Model) loadCommitDiff(commitIdx int) {
 			commit.FilesLoaded = true
 			return
 		}
-		diffArgs := []string{commit.Info.SHA + "^", commit.Info.SHA, "--"}
+		// --no-relative: the conflict files are repo-relative, and
+		// diff.relative=true would drop the ones outside the cwd.
+		diffArgs := []string{"--no-relative", commit.Info.SHA + "^", commit.Info.SHA, "--"}
 		diffArgs = append(diffArgs, git.LiteralPathspecs(conflictFiles)...)
 		diffStr, err = m.git.Diff(diffArgs...)
 	} else {
@@ -3042,11 +3048,13 @@ func (m *Model) loadCommitDiff(commitIdx int) {
 	commit.TruncatedFileCount = truncatedCount
 
 	// Recalculate cached commit stats from loaded files
+	// (as the commit row counts unloaded stats: a binary file is +1/-1).
 	commit.TotalAdded = 0
 	commit.TotalRemoved = 0
 	for _, f := range files {
-		commit.TotalAdded += f.TotalAdded
-		commit.TotalRemoved += f.TotalRemoved
+		added, removed := countFileStats(f)
+		commit.TotalAdded += added
+		commit.TotalRemoved += removed
 	}
 
 	// Match persisted comments for the newly loaded files

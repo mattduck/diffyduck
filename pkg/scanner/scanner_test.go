@@ -427,7 +427,9 @@ func TestScanFilesMarkers_ErrorWithFIFOs(t *testing.T) {
 	if err := os.Chmod(locked, 0); err != nil {
 		t.Fatal(err)
 	}
-	paths := []string{locked}
+	// The FIFOs come first, so every worker reaches one before the error:
+	// a blocking open would hang there.
+	var paths []string
 	for i := range 32 {
 		fifo := filepath.Join(dir, fmt.Sprintf("pipe%d.go", i))
 		if err := syscall.Mkfifo(fifo, 0o644); err != nil {
@@ -435,6 +437,7 @@ func TestScanFilesMarkers_ErrorWithFIFOs(t *testing.T) {
 		}
 		paths = append(paths, fifo)
 	}
+	paths = append(paths, locked)
 	done := make(chan error, 1)
 	go func() {
 		_, err := scanner.ScanFilesMarkers(paths, scanner.DefaultMarkers())

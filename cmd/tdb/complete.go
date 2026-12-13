@@ -245,6 +245,8 @@ _tdb_dequote() {
 }
 
 _tdb_completions() {
+    # _tdb_dequote sets REPLY: keep the caller's own REPLY intact.
+    local REPLY
     COMP_WORDBREAKS="${COMP_WORDBREAKS//=/}"
 
     # COMP_WORDS holds the words as typed, so a candidate this function

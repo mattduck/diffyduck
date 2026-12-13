@@ -1306,7 +1306,9 @@ func fetchDiffCommits(g *git.RealGit, args parsedArgs, pathspec []string, hasCon
 				}
 				if len(conflictFiles) > 0 {
 					parents := meta.ParentSHAs()
-					diffArgs := []string{parents[0], meta.SHA, "--"}
+					// --no-relative: the conflict files are repo-relative, and
+					// diff.relative=true would drop the ones outside the cwd.
+					diffArgs := []string{"--no-relative", parents[0], meta.SHA, "--"}
 					diffArgs = append(diffArgs, git.LiteralPathspecs(conflictFiles)...)
 					output, err = g.Diff(diffArgs...)
 					if err != nil {

@@ -170,3 +170,13 @@ func TestCheckRejectsNegativeN(t *testing.T) {
 		t.Errorf("cmdCheck(-n -1) = %d, want 2", got)
 	}
 }
+
+// The one-line form prints a filename holding a newline on one line
+// (RVW 1797157293448).
+func TestFormatViolationOnelineQuotesNewlineName(t *testing.T) {
+	v := scanner.Violation{File: "draft\nreview.go", Line: 3, Code: "x", Message: "m"}
+	out := formatViolationOneline(v, "", defaultViolationStyles(colorNever))
+	if strings.Contains(out, "\n") {
+		t.Fatalf("one-line violation spans lines: %q", out)
+	}
+}

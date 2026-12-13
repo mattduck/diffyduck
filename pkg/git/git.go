@@ -58,11 +58,12 @@ func (g *RealGit) command(args ...string) *exec.Cmd {
 }
 
 // literalPathspecEnv returns GIT_LITERAL_PATHSPECS=0 when args carry a
-// pathspec from LiteralPathspecs: an inherited GIT_LITERAL_PATHSPECS=1 turns
-// off magic parsing, so ":(top,literal)a.go" would name a file of that name.
+// pathspec from LiteralPathspecs or the repo-root pathspec ":/": an inherited
+// GIT_LITERAL_PATHSPECS=1 turns off magic parsing, so ":(top,literal)a.go"
+// would name a file of that name, and ":/" a file named ":/".
 func literalPathspecEnv(args []string) []string {
 	for _, a := range args {
-		if strings.HasPrefix(a, literalPathspecMagic) {
+		if strings.HasPrefix(a, literalPathspecMagic) || a == ":/" {
 			return []string{"GIT_LITERAL_PATHSPECS=0"}
 		}
 	}
@@ -439,6 +440,11 @@ func parseRecords(output string) []logRecord {
 		end := j
 		if end < len(tokens) {
 			end-- // the empty field that starts the next record
+		}
+		if end < i+1+recordFieldCount {
+			// The next record starts right after this one's last metadata
+			// field (only a NUL inside a patch can do that): no raw text.
+			end = i + 1 + recordFieldCount
 		}
 		rec.raw = strings.Trim(strings.Join(tokens[i+1+recordFieldCount:end], "\x00"), "\x00")
 		if rec.meta.SHA != "" {
@@ -1138,7 +1144,9 @@ func (g *RealGit) DiffWithUntracked(baseRef string, pathspec ...string) (string,
 		if sparse, _ := g.command("config", "--type=bool", "core.sparseCheckout").Output(); strings.TrimSpace(string(sparse)) == "true" {
 			addArgs = append(addArgs, "--sparse")
 		}
-		cmd := g.commandWithEnv(env, addArgs...)
+		// The specs on stdin carry pathspec magic, which an inherited
+		// GIT_LITERAL_PATHSPECS=1 would read as part of the name.
+		cmd := g.commandWithEnv(append(env, "GIT_LITERAL_PATHSPECS=0"), addArgs...)
 		cmd.Stdin = &specs
 		if out, err := cmd.CombinedOutput(); err != nil {
 			return "", fmt.Errorf("git add --intent-to-add: %s", strings.TrimSpace(string(out)))

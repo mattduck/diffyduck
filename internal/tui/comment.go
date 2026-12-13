@@ -137,6 +137,9 @@ func (m Model) handleCommentInput(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 // On a comment box row: edits that specific comment.
 // On a content row: always adds a new comment (even if others exist on that line).
 func (m *Model) startComment() bool {
+	if m.showSnapshots && m.snapshotViewCommits == nil {
+		return false // nothing is drawn until the timeline arrives
+	}
 	cursorRow := m.cursorLine()
 
 	// Get the display row at cursor

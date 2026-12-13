@@ -51,6 +51,9 @@ func TestRealGit_DiffNewFile_SymlinkToFIFO(t *testing.T) {
 // a subdirectory and with a name git quotes.
 func TestRealGit_DiffNewFile_SymlinkMatchesGit(t *testing.T) {
 	dir := initRepo(t)
+	// git's own output is compared byte for byte, and cQuote escapes every
+	// non-ASCII byte as core.quotePath=true (git's default) does.
+	runGit(t, dir, "config", "core.quotePath", "true")
 	commitFile(t, dir, "a.txt", "a\n", "A")
 	sub := filepath.Join(dir, "sub")
 	require.NoError(t, os.Mkdir(sub, 0o755))

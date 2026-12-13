@@ -320,7 +320,9 @@ func (m *Model) matchCommentsForFiles(startIdx, endIdx int) int {
 
 		for _, id := range mapping.ids {
 			c, ok := commentByID[id]
-			if !ok {
+			if !ok || !m.fileHoldsCommentPath(mapping.fileIdx, c.File) {
+				// A comment tdb edit has moved to another file since the
+				// index was read belongs to that file only.
 				continue
 			}
 
@@ -408,18 +410,29 @@ func (m *Model) matchCommentsForLoadedContent(fileIdx int) int {
 // anchor match there, on a line a pair holds whose text is the full
 // content's, is accepted as exact too (its saved line first, then top down,
 // as FindCommentPosition searches). Stored anchors are left as they are.
+//
+// Before the full content arrives the lines between hunks are empty
+// placeholders, so an anchor match on one (a blank-line comment) isn't
+// final: it is returned as a text-only match, which the full content can
+// still move.
 func findCommentPositionInFile(c *ticketdb.Comment, file sidebyside.FilePair, fileLines []string) ticketdb.MatchResult {
 	result := ticketdb.FindCommentPosition(c, fileLines)
-	if result.Exact || len(file.NewContent) == 0 {
-		return result
-	}
-	pairLines := pairLinesForMatching(file)
 	held := make(map[int]bool, len(file.Pairs))
 	for _, p := range file.Pairs {
 		if p.New.Num > 0 {
 			held[p.New.Num] = true
 		}
 	}
+	if len(file.NewContent) == 0 {
+		if result.Exact && !held[result.Line] {
+			result.Exact = false
+		}
+		return result
+	}
+	if result.Exact {
+		return result
+	}
+	pairLines := pairLinesForMatching(file)
 	legacyAt := func(n int) bool {
 		return held[n] && n <= len(fileLines) && fileLines[n-1] == pairLines[n-1] &&
 			ticketdb.AnchorMatchesAt(c, pairLines, n)

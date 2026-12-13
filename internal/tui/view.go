@@ -1348,6 +1348,8 @@ func (m Model) buildRows() []displayRow {
 			fileIndex:             -1,
 			isTruncationIndicator: true,
 			truncationMessage:     fmt.Sprintf("[%d files truncated]", m.truncatedFileCount),
+			truncateOld:           true,
+			truncateNew:           true,
 		})
 	}
 
@@ -1427,6 +1429,8 @@ func (m Model) buildRowsLegacy() []displayRow {
 			fileIndex:             -1,
 			isTruncationIndicator: true,
 			truncationMessage:     fmt.Sprintf("[%d files truncated]", m.truncatedFileCount),
+			truncateOld:           true,
+			truncateNew:           true,
 		})
 	}
 
