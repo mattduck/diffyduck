@@ -904,20 +904,22 @@ func (g *RealGit) CreateSnapshot(parentSHA string, message string) (string, erro
 	defer os.RemoveAll(tmpDir)
 	tmpIndex := filepath.Join(tmpDir, "index")
 
-	// Copy the current index to the temp file so we start from the current staged state
-	// First, get the git dir to find the real index
-	cmd := g.command("rev-parse", "--git-dir")
-	gitDirOut, err := cmd.Output()
+	// Seed the temporary index from the current one, so the snapshot starts
+	// from the staged state. --git-path index names the index git itself
+	// would use: an inherited GIT_INDEX_FILE when unpinned (an alternate
+	// index the caller selected), else the repository's (or linked
+	// worktree's) own. The path is relative to the command's directory.
+	cmd := g.command("rev-parse", "--git-path", "index")
+	indexOut, err := cmd.Output()
 	if err != nil {
-		return "", fmt.Errorf("get git dir: %w", err)
+		return "", fmt.Errorf("get index path: %w", err)
 	}
-	gitDir := strings.TrimSpace(string(gitDirOut))
-	if !filepath.IsAbs(gitDir) && g.Dir != "" {
-		gitDir = filepath.Join(g.Dir, gitDir)
+	realIndex := strings.TrimSpace(string(indexOut))
+	if !filepath.IsAbs(realIndex) && g.Dir != "" {
+		realIndex = filepath.Join(g.Dir, realIndex)
 	}
 
 	// Read the real index and copy it (if it exists)
-	realIndex := filepath.Join(gitDir, "index")
 	if indexData, err := os.ReadFile(realIndex); err == nil {
 		if err := os.WriteFile(tmpIndex, indexData, 0600); err != nil {
 			return "", fmt.Errorf("copy index: %w", err)

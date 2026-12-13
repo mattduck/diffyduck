@@ -4,7 +4,10 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
+
+	"github.com/mattduck/diffyduck/pkg/gitenv"
 )
 
 // An inherited GIT_COMMON_DIR (a linked worktree, a hook) must not redirect a
@@ -54,5 +57,56 @@ func TestCommandWithEnvKeepsInheritedEnvWithoutDir(t *testing.T) {
 	}
 	if !slices.Contains(cmd.Env, "GIT_INDEX_FILE=/tmp/idx") {
 		t.Errorf("commandWithEnv lost the GIT_INDEX_FILE override")
+	}
+}
+
+// An unpinned CreateSnapshot seeds its temporary index from the index git
+// would use, so an inherited GIT_INDEX_FILE (an alternate index holding a
+// force-added ignored file) reaches the snapshot (RVW 1797098794914).
+func TestCreateSnapshotSeedsFromInheritedIndex(t *testing.T) {
+	for _, v := range gitenv.RepoVars {
+		if _, ok := os.LookupEnv(v); ok {
+			t.Setenv(v, "")
+			os.Unsetenv(v)
+		}
+	}
+	dir := t.TempDir()
+	runGit(t, dir, "init", "-b", "master")
+	runGit(t, dir, "config", "user.email", "test@test.com")
+	runGit(t, dir, "config", "user.name", "Test")
+	writeFile(t, dir, ".gitignore", "*.log\n")
+	writeFile(t, dir, "f.txt", "one\n")
+	runGit(t, dir, "add", ".gitignore", "f.txt")
+	runGit(t, dir, "commit", "-m", "init")
+	writeFile(t, dir, "debug.log", "kept\n")
+
+	alt := filepath.Join(t.TempDir(), "alt-index")
+	data, err := os.ReadFile(filepath.Join(dir, ".git", "index"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(alt, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitWithEnv(t, dir, []string{"GIT_INDEX_FILE=" + alt}, "add", "-f", "debug.log")
+
+	t.Chdir(dir)
+	t.Setenv("GIT_INDEX_FILE", alt)
+	sha, err := New().CreateSnapshot("", "snap")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tree := runGit(t, dir, "ls-tree", "--name-only", sha); !strings.Contains(tree, "debug.log") {
+		t.Errorf("snapshot tree = %q, want debug.log from the inherited index", tree)
+	}
+
+	// Pinned to a directory, the inherited index is stripped: the repository's
+	// own index has no debug.log.
+	sha, err = NewWithDir(dir).CreateSnapshot("", "snap")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tree := runGit(t, dir, "ls-tree", "--name-only", sha); strings.Contains(tree, "debug.log") {
+		t.Errorf("pinned snapshot tree = %q, want no debug.log", tree)
 	}
 }

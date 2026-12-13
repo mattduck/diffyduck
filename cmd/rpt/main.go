@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -1364,24 +1365,18 @@ func diffedFiles(gitRoot string, refs []string, showMode, cached, includeUntrack
 	var files []string
 	seen := make(map[string]bool)
 
-	// gitRoot is the repository the caller's environment resolves to
-	// (gitTopLevel runs with it), so the index the caller selected is that
-	// repository's: a pre-commit hook for `git commit -a` or `git commit
-	// <paths>` points GIT_INDEX_FILE at a temporary index holding the pending
-	// commit. gitCmd strips it with the other repo-location variables, so pass
-	// it back, made absolute against the directory it was set in.
-	var indexEnv []string
-	if idx := os.Getenv("GIT_INDEX_FILE"); idx != "" {
-		if abs, err := filepath.Abs(idx); err == nil {
-			idx = abs
-		}
-		indexEnv = []string{"GIT_INDEX_FILE=" + idx}
-	}
+	// gitRoot is the work tree the caller's environment resolves to
+	// (gitTopLevel runs with it), so these commands keep that environment
+	// rather than stripping it as gitCmd does for a pinned directory: a
+	// GIT_DIR and GIT_WORK_TREE the user set may name two different places,
+	// and a pre-commit hook for `git commit -a` or `git commit <paths>`
+	// points GIT_INDEX_FILE at a temporary index holding the pending commit.
+	// Relative values are made absolute against the current directory,
+	// where git would have resolved them, since -C changes directory first.
+	env := inheritedRepoEnv()
 	git := func(args ...string) *exec.Cmd {
 		cmd := gitCmd(gitRoot, args...)
-		if indexEnv != nil {
-			cmd.Env = gitenv.For(gitRoot, indexEnv...)
-		}
+		cmd.Env = env
 		return cmd
 	}
 
@@ -1466,6 +1461,31 @@ func diffedFiles(gitRoot string, refs []string, showMode, cached, includeUntrack
 	}
 
 	return files, nil
+}
+
+// repoPathVars are the repo-location variables that hold a single path git
+// resolves against its working directory.
+var repoPathVars = []string{
+	"GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE",
+	"GIT_OBJECT_DIRECTORY", "GIT_GRAFT_FILE", "GIT_SHALLOW_FILE",
+}
+
+// inheritedRepoEnv returns the inherited environment for a git command that
+// runs with -C against the repository that environment selects. Each of
+// repoPathVars holding a relative path is made absolute against the current
+// directory, so the -C doesn't change what it names.
+func inheritedRepoEnv() []string {
+	env := os.Environ()
+	for i, e := range env {
+		name, val, ok := strings.Cut(e, "=")
+		if !ok || val == "" || filepath.IsAbs(val) || !slices.Contains(repoPathVars, name) {
+			continue
+		}
+		if abs, err := filepath.Abs(val); err == nil {
+			env[i] = name + "=" + abs
+		}
+	}
+	return env
 }
 
 // gitCmd returns a git command, run as git -C dir when dir is set. Its

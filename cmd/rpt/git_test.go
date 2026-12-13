@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/mattduck/diffyduck/pkg/gitenv"
+	"github.com/mattduck/diffyduck/pkg/gitls"
 )
 
 // clearRepoVars unsets the inherited repo-location variables for the test, so
@@ -165,19 +166,22 @@ func TestGitFilesUnder(t *testing.T) {
 	}
 }
 
-// rpt's git calls pinned to the repo root ignore an inherited GIT_COMMON_DIR,
-// which would otherwise read objects from another repository.
+// rpt's git calls pinned to a directory (gitCmd with a dir: the scan listing
+// of a directory the user named) ignore an inherited GIT_COMMON_DIR, which
+// would otherwise read objects from another repository. diffedFiles is not
+// one of them: it keeps the caller's environment (decision D1, see
+// TestDiffedFilesHonoursUserGitDirAndWorkTree).
 func TestRptGitIgnoresInheritedCommonDir(t *testing.T) {
 	root := newRptRepo(t, map[string]string{"a.go": "package a\n"})
 	other := newRptRepo(t, map[string]string{"b.go": "package b\n"})
 	t.Setenv("GIT_COMMON_DIR", filepath.Join(other, ".git"))
 
-	got, err := diffedFiles(root, nil, true, false, false)
+	out, err := gitCmd(root, "diff-tree", "--no-commit-id", "-r", "--root", "--name-only", "-z", "HEAD").Output()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := []string{"a.go"}; !slices.Equal(rels(t, root, got), want) {
-		t.Errorf("show HEAD = %q, want %q", rels(t, root, got), want)
+	if got, want := gitls.Parse(out), []string{"a.go"}; !slices.Equal(got, want) {
+		t.Errorf("diff-tree HEAD = %q, want %q", got, want)
 	}
 }
 
@@ -270,5 +274,41 @@ func TestDiffCachedHonoursCallerIndex(t *testing.T) {
 	}
 	if want := []string{"b.go"}; !slices.Equal(rels(t, root, got), want) {
 		t.Errorf("diff --cached = %q, want %q", rels(t, root, got), want)
+	}
+}
+
+// With GIT_DIR at repo A and GIT_WORK_TREE at checkout B (which has its own
+// .git), rpt reads A's history over B's files, as git does, not B's own
+// history (RVW 1797098284885). A relative GIT_DIR keeps naming the same
+// repository after the listing's -C.
+func TestDiffedFilesHonoursUserGitDirAndWorkTree(t *testing.T) {
+	a := newRptRepo(t, map[string]string{"from_a.go": "package a\n"})
+	b := newRptRepo(t, map[string]string{"from_b.go": "package b\n"})
+	writeTree(t, b, map[string]string{"untracked_in_a.go": "package b\n"})
+
+	for _, gitDir := range []string{filepath.Join(a, ".git"), "relative"} {
+		t.Run(gitDir, func(t *testing.T) {
+			if gitDir == "relative" {
+				t.Chdir(a)
+				gitDir = ".git"
+			}
+			t.Setenv("GIT_DIR", gitDir)
+			t.Setenv("GIT_WORK_TREE", b)
+
+			root, err := gitTopLevel()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if root != b {
+				t.Fatalf("gitTopLevel = %q, want %q", root, b)
+			}
+			got, err := diffedFiles(root, nil, true, false, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if want := []string{"from_a.go"}; !slices.Equal(rels(t, root, got), want) {
+				t.Errorf("show HEAD = %q, want %q (A's commit)", rels(t, root, got), want)
+			}
+		})
 	}
 }
