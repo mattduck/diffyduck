@@ -554,35 +554,10 @@ func (m Model) applyInlineSpans(original, expanded, visible string, spans []inli
 	}
 	var searchRanges []searchRange
 	if m.searchQuery != "" && shouldSearch {
-		queryLen := len(m.searchQuery)
-		caseSensitive := isSmartCaseSensitive(m.searchQuery)
-		query := m.searchQuery
-		searchIn := visible
-		if !caseSensitive {
-			searchIn = strings.ToLower(visible)
-			query = strings.ToLower(query)
-		}
-
-		// Find all occurrences in visible text
-		pos := 0
-		matchIdx := 0
-		for {
-			idx := strings.Index(searchIn[pos:], query)
-			if idx == -1 {
-				break
-			}
-			start := pos + idx
-			end := start + queryLen
-			if end > len(visible) {
-				end = len(visible)
-			}
-
+		for matchIdx, sm := range findSearchMatches(visible, m.searchQuery, true) {
 			// Determine if this is the current match by index and side
 			isCurrent := isCursorRow && matchIdx == currentIdx && side == currentSide
-
-			searchRanges = append(searchRanges, searchRange{start: start, end: end, isCurrent: isCurrent})
-			pos = start + 1
-			matchIdx++
+			searchRanges = append(searchRanges, searchRange{start: sm.start, end: sm.end, isCurrent: isCurrent})
 		}
 	}
 
@@ -748,34 +723,10 @@ func (m Model) applySyntaxHighlight(original, _, visible string, syntaxSpans []h
 	}
 	var searchRanges []searchRange
 	if m.searchQuery != "" && shouldSearch {
-		queryLen := len(m.searchQuery)
-		caseSensitive := isSmartCaseSensitive(m.searchQuery)
-		query := m.searchQuery
-		searchIn := visible
-		if !caseSensitive {
-			searchIn = strings.ToLower(visible)
-			query = strings.ToLower(query)
-		}
-
-		pos := 0
-		matchIdx := 0
-		for {
-			idx := strings.Index(searchIn[pos:], query)
-			if idx == -1 {
-				break
-			}
-			start := pos + idx
-			end := start + queryLen
-			if end > len(visible) {
-				end = len(visible)
-			}
-
+		for matchIdx, sm := range findSearchMatches(visible, m.searchQuery, true) {
 			// Determine if this is the current match by index and side
 			isCurrent := isCursorRow && matchIdx == currentIdx && side == currentSide
-
-			searchRanges = append(searchRanges, searchRange{start: start, end: end, isCurrent: isCurrent})
-			pos = start + 1
-			matchIdx++
+			searchRanges = append(searchRanges, searchRange{start: sm.start, end: sm.end, isCurrent: isCurrent})
 		}
 	}
 

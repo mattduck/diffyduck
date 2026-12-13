@@ -32,26 +32,12 @@ func (m Model) highlightSearchInVisibleStyled(visible string, isCursorRow bool, 
 		return visible
 	}
 
-	query := m.searchQuery
-	caseSensitive := isSmartCaseSensitive(query)
-
-	searchIn := visible
-	if !caseSensitive {
-		searchIn = strings.ToLower(visible)
-		query = strings.ToLower(query)
-	}
-
 	// Find and highlight all occurrences
 	var result strings.Builder
 	lastEnd := 0
-	matchIdx := 0
 
-	for {
-		idx := strings.Index(searchIn[lastEnd:], query)
-		if idx == -1 {
-			break
-		}
-		pos := lastEnd + idx
+	for matchIdx, sm := range findSearchMatches(visible, m.searchQuery, false) {
+		pos, end := sm.start, sm.end
 
 		// Add text before match
 		seg := visible[lastEnd:pos]
@@ -59,12 +45,6 @@ func (m Model) highlightSearchInVisibleStyled(visible string, isCursorRow bool, 
 			result.WriteString(baseStyler(seg, lastEnd))
 		} else {
 			result.WriteString(seg)
-		}
-
-		// Add highlighted match
-		end := pos + len(m.searchQuery)
-		if end > len(visible) {
-			end = len(visible)
 		}
 
 		// Determine if this is the current match (must match both index and side)
@@ -77,7 +57,6 @@ func (m Model) highlightSearchInVisibleStyled(visible string, isCursorRow bool, 
 			result.WriteString(searchMatchStyle.Render(matchText))
 		}
 		lastEnd = end
-		matchIdx++
 	}
 
 	// Add remaining text

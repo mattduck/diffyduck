@@ -3,6 +3,7 @@ package tui
 import (
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/mattduck/diffyduck/pkg/sidebyside"
 )
@@ -80,6 +81,73 @@ func searchableText(row displayRow, side int) string {
 	return "" // Skip context lines on old side
 }
 
+// searchMatch is one match of the search query, as a byte range in the
+// original text.
+type searchMatch struct {
+	start, end int
+}
+
+// findSearchMatches returns the byte ranges in text that match query under
+// smart case. Offsets always index text itself, never a lowercased copy:
+// lowercasing can change a rune's byte length (U+023A grows from two bytes
+// to three), so offsets found in a lowercased copy can fall outside text or
+// inside a rune. With overlapping set the scan resumes one rune after each
+// match start; otherwise it resumes at the match end.
+func findSearchMatches(text, query string, overlapping bool) []searchMatch {
+	if query == "" || text == "" {
+		return nil
+	}
+	var matches []searchMatch
+	if isSmartCaseSensitive(query) {
+		pos := 0
+		for {
+			idx := strings.Index(text[pos:], query)
+			if idx == -1 {
+				return matches
+			}
+			start := pos + idx
+			end := start + len(query)
+			matches = append(matches, searchMatch{start, end})
+			if overlapping {
+				_, w := utf8.DecodeRuneInString(text[start:])
+				pos = start + w
+			} else {
+				pos = end
+			}
+		}
+	}
+	for i := 0; i < len(text); {
+		_, w := utf8.DecodeRuneInString(text[i:])
+		if end, ok := foldPrefixAt(text, i, query); ok {
+			matches = append(matches, searchMatch{i, end})
+			if !overlapping {
+				i = end
+				continue
+			}
+		}
+		i += w
+	}
+	return matches
+}
+
+// foldPrefixAt reports whether text from byte i starts with query when both
+// are lowercased rune by rune (as strings.ToLower does), and where in text
+// the match ends.
+func foldPrefixAt(text string, i int, query string) (int, bool) {
+	j := i
+	for _, qr := range query {
+		if j >= len(text) {
+			return 0, false
+		}
+		tr, w := utf8.DecodeRuneInString(text[j:])
+		if unicode.ToLower(tr) != unicode.ToLower(qr) {
+			return 0, false
+		}
+		j += w
+	}
+	return j, true
+}
+
 // findMatchColsOnRowSide finds all match column positions on a given row for a specific side.
 // side: 0 = new/left side, 1 = old/right side
 // Returns byte offsets of all matches in the searchable content for that side.
@@ -103,28 +171,10 @@ func (m Model) findMatchColsOnRowSide(rowIdx, side int) []int {
 		return nil
 	}
 
-	caseSensitive := isSmartCaseSensitive(m.searchQuery)
-	query := m.searchQuery
-	if !caseSensitive {
-		query = strings.ToLower(query)
-	}
-
-	searchIn := text
-	if !caseSensitive {
-		searchIn = strings.ToLower(text)
-	}
-
 	var cols []int
-	start := 0
-	for {
-		idx := strings.Index(searchIn[start:], query)
-		if idx == -1 {
-			break
-		}
-		cols = append(cols, start+idx)
-		start += idx + 1
+	for _, sm := range findSearchMatches(text, m.searchQuery, true) {
+		cols = append(cols, sm.start)
 	}
-
 	return cols
 }
 
@@ -218,36 +268,14 @@ func (m Model) findMatchesInText(text string, isCursorRow bool, currentIdx int) 
 		return nil
 	}
 
-	caseSensitive := isSmartCaseSensitive(m.searchQuery)
-	query := m.searchQuery
-	searchIn := text
-	if !caseSensitive {
-		searchIn = strings.ToLower(text)
-		query = strings.ToLower(query)
-	}
-
 	var matches []RowMatch
-	start := 0
-	matchIdx := 0
-	for {
-		idx := strings.Index(searchIn[start:], query)
-		if idx == -1 {
-			break
-		}
-		col := start + idx
-
-		// Determine if this is the current match by index
-		isCurrent := isCursorRow && matchIdx == currentIdx
-
+	for matchIdx, sm := range findSearchMatches(text, m.searchQuery, true) {
 		matches = append(matches, RowMatch{
-			Col:       col,
-			Len:       len(m.searchQuery),
-			IsCurrent: isCurrent,
+			Col:       sm.start,
+			Len:       sm.end - sm.start,
+			IsCurrent: isCursorRow && matchIdx == currentIdx,
 		})
-		start = col + 1 // Move past this match to find overlapping matches
-		matchIdx++
 	}
-
 	return matches
 }
 

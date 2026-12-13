@@ -1680,3 +1680,40 @@ func TestSearch_NextMatch_LandsOnCorrectCommentLine(t *testing.T) {
 	assert.Equal(t, 1, matchedRow.commentLineIndex,
 		"should land on line index 1 which contains 'target'")
 }
+
+// Lowercasing U+023A grows it from two bytes to three, so offsets found in a
+// lowercased copy run past the original text. Matches must be byte ranges in
+// the original text (RVW 1797151830913).
+func TestFindSearchMatches_LowercaseChangesByteLength(t *testing.T) {
+	text := "ȺȺȺx.go"
+	matches := findSearchMatches(text, "go", true)
+	if assert.Len(t, matches, 1) {
+		assert.Equal(t, "go", text[matches[0].start:matches[0].end])
+	}
+
+	// A lowercase query matches the uppercase runes, with the text's own length.
+	matches = findSearchMatches(text, "ⱥ", false)
+	if assert.Len(t, matches, 3) {
+		assert.Equal(t, "Ⱥ", text[matches[1].start:matches[1].end])
+	}
+
+	// Case-sensitive queries keep exact matching.
+	assert.Empty(t, findSearchMatches(text, "GO", true))
+	assert.Len(t, findSearchMatches("aaa", "aa", true), 2)
+	assert.Len(t, findSearchMatches("aaa", "aa", false), 1)
+}
+
+func TestHighlightSearch_LowercaseChangesByteLength(t *testing.T) {
+	m := makeSearchTestModel([]string{"ȺȺȺx.go"})
+	m.searchQuery = "go"
+	assert.NotPanics(t, func() {
+		out := m.highlightSearchInVisibleStyled("ȺȺȺx.go", true, 0, 0, 0, nil)
+		assert.Contains(t, out, "ȺȺȺx.")
+	})
+	matches := m.findMatchesInText("ȺȺȺx.go", true, 0)
+	if assert.Len(t, matches, 1) {
+		assert.Equal(t, 8, matches[0].Col)
+		assert.Equal(t, 2, matches[0].Len)
+	}
+	assert.Len(t, m.findMatchColsOnRowSide(0, 0), 1)
+}
