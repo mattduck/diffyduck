@@ -29,7 +29,10 @@ func BuildSnapshotHistory(g git.Git, infos []git.SnapshotInfo, baseSHA string, p
 	if len(infos) == 0 {
 		return nil, nil
 	}
-	untracked := untrackedSet(g, allMode)
+	untracked, err := untrackedSet(g, allMode)
+	if err != nil {
+		return nil, fmt.Errorf("snapshot history not shown: %w", err)
+	}
 
 	var commits []sidebyside.CommitSet
 	var wtErr error
@@ -123,20 +126,23 @@ func snapshotCommit(info sidebyside.CommitInfo, files []sidebyside.FilePair, tru
 // untrackedSet returns the repo-relative paths git doesn't track now, or nil
 // in allMode (snapshots hold every file, via git add -A, and outside --all
 // the untracked ones are left out of the snapshot diffs). A failed listing
-// leaves nothing out.
-func untrackedSet(g git.Git, allMode bool) map[string]bool {
+// is an error: going on without it would show untracked files outside --all.
+func untrackedSet(g git.Git, allMode bool) (map[string]bool, error) {
 	if allMode {
-		return nil
+		return nil, nil
 	}
 	files, err := g.ListUntrackedFiles()
-	if err != nil || len(files) == 0 {
-		return nil
+	if err != nil {
+		return nil, fmt.Errorf("listing untracked files: %w", err)
+	}
+	if len(files) == 0 {
+		return nil, nil
 	}
 	set := make(map[string]bool, len(files))
 	for _, f := range files {
 		set[f] = true
 	}
-	return set
+	return set, nil
 }
 
 // snapshotDiffFiles diffs two snapshot trees, limited to pathspec, and

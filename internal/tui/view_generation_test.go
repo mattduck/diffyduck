@@ -367,13 +367,17 @@ func TestSnapshotDiffFiles_LeavesOutUntracked(t *testing.T) {
 		untracked: []string{"u.go"}}
 	g.names = "f.go\x00u.go\x00"
 
-	files, _, err := snapshotDiffFiles(g, "s1", "s2", nil, untrackedSet(g, false))
+	untracked, err := untrackedSet(g, false)
+	require.NoError(t, err)
+	files, _, err := snapshotDiffFiles(g, "s1", "s2", nil, untracked)
 	require.NoError(t, err)
 	require.Len(t, files, 1)
 	assert.Equal(t, "b/f.go", files[0].NewPath)
 	assert.Equal(t, []string{"--", ":(top,literal)f.go"}, g.diffArgs[len(g.diffArgs)-1])
 
-	files, _, err = snapshotDiffFiles(g, "s1", "s2", nil, untrackedSet(g, true))
+	untracked, err = untrackedSet(g, true)
+	require.NoError(t, err)
+	files, _, err = snapshotDiffFiles(g, "s1", "s2", nil, untracked)
 	require.NoError(t, err)
 	assert.Len(t, files, 2)
 }

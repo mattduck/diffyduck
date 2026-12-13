@@ -392,9 +392,11 @@ type Model struct {
 	spinnerTicking bool              // true if a spinner tick chain is already running
 
 	// Startup loading - prefetch content for all supported files on startup
-	startupQueue      []int // file indices waiting to be loaded on startup
-	startupInFlight   int   // number of files currently being fetched
-	startupQueuedInit bool  // true once startup queue has been initialized
+	startupQueue []int // file indices waiting to be loaded on startup
+	// startupInFlight holds the files the startup queue is loading: a
+	// slot is freed when that file's highlight arrives, not any file's.
+	startupInFlight   map[int]bool
+	startupQueuedInit bool // true once startup queue has been initialized
 
 	// Focus state - true when terminal has focus
 	focused bool
@@ -483,6 +485,10 @@ type Model struct {
 	// Cached view state for S-key toggle between normal and snapshot views
 	normalViewCommits   []sidebyside.CommitSet // base→WT commit(s)
 	snapshotViewCommits []sidebyside.CommitSet // snapshot view with R-key additions (nil = not yet built)
+	// deferredHistory is a timeline that arrived while a comment editor was
+	// open: swapping it in would drop the draft, so it waits until no
+	// editor is open (releaseDeferredHistory).
+	deferredHistory *SnapshotHistoryReadyMsg
 
 	// Help screen
 	helpMode   bool     // true when help screen is displayed
@@ -2829,14 +2835,20 @@ func (m *Model) insertSnapshotCommit(commit sidebyside.CommitSet) {
 	}
 	m.commitFileStarts = newStarts
 
-	// Shift file-indexed maps to account for prepended files, and the
-	// state of loads still in flight: the startup queue holds indices, and
-	// a result carries the prepend count it was asked under (fileIndexNow).
-	m.shiftFileIndexMaps(newFileCount)
-	m.truncatedFileCount += commit.TruncatedFileCount
-	for i := range m.startupQueue {
-		m.startupQueue[i] += newFileCount
+	// The active window's comment editor stays on its line; otherwise the
+	// window scrolls to the top to show the new snapshot. The cursor's
+	// identity is taken before the indices move.
+	editing := m.w().commentMode
+	var cursor cursorRowIdentity
+	if editing {
+		cursor = m.getCursorRowIdentity()
 	}
+
+	// Move everything that names an existing file or commit by index past
+	// the new ones. A result still in flight carries the prepend count it
+	// was asked under, and fileIndexNow moves it as it arrives.
+	m.shiftForPrepend(newFileCount, 1)
+	m.truncatedFileCount += commit.TruncatedFileCount
 	m.filesPrepended += newFileCount
 
 	// Match persisted comments for the new snapshot files
@@ -2848,10 +2860,17 @@ func (m *Model) insertSnapshotCommit(commit sidebyside.CommitSet) {
 	m.invalidateAllRowCaches()
 	m.calculateTotalLines()
 
-	// Scroll to top to show the new snapshot
+	if editing {
+		if cursor.fileIndex >= 0 {
+			cursor.fileIndex += newFileCount
+		}
+		if cursor.commitIndex >= 0 {
+			cursor.commitIndex++
+		}
+		m.adjustScrollToRow(m.findRowOrNearestAbove(cursor))
+		return
+	}
 	m.w().scroll = 0
-
-	// Highlight the new files asynchronously (they'll be highlighted via the normal flow)
 }
 
 // rebuildFilesFromCommits rebuilds m.files and m.commitFileStarts from m.commits.
@@ -2891,7 +2910,8 @@ func (m *Model) resetViewState() {
 
 	m.loadingFiles = make(map[int]time.Time)
 	m.startupQueue = nil
-	m.startupInFlight = 0
+	m.startupInFlight = nil
+	m.deferredHistory = nil
 
 	m.comments = make(map[commentKey][]*ticketdb.Comment)
 	m.loadedCommentIDs = make(map[string]bool)
@@ -3647,6 +3667,51 @@ func (m *Model) shiftFileIndexMapsFrom(fromIdx, delta int) {
 	if len(m.inlineDiffCache) > 0 {
 		m.inlineDiffCache = make(map[inlineDiffKey]inlineDiffResult)
 	}
+}
+
+// shiftForPrepend moves all state that names a file or commit by index
+// past files and commits newly put ahead of the existing ones
+// (insertSnapshotCommit): the file-indexed caches and comment threads, the
+// startup loads queued and in flight, move detection, and in each window the
+// narrow scope, the fold overrides and an open comment editor's line. Results
+// still in flight are moved as they arrive (fileIndexNow), not here.
+func (m *Model) shiftForPrepend(files, commits int) {
+	m.shiftFileIndexMaps(files)
+	for i := range m.startupQueue {
+		m.startupQueue[i] += files
+	}
+	m.startupInFlight = shiftIntKeys(m.startupInFlight, files)
+	m.moveDetectCommits = shiftIntKeys(m.moveDetectCommits, commits)
+	m.moveDetectResults = shiftIntKeys(m.moveDetectResults, commits)
+	for _, w := range m.windows {
+		if w.narrow.Active {
+			if w.narrow.CommitIdx >= 0 {
+				w.narrow.CommitIdx += commits
+			}
+			if w.narrow.FileIdx >= 0 {
+				w.narrow.FileIdx += files
+			}
+		}
+		w.fileFoldLevels = shiftIntKeys(w.fileFoldLevels, files)
+		w.commitFoldLevels = shiftIntKeys(w.commitFoldLevels, commits)
+		w.commitInfoExpanded = shiftIntKeys(w.commitInfoExpanded, commits)
+		if w.commentMode {
+			w.commentKey.fileIndex += files
+		}
+		w.rowsCacheValid = false
+	}
+}
+
+// shiftIntKeys returns m with every key moved by delta.
+func shiftIntKeys[V any](m map[int]V, delta int) map[int]V {
+	if len(m) == 0 || delta == 0 {
+		return m
+	}
+	out := make(map[int]V, len(m))
+	for k, v := range m {
+		out[k+delta] = v
+	}
+	return out
 }
 
 // shiftFileIndexMaps shifts all file-indexed map keys by the given offset.

@@ -102,7 +102,7 @@ func (m *Model) processStartupQueue() tea.Cmd {
 	var cmds []tea.Cmd
 
 	// Start loading files until we hit the concurrent limit or run out of queue
-	for m.startupInFlight < MaxStartupConcurrent && len(m.startupQueue) > 0 {
+	for len(m.startupInFlight) < MaxStartupConcurrent && len(m.startupQueue) > 0 {
 		// Pop first file from queue
 		fileIndex := m.startupQueue[0]
 		m.startupQueue = m.startupQueue[1:]
@@ -116,8 +116,14 @@ func (m *Model) processStartupQueue() tea.Cmd {
 		}
 
 		// Start fetching
+		if m.startupInFlight[fileIndex] {
+			continue // queued twice; its load is already running
+		}
 		if cmd := m.FetchFileContent(fileIndex); cmd != nil {
-			m.startupInFlight++
+			if m.startupInFlight == nil {
+				m.startupInFlight = make(map[int]bool)
+			}
+			m.startupInFlight[fileIndex] = true
 			m.markFileLoading(fileIndex)
 			cmds = append(cmds, cmd)
 		}
@@ -135,11 +141,15 @@ func (m *Model) processStartupQueue() tea.Cmd {
 	return tea.Batch(cmds...)
 }
 
-// onFileLoadComplete should be called when a file finishes loading.
-// It decrements the in-flight counter and starts the next file from the queue.
-func (m *Model) onStartupFileComplete() tea.Cmd {
-	if m.startupInFlight > 0 {
-		m.startupInFlight--
+// onStartupFileComplete is called when a file's highlight arrives. If the
+// startup queue was loading that file, its slot is freed and the next queued
+// file starts. A highlight asked for by another path (a snapshot's content,
+// an expand) frees nothing, so it can't start loads past
+// MaxStartupConcurrent.
+func (m *Model) onStartupFileComplete(fileIndex int) tea.Cmd {
+	if !m.startupInFlight[fileIndex] {
+		return nil
 	}
+	delete(m.startupInFlight, fileIndex)
 	return m.processStartupQueue()
 }

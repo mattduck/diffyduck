@@ -4334,10 +4334,10 @@ func TestSnapshotCreatedMsg_Success(t *testing.T) {
 	require.Len(t, result.snapshots, 1)
 	assert.Equal(t, "deadbeef1234567890abcdef1234567890abcdef", result.snapshots[0])
 
-	// Should update the first commit's info (SHA truncated to 7 chars)
-	assert.Equal(t, "deadbee", result.commits[0].Info.SHA)
-	assert.Equal(t, "dfd: baseabc @ Feb 5 09:15", result.commits[0].Info.Subject)
-	assert.Equal(t, "Feb 5 09:15", result.commits[0].Info.Date)
+	// The shown entry is not relabelled with the new snapshot (8726708):
+	// it wasn't diffed against it.
+	assert.Empty(t, result.commits[0].Info.SHA)
+	assert.Equal(t, "initial diff", result.commits[0].Info.Subject)
 }
 
 func TestSnapshotCreatedMsg_Error(t *testing.T) {
@@ -4356,26 +4356,6 @@ func TestSnapshotCreatedMsg_Error(t *testing.T) {
 	assert.False(t, result.autoSnapshots)
 	// Should not append anything to snapshots list
 	assert.Empty(t, result.snapshots)
-}
-
-func TestSnapshotCreatedMsg_ShortSHA(t *testing.T) {
-	snapshotCommit := sidebyside.CommitSet{Info: sidebyside.CommitInfo{}, IsSnapshot: true}
-	m := NewWithCommits([]sidebyside.CommitSet{snapshotCommit},
-		WithAutoSnapshots(true), WithShowSnapshots(true), WithGit(&git.MockGit{}),
-		WithSnapshotViewCommits([]sidebyside.CommitSet{snapshotCommit}),
-	)
-
-	msg := SnapshotCreatedMsg{
-		SHA:     "abc12", // shorter than 7 chars
-		Subject: "short",
-		Date:    "Feb 5 09:15",
-	}
-
-	newModel, _ := m.Update(msg)
-	result := newModel.(Model)
-
-	// SHA should be used as-is (no panic on short string)
-	assert.Equal(t, "abc12", result.commits[0].Info.SHA)
 }
 
 func TestSnapshotCreatedMsg_SkipsUpdateWhenSHAAlreadySet(t *testing.T) {

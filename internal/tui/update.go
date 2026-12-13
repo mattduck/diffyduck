@@ -27,7 +27,8 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case tea.KeyMsg:
-		return m.handleKeyMsg(msg)
+		nm, cmd := m.handleKeyMsg(msg)
+		return releaseDeferredHistory(nm, cmd)
 
 	case tea.MouseMsg:
 		// Any mouse activity implies we're focused (fixes tmux pane click not sending FocusMsg)
@@ -165,7 +166,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 		// Check if there are more files to load from startup queue
 		var cmds []tea.Cmd
-		if cmd := m.onStartupFileComplete(); cmd != nil {
+		if cmd := m.onStartupFileComplete(msg.FileIndex); cmd != nil {
 			cmds = append(cmds, cmd)
 		}
 		if cmd := m.startSpinnerIfNeeded(); cmd != nil {
@@ -255,17 +256,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, m.buildSnapshotHistoryCmd()
 		}
 
-		// Update the first commit's info if already in snapshot view
-		if m.showSnapshots && len(m.commits) > 0 && m.commits[0].IsSnapshot && m.commits[0].Info.SHA == "" {
-			if len(msg.SHA) > 7 {
-				m.commits[0].Info.SHA = msg.SHA[:7]
-			} else {
-				m.commits[0].Info.SHA = msg.SHA
-			}
-			m.commits[0].Info.Subject = msg.Subject
-			m.commits[0].Info.Date = msg.Date
-			m.invalidateAllRowCaches()
-		}
+		// A timeline already shown keeps its entries as they are. Its
+		// working-tree entry was diffed against a temporary snapshot, not
+		// this one, so it isn't labelled with this snapshot's SHA: its
+		// content and its comments' anchors would name another tree.
 		return m, nil
 
 	case SnapshotDiffReadyMsg:
@@ -362,6 +356,13 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, m.clearStatusAfter(now)
 
 	case SnapshotHistoryReadyMsg:
+		if m.anyCommentEditorOpen() {
+			// Swapping the view would drop the draft: wait until the
+			// editor closes (releaseDeferredHistory). A later timeline
+			// replaces this one.
+			m.deferredHistory = &msg
+			return m, nil
+		}
 		m.logf("SnapshotHistoryReadyMsg: err=%v commits=%d showSnapshots=%v gen=%d/%d", msg.Err, len(msg.Commits), m.showSnapshots, msg.Gen, m.reloadGen)
 		// Built for a view since replaced (R, or s back to the normal view):
 		// installing it would undo that.
@@ -411,7 +412,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			// Capture cursor identity before content changes the row layout
 			identity := m.getCursorRowIdentity()
 
-			for _, fc := range msg.Contents {
+			matched := 0
+			for i := range msg.Contents {
+				fc := &msg.Contents[i]
 				fc.FileIndex = m.fileIndexNow(fc.FileIndex, msg.Prepended)
 				if fc.FileIndex >= 0 && fc.FileIndex < len(m.files) {
 					m.files[fc.FileIndex].OldContent = fc.OldContent
@@ -419,6 +422,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					m.files[fc.FileIndex].ContentTruncated = fc.ContentTruncated
 					m.files[fc.FileIndex].OldContentTruncated = fc.OldTruncated
 					m.files[fc.FileIndex].NewContentTruncated = fc.NewTruncated
+					// As FileContentLoadedMsg: a comment past the last
+					// hunk matches only against the full content.
+					matched += m.matchCommentsForLoadedContent(fc.FileIndex)
 				}
 			}
 			m.calculateTotalLines()
@@ -426,6 +432,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			// Preserve scroll position
 			newRowIdx := m.findRowOrNearestAbove(identity)
 			m.adjustScrollToRow(newRowIdx)
+			if matched > 0 {
+				m.rebuildAllRowCachesPreservingCursor()
+			}
 
 			// Highlight the files this batch filled. Not every file: one
 			// whose content hasn't loaded would get an empty highlight,
@@ -3050,7 +3059,12 @@ func (m *Model) handleSnapshot() tea.Cmd {
 
 		// The incremental diff, compared as the timeline is: limited to the
 		// CLI's paths, and outside --all without untracked files.
-		files, truncated, err := snapshotDiffFiles(gitClient, prevSnapshot, newSnapshot, pathspec, untrackedSet(gitClient, allMode))
+		untracked, err := untrackedSet(gitClient, allMode)
+		if err != nil {
+			ready.Err = err
+			return ready
+		}
+		files, truncated, err := snapshotDiffFiles(gitClient, prevSnapshot, newSnapshot, pathspec, untracked)
 		if err != nil {
 			ready.Err = err
 			return ready
@@ -3062,11 +3076,39 @@ func (m *Model) handleSnapshot() tea.Cmd {
 			return ready
 		}
 
-		// Create the commit set using the commit message (single source of truth)
-		ready.CommitSet = snapshotCommit(sidebyside.CommitInfo{Subject: message, Date: dateStr},
+		// Create the commit set using the commit message (single source of
+		// truth). The entry names its snapshot as the timeline's entry for
+		// it does (BuildSnapshotHistory), so a comment on it is anchored
+		// to the snapshot, and the same way when the timeline is rebuilt.
+		ready.CommitSet = snapshotCommit(sidebyside.CommitInfo{SHA: shortSHA(newSnapshot), Subject: message, Date: dateStr},
 			files, truncated, sidebyside.CommitFileHeaders, prevSnapshot, newSnapshot)
 		return ready
 	}
+}
+
+// anyCommentEditorOpen reports whether a window is editing a comment.
+func (m Model) anyCommentEditorOpen() bool {
+	for _, w := range m.windows {
+		if w.commentMode {
+			return true
+		}
+	}
+	return false
+}
+
+// releaseDeferredHistory applies a snapshot timeline that arrived while a
+// comment editor was open (SnapshotHistoryReadyMsg), once a key has closed
+// the last open editor. The timeline's generation is checked as on arrival,
+// so one built for a view replaced since is still dropped.
+func releaseDeferredHistory(nm tea.Model, cmd tea.Cmd) (tea.Model, tea.Cmd) {
+	m, ok := nm.(Model)
+	if !ok || m.deferredHistory == nil || m.anyCommentEditorOpen() {
+		return nm, cmd
+	}
+	msg := *m.deferredHistory
+	m.deferredHistory = nil
+	nm, swap := m.Update(msg)
+	return nm, tea.Batch(cmd, swap)
 }
 
 // shortSHA returns the first 7 characters of sha, for messages.
