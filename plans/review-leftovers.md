@@ -130,7 +130,7 @@ re-raise a won't-fix whose recorded reasoning holds.
 
 - r1 — log parsing and log/show counts (A, B) — done
 - r2 — FIFOs, paths and the git environment (C, D, I) — done
-- r3 — PR cache (E) — open
+- r3 — PR cache (E) — done
 - r4 — snapshot index shifts, anchors and drafts (F) — open
 - r5 — snapshot races, reload identity, comment matching (G, H, J) — open
 
@@ -151,3 +151,12 @@ re-raise a won't-fix whose recorded reasoning holds.
 - DECISION: `dfd status -S` reads a symlink as its link text (as git diffs it) and opens files O_NOFOLLOW; control characters in printed paths are Go-quoted; search folds text once with an offset map (linear).
 - Not tested: the O_NOFOLLOW symlink-swap race.
 - Moved to r3 as a new RND item: an untracked symlink to a FIFO still hangs `dfd status` inside git's `diff --no-index`.
+
+### r3 handover
+
+- Commits: 147247f (untracked symlink to a FIFO), ea86f2f (PR cache, D6, shallow clone), 50126f6 (sol review fixes). Review rvw-20261213-0932: 9 findings, 7 fixed, 2 left open.
+- Fixed 7764363, 2925033, 2925623, 2925902, 5855566 and r2's FIFO symlink item. Won't-fix per D6: the extra fetch through a second remote (reason in ea86f2f).
+- DECISION D6: `lookup_repos` optional cache field (no version bump); Load accepts the recorded head/base from any remote's PR refs. A racing refresh ends as a cache miss rather than a record mixing two fetches' head and base. Other names of a repo match only when the forge redirected; a repo that took an old name gets its own entry.
+- DECISION: `DiffNewFile` builds an untracked symlink's diff from its link text (git's `diff --no-index` itself hangs on a symlink to a FIFO). Shallow clones deepen by 64, 512, 4096, then fail with an `--unshallow` hint.
+- Not checked: deepening against real GitHub (file:// only), a real gh rename redirect.
+- Left open for Matt: 1797154589376 (a part-way deepen, or any shallow clone, can find an older common ancestor than the real merge base; pre-existing, needs design), 1797154590124 (swapping a file for a FIFO symlink between Lstat and git's read still hangs `dfd status`; needs reading in Go or a timeout). IDs in scope rvw-20261213-0932.
