@@ -63,3 +63,53 @@ done
 		t.Errorf("COMPREPLY parsed as %q, want %q", got, wantWords)
 	}
 }
+
+// AssertBashEscapedPrefix runs the completion function twice, as two Tab
+// presses would: once on a prefix, and again on the escaped common prefix
+// readline inserted from the first reply (release\&). The second run must
+// still offer both candidates, and pass __complete the unescaped word.
+func AssertBashEscapedPrefix(t *testing.T, script, bin, fn string) {
+	t.Helper()
+	bash, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skip("bash not available")
+	}
+	dir := t.TempDir()
+	scriptPath := filepath.Join(dir, "completion.bash")
+	if err := os.WriteFile(scriptPath, []byte(script), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	driver := `source "$1"
+` + bin + `() { printf '%s\n' "${@: -1}" >> args; printf '%s\n' 'release&one' 'release&two'; }
+COMP_WORDS=(` + bin + ` rel)
+COMP_CWORD=1
+` + fn + `
+printf 'first:%s\n' "${COMPREPLY[@]}"
+COMP_WORDS=(` + bin + ` 'release\&')
+` + fn + `
+for e in "${COMPREPLY[@]}"; do
+    eval "set -- $e"
+    printf 'second:%s\n' "$1"
+done
+`
+	cmd := exec.Command(bash, "--norc", "--noprofile", "-c", driver, "driver", scriptPath)
+	cmd.Dir = dir
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("bash: %v\n%s", err, out)
+	}
+	want := `first:release\&one
+first:release\&two
+second:release&one
+second:release&two`
+	if got := strings.TrimRight(string(out), "\n"); got != want {
+		t.Errorf("completion output:\n%s\nwant:\n%s", got, want)
+	}
+	args, err := os.ReadFile(filepath.Join(dir, "args"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.TrimRight(string(args), "\n"); got != "rel\nrelease&" {
+		t.Errorf("__complete got current words %q, want [rel release&]", got)
+	}
+}

@@ -268,7 +268,7 @@ func formatViolationBlock(v scanner.Violation, cfg *rpconfig.Config, displayRoot
 	fmt.Fprintf(&b, "%s\n", labelVal("Rule:", "   ")+ruleVal)
 
 	// File line.
-	displayPath := relTo(displayRoot, v.File)
+	displayPath := terminalPath(relTo(displayRoot, v.File))
 	fmt.Fprintf(&b, "%s\n", labelVal("File:", "   ")+styleViolationPath(displayPath, v.Line, vs))
 
 	// Code context.
@@ -984,7 +984,7 @@ func printRuleFileGroups(w io.Writer, groups []ruleFileGroup, vs violationStyles
 		fmt.Fprintf(w, "Rule: %s\n", ruleIDStyled(g.rule, vs))
 		fmt.Fprintln(w, "Files:")
 		for _, f := range g.files {
-			fmt.Fprintf(w, "  %s\n", f)
+			fmt.Fprintf(w, "  %s\n", terminalPath(f))
 		}
 		desc := strings.TrimSpace(g.rule.Description)
 		if desc == "" {
@@ -1654,10 +1654,12 @@ func relTo(root, path string) string {
 	// a -config path through a directory link, or a root under /tmp on macOS
 	// (a link to /private/tmp) against paths git printed resolved. Compare
 	// the resolved root with the resolved directory of path (not path
-	// itself, so a symlinked file keeps its own name).
+	// itself, so a symlinked file keeps its own name). The directory may be
+	// gone (a path from history that the checkout no longer has), so it is
+	// resolved through its deepest existing ancestor.
 	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 		if rr, err := filepath.EvalSymlinks(root); err == nil {
-			if rd, err := filepath.EvalSymlinks(filepath.Dir(abs)); err == nil {
+			if rd, err := evalExistingSymlinks(filepath.Dir(abs)); err == nil {
 				if r2, err := filepath.Rel(rr, filepath.Join(rd, filepath.Base(abs))); err == nil {
 					rel = r2
 				}
@@ -1665,6 +1667,41 @@ func relTo(root, path string) string {
 		}
 	}
 	return filepath.ToSlash(rel)
+}
+
+// evalExistingSymlinks is filepath.EvalSymlinks for an absolute path that may
+// not exist: it resolves the deepest ancestor that does and appends the rest
+// unchanged.
+func evalExistingSymlinks(path string) (string, error) {
+	var missing []string
+	for {
+		resolved, err := filepath.EvalSymlinks(path)
+		if err == nil {
+			for i := len(missing) - 1; i >= 0; i-- {
+				resolved = filepath.Join(resolved, missing[i])
+			}
+			return resolved, nil
+		}
+		parent := filepath.Dir(path)
+		if parent == path {
+			return "", err
+		}
+		missing = append(missing, filepath.Base(path))
+		path = parent
+	}
+}
+
+// terminalPath returns path as it can be printed to a terminal: unchanged,
+// or Go-quoted when it holds a control character, so a newline in a name
+// can't make one path read as two and an escape sequence can't reach the
+// terminal. JSON output keeps the raw name.
+func terminalPath(path string) string {
+	for _, r := range path {
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r < 0xa0) {
+			return strconv.Quote(path)
+		}
+	}
+	return path
 }
 
 func pluralS(n int) string {

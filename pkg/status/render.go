@@ -111,8 +111,8 @@ func BuildFileChanges(
 
 // fileChangeFromDiff creates a FileChange from a diff.File.
 func fileChangeFromDiff(f diff.File) FileChange {
-	oldPath := strings.TrimPrefix(f.OldPath, "a/")
-	newPath := strings.TrimPrefix(f.NewPath, "b/")
+	oldPath := diffHeaderPath(f.OldPath, "a/")
+	newPath := diffHeaderPath(f.NewPath, "b/")
 
 	fc := FileChange{
 		Path:     newPath,
@@ -147,8 +147,8 @@ func computeSymbols(
 	isStaged bool,
 	maxSymbols int,
 ) []SymbolLine {
-	newPath := strings.TrimPrefix(f.NewPath, "b/")
-	oldPath := strings.TrimPrefix(f.OldPath, "a/")
+	newPath := diffHeaderPath(f.NewPath, "b/")
+	oldPath := diffHeaderPath(f.OldPath, "a/")
 
 	// Determine which path to use for language detection
 	langPath := newPath
@@ -421,6 +421,11 @@ func renderFileLine(b *strings.Builder, fc FileChange, prefix string) {
 // styleFilePath styles a file path: directory part in fg=7, basename underlined
 // in the color matching the change type.
 func styleFilePath(path, status string) string {
+	// A name holding a control character prints quoted, whole, so a newline
+	// can't split it into what looks like two entries.
+	if q := displayPath(path); q != path {
+		path = q
+	}
 	dir := filepath.Dir(path)
 	base := filepath.Base(path)
 
@@ -688,6 +693,23 @@ func ReadWorkingFile(workDir string) func(path string) (string, error) {
 		}
 		return string(data), nil
 	}
+}
+
+// diffHeaderPath returns the real repo-relative name from a path the diff
+// parser took from a header line: git C-quotes a name holding a control
+// character, a quote or (under core.quotePath) a non-ASCII byte, and ends a
+// ---/+++ name containing a space with a tab.
+func diffHeaderPath(p, prefix string) string {
+	if p == "/dev/null" {
+		return p
+	}
+	p = strings.TrimSuffix(p, "\t")
+	if len(p) >= 2 && p[0] == '"' {
+		if u, err := strconv.Unquote(p); err == nil {
+			p = u
+		}
+	}
+	return strings.TrimPrefix(p, prefix)
 }
 
 // displayPath returns path as it can be printed to a terminal: unchanged,

@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/mattduck/diffyduck/pkg/diff"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -264,4 +265,29 @@ func TestFormatStats(t *testing.T) {
 		stripped := stripANSI(formatStats(tt.added, tt.removed))
 		assert.Equal(t, tt.want, stripped)
 	}
+}
+
+// A tracked name git C-quotes in the diff header (here, one holding a
+// newline, whose ---/+++ lines also end in a tab) is its real name, not a
+// rename between two quoted strings, and prints quoted on one line
+// (RVW 1797092725570).
+func TestBuildFileChanges_QuotedHeaderPath(t *testing.T) {
+	raw := "diff --git \"a/draft\\n  review.go\" \"b/draft\\n  review.go\"\n" +
+		"index 2a93cde..1920cdb 100644\n" +
+		"--- \"a/draft\\n  review.go\"\t\n" +
+		"+++ \"b/draft\\n  review.go\"\t\n" +
+		"@@ -1 +1,2 @@\n package a\n+// x\n"
+	parsed, err := diff.Parse(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	changes := BuildFileChanges(parsed, nil, nil, nil, false, 0)
+	if assert.Len(t, changes, 1) {
+		assert.Equal(t, "draft\n  review.go", changes[0].Path)
+		assert.Equal(t, "~", changes[0].Status)
+		assert.Empty(t, changes[0].OldPath)
+	}
+	out := stripANSI(Render("", "", "", nil, changes, nil, nil))
+	assert.Contains(t, out, `"draft\n  review.go"`)
+	assert.NotContains(t, out, "\n  review.go")
 }

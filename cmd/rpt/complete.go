@@ -283,13 +283,28 @@ const bashCompletionScript = `# rpt bash completion
 # Install: eval "$(rpt completion bash)"
 # Or:      rpt completion bash > /etc/bash_completion.d/rpt
 
+# _rpt_dequote sets REPLY to $1 with its backslash escapes removed
+# (release\& -> release&), without eval. Other shell quoting is left as is.
+_rpt_dequote() {
+    local s=$1 out= i
+    for ((i = 0; i < ${#s}; i++)); do
+        [[ ${s:i:1} == \\ ]] && ((i++))
+        out+=${s:i:1}
+    done
+    REPLY=$out
+}
+
 _rpt_completions() {
     COMP_WORDBREAKS="${COMP_WORDBREAKS//=/}"
 
+    # COMP_WORDS holds the words as typed, so a candidate this function
+    # inserted quoted (release\&) is still escaped on the next Tab. Undo
+    # the escapes before matching, here and in __complete.
     local words=()
     local i
     for ((i = 1; i <= COMP_CWORD; i++)); do
-        words+=("${COMP_WORDS[$i]}")
+        _rpt_dequote "${COMP_WORDS[$i]}"
+        words+=("$REPLY")
     done
 
     # Read the candidates a line at a time and prefix-filter them here.
@@ -298,7 +313,8 @@ _rpt_completions() {
     # Readline inserts a candidate as it stands, so quote each one with
     # %q: a tag named 'release&candidate' would otherwise be shell syntax
     # once inserted.
-    local cur="${COMP_WORDS[$COMP_CWORD]}"
+    _rpt_dequote "${COMP_WORDS[$COMP_CWORD]}"
+    local cur=$REPLY
     local c
     COMPREPLY=()
     while IFS= read -r c; do

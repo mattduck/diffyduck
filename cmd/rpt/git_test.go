@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/mattduck/diffyduck/pkg/gitenv"
 	"github.com/mattduck/diffyduck/pkg/gitls"
+	"github.com/mattduck/diffyduck/pkg/rpconfig"
 )
 
 // clearRepoVars unsets the inherited repo-location variables for the test, so
@@ -310,5 +312,40 @@ func TestDiffedFilesHonoursUserGitDirAndWorkTree(t *testing.T) {
 				t.Errorf("show HEAD = %q, want %q (A's commit)", rels(t, root, got), want)
 			}
 		})
+	}
+}
+
+// A config directory reached through a symlink (alias -> .) still scopes a
+// path from history whose directory the checkout no longer has: the missing
+// directory resolves through its deepest existing ancestor (RVW 1797098285191).
+func TestRelToThroughSymlinkWithMissingDirectory(t *testing.T) {
+	dir := t.TempDir()
+	if r, err := filepath.EvalSymlinks(dir); err == nil {
+		dir = r
+	}
+	if err := os.Symlink(".", filepath.Join(dir, "alias")); err != nil {
+		t.Fatal(err)
+	}
+	alias := filepath.Join(dir, "alias")
+	if got := relTo(alias, filepath.Join(dir, "src", "deep", "a.go")); got != "src/deep/a.go" {
+		t.Errorf("relTo(alias, missing src/deep/a.go) = %q, want src/deep/a.go", got)
+	}
+	if got := relTo(alias, filepath.Join(dir, "a.go")); got != "a.go" {
+		t.Errorf("relTo(alias, a.go) = %q, want a.go", got)
+	}
+}
+
+// A path holding a newline prints quoted on one line, not as two entries
+// (RVW 1797092725570).
+func TestPrintRuleFileGroupsQuotesControlCharacters(t *testing.T) {
+	groups := []ruleFileGroup{{
+		rule:  rpconfig.Rule{Code: "x", Description: "d"},
+		files: []string{"draft\n  review.go", "ok.go"},
+	}}
+	var buf bytes.Buffer
+	printRuleFileGroups(&buf, groups, defaultViolationStyles(colorNever))
+	want := "Rule: x\nFiles:\n  \"draft\\n  review.go\"\n  ok.go\nCheck: d\n"
+	if buf.String() != want {
+		t.Errorf("got %q, want %q", buf.String(), want)
 	}
 }
