@@ -10,6 +10,7 @@ import (
 	"github.com/mattduck/diffyduck/pkg/config"
 	"github.com/mattduck/diffyduck/pkg/diff"
 	"github.com/mattduck/diffyduck/pkg/git"
+	"github.com/mattduck/diffyduck/pkg/sidebyside"
 	"github.com/mattduck/diffyduck/pkg/untracked"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -221,4 +222,15 @@ func TestRun_OnlySkippedKeepsSnapshotWarning(t *testing.T) {
 	require.NoError(t, err)
 	assert.Contains(t, string(got), "reading snapshot history failed")
 	assert.Contains(t, string(got), "node_modules/ (1 untracked file skipped)")
+}
+
+// Notices alone are printed without the TUI, unless it has a snapshot to
+// take or to show.
+func TestOnlySkippedToShow(t *testing.T) {
+	skipped := []sidebyside.CommitSet{{SkippedNotices: []string{"node_modules/ (3 untracked files skipped)"}}}
+	changed := []sidebyside.CommitSet{{Files: make([]sidebyside.FilePair, 1)}}
+	assert.True(t, onlySkippedToShow(skipped, nil, false))
+	assert.False(t, onlySkippedToShow(skipped, nil, true), "the first snapshot is still to be taken")
+	assert.False(t, onlySkippedToShow(skipped, changed, false), "there is snapshot history to show")
+	assert.False(t, onlySkippedToShow(changed, nil, false))
 }

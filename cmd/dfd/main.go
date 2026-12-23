@@ -1125,7 +1125,7 @@ func run() error {
 		fmt.Println("No changes")
 		return nil
 	}
-	if len(commits) == 1 && len(commits[0].Files) == 0 && len(snapshotViewCommits) == 0 {
+	if onlySkippedToShow(commits, snapshotViewCommits, autoSnapshots) {
 		// Nothing to open the TUI on but the notices.
 		if snapshotWarning != "" {
 			fmt.Fprintln(os.Stderr, snapshotWarning)
@@ -1975,6 +1975,13 @@ func skippedNotices(l untracked.Listing) []string {
 		notices[i] = s.Notice()
 	}
 	return notices
+}
+
+// onlySkippedToShow reports whether the diff holds nothing but notices of
+// skipped files, so they can be printed without opening the TUI. With
+// autoSnapshots the TUI opens anyway, since it is what takes the snapshot.
+func onlySkippedToShow(commits, snapshotView []sidebyside.CommitSet, autoSnapshots bool) bool {
+	return len(commits) == 1 && len(commits[0].Files) == 0 && len(snapshotView) == 0 && !autoSnapshots
 }
 
 // skippedSummary returns one line about the untracked directories left out of
