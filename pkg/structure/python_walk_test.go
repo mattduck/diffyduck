@@ -1,8 +1,12 @@
 package structure
 
 import (
+	"encoding/json"
 	"fmt"
 	"math/rand"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -134,4 +138,55 @@ func TestPythonExtractor_SyntaxErrors(t *testing.T) {
 	for _, s := range []string{"", "x = (\ndef f():\n    pass\n", "foo(a, def f(): pass)\n", "@d\nx = 1\n", "@d\n", "class\n", "def (a): pass\n"} {
 		comparePythonWalks(t, parser, s)
 	}
+}
+
+// TestPythonParents_MatchGrammar checks pythonParents against the node types of
+// the grammar version in go.mod: it must hold exactly those that can have a
+// definition below them. A grammar update that adds a compound statement fails
+// here, where the walk would otherwise miss the definitions inside it.
+func TestPythonParents_MatchGrammar(t *testing.T) {
+	// The file is part of the grammar's module, but isn't compiled into it.
+	dir, err := exec.Command("go", "list", "-m", "-f", "{{.Dir}}", "github.com/tree-sitter/tree-sitter-python").Output()
+	require.NoError(t, err)
+	data, err := os.ReadFile(filepath.Join(strings.TrimSpace(string(dir)), "src", "node-types.json"))
+	require.NoError(t, err)
+
+	type ref struct{ Type string }
+	type children struct{ Types []ref }
+	var nodes []struct {
+		Type     string
+		Fields   map[string]children
+		Children children
+		Subtypes []ref // set on supertypes, which stand for any of these
+	}
+	require.NoError(t, json.Unmarshal(data, &nodes))
+
+	// Definitions, then whatever can have one of those as a child, and so on.
+	holds := map[string]bool{}
+	for kind := range pythonStructuralTypes {
+		holds[kind] = true
+	}
+	supertypes := map[string]bool{}
+	for grew := true; grew; {
+		grew = false
+		for _, n := range nodes {
+			below := append(append([]ref{}, n.Children.Types...), n.Subtypes...)
+			for _, field := range n.Fields {
+				below = append(below, field.Types...)
+			}
+			supertypes[n.Type] = len(n.Subtypes) > 0
+			for _, child := range below {
+				if holds[child.Type] && !holds[n.Type] {
+					holds[n.Type] = true
+					grew = true
+				}
+			}
+		}
+	}
+	for kind := range holds {
+		if supertypes[kind] {
+			delete(holds, kind) // never a node in a tree
+		}
+	}
+	require.Equal(t, holds, pythonParents)
 }

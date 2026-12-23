@@ -28,7 +28,7 @@ func (p *pythonExtractor) Extract(tree *tree_sitter.Tree, content []byte) []Entr
 // pythonParents are the nodes that can have a definition somewhere below them:
 // blocks, compound statements and their clauses. Expressions and simple
 // statements can't, and are most of the tree. If a new version of the grammar
-// adds one, it must be added here.
+// adds one, it must be added here; TestPythonParents_MatchGrammar checks.
 var pythonParents = map[string]bool{
 	"module":               true,
 	"block":                true,

@@ -48,6 +48,7 @@ func TestGetLineSpans_EveryLine(t *testing.T) {
 			m.highlightFileSync(0)
 			fh := m.highlightSpans[0]
 			require.NotEmpty(t, fh.OldSpans)
+			require.Equal(t, text == "", len(fh.NewSpans) == 0, "new side has spans unless it is empty")
 			for n := range newLines {
 				assert.Equal(t, slowLineSpans(newLines, fh.NewSpans, n+1), m.getLineSpans(0, n+1, false), "new line %d", n+1)
 			}
