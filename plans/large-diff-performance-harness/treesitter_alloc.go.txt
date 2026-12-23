@@ -1,0 +1,10 @@
+package highlight
+
+/*
+#cgo darwin LDFLAGS: -Wl,-undefined,dynamic_lookup
+extern void ts_set_allocator(void*(*)(__SIZE_TYPE__), void*(*)(__SIZE_TYPE__,__SIZE_TYPE__), void*(*)(void*,__SIZE_TYPE__), void(*)(void*));
+static void zz_libc_alloc(void) { ts_set_allocator(0,0,0,0); }
+*/
+import "C"
+
+func useLibcAlloc() { C.zz_libc_alloc() }

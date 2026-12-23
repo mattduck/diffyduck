@@ -1,0 +1,51 @@
+package tui
+
+import (
+	"fmt"
+	"os"
+	"testing"
+	"time"
+
+	tea "github.com/charmbracelet/bubbletea"
+)
+
+func foldKey(m Model, k tea.KeyType, label string) Model {
+	s := time.Now()
+	c := perfRebuilds
+	nm, _ := m.Update(tea.KeyMsg{Type: k})
+	m = nm.(Model)
+	u := time.Since(s)
+	_ = m.View()
+	fmt.Printf("RESULT %-34s %-10v (+view %v) rebuilds=%d rows=%d\n", label, u.Round(time.Millisecond), (time.Since(s) - u).Round(time.Millisecond), perfRebuilds-c, m.w().totalLines)
+	return m
+}
+
+func TestFold(t *testing.T) {
+	perfPrealloc = os.Getenv("PREALLOC") != ""
+	if os.Getenv("THROTTLE") != "" {
+		perfThrottle = 100 * time.Millisecond
+	}
+	m := perfModel(t)
+	nm, cmd := m.Update(tea.WindowSizeMsg{Width: 200, Height: 60})
+	m = nm.(Model)
+	if os.Getenv("LOADED") != "" {
+		m, _ = drive(m, cmd, map[string]*stat{})
+		perfThrottle = 0
+	}
+	fmt.Println("RESULT -- loaded:", os.Getenv("LOADED") != "", "prealloc:", perfPrealloc, "throttle:", os.Getenv("THROTTLE") != "")
+	// one file first: Tab on the first file header, full cycle
+	for i := 0; i < 3; i++ {
+		m = foldKey(m, tea.KeyTab, "Tab, others folded")
+	}
+	for i := 0; i < 3; i++ {
+		m = foldKey(m, tea.KeyShiftTab, "Shift-Tab (all)")
+		if m.w().totalLines > 50000 {
+			for j := 0; j < 3; j++ {
+				m = foldKey(m, tea.KeyTab, "Tab, others expanded")
+			}
+			// restore uniform level so the cycle continues
+			m.setFileFoldLevel(0, m.fileFoldLevel(1))
+			m.calculateTotalLines()
+		}
+	}
+}

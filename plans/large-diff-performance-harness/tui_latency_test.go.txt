@@ -1,0 +1,110 @@
+package tui
+
+import (
+	"fmt"
+	"os"
+	"sort"
+	"testing"
+	"time"
+
+	tea "github.com/charmbracelet/bubbletea"
+	"github.com/mattduck/diffyduck/pkg/sidebyside"
+)
+
+type keyAt struct{ at time.Time }
+
+// TestLatency: Update+View per message on an unbuffered channel (as Bubble Tea does),
+// with a keypress sent every 150ms. Stops after 12s of load.
+func TestLatency(t *testing.T) {
+	perfPrealloc = os.Getenv("PREALLOC") != ""
+	if os.Getenv("THROTTLE") != "" {
+		perfThrottle = 100 * time.Millisecond
+	}
+	m := perfModel(t)
+	nm, cmd := m.Update(tea.WindowSizeMsg{Width: 200, Height: 60})
+	m = nm.(Model)
+	if os.Getenv("HUNKS") != "" {
+		m.setCommitsToLevel(0, len(m.commits), sidebyside.CommitFileHunks)
+		m.calculateTotalLines()
+	}
+	perfRebuildCalls, perfRebuilds = 0, 0
+	ch := make(chan any)
+	inflight := 0
+	run := func(c tea.Cmd) {
+		if c != nil {
+			inflight++
+			go func() { ch <- c() }()
+		}
+	}
+	run(cmd)
+	stop := make(chan struct{})
+	go func() {
+		for {
+			select {
+			case <-stop:
+				return
+			case <-time.After(150 * time.Millisecond):
+				select {
+				case ch <- keyAt{time.Now()}:
+				case <-stop:
+					return
+				}
+			}
+		}
+	}()
+	var lat []time.Duration
+	t0 := time.Now()
+	files := 0
+	for inflight > 0 && time.Since(t0) < 12*time.Second {
+		msg := <-ch
+		if k, ok := msg.(keyAt); ok {
+			m = key(m, "j")
+			_ = m.View()
+			lat = append(lat, time.Since(k.at))
+			continue
+		}
+		inflight--
+		if b, ok := msg.(tea.BatchMsg); ok {
+			for _, c := range b {
+				run(c)
+			}
+			continue
+		}
+		if msg == nil {
+			continue
+		}
+		if _, ok := msg.(HighlightReadyMsg); ok {
+			files++
+		}
+		nm, c := m.Update(msg.(tea.Msg))
+		m = nm.(Model)
+		_ = m.View()
+		run(c)
+	}
+	wall := time.Since(t0)
+	close(stop)
+	sort.Slice(lat, func(i, j int) bool { return lat[i] < lat[j] })
+	fmt.Printf("RESULT hunks=%q prealloc=%v throttle=%v: %d/379 files in %v (finished=%v), rebuild calls %d, done %d; key latency p50=%v p90=%v max=%v n=%d\n",
+		os.Getenv("HUNKS"), perfPrealloc, perfThrottle, files, wall.Round(time.Millisecond), inflight == 0, perfRebuildCalls, perfRebuilds,
+		lat[len(lat)/2].Round(time.Millisecond), lat[len(lat)*9/10].Round(time.Millisecond), lat[len(lat)-1].Round(time.Millisecond), len(lat))
+	timeit("buildRows", 5, func() { _ = m.buildRows() })
+}
+
+// TestRefreshLeavesCacheInvalid: press r, then j a few times with View between.
+func TestRefreshLeavesCacheInvalid(t *testing.T) {
+	m := perfModel(t)
+	m.fetcher = nil
+	nm, _ := m.Update(tea.WindowSizeMsg{Width: 200, Height: 60})
+	m = nm.(Model)
+	m.setCommitsToLevel(0, len(m.commits), sidebyside.CommitFileHunks)
+	m.calculateTotalLines()
+	press := func(k string) {
+		s := time.Now()
+		m = key(m, k)
+		_ = m.View()
+		fmt.Printf("RESULT key %-7s %-10v cacheValid=%v\n", k, time.Since(s).Round(time.Microsecond), m.w().rowsCacheValid)
+	}
+	for _, k := range []string{"j", "j", "r", "j", "j", "j"} {
+		press(k)
+	}
+}

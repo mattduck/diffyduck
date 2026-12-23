@@ -1,0 +1,210 @@
+package tui
+
+import (
+	"fmt"
+	"os"
+	"runtime"
+	"runtime/pprof"
+	"strings"
+	"testing"
+	"time"
+	"unsafe"
+
+	tea "github.com/charmbracelet/bubbletea"
+	"github.com/mattduck/diffyduck/pkg/content"
+	"github.com/mattduck/diffyduck/pkg/diff"
+	"github.com/mattduck/diffyduck/pkg/git"
+	"github.com/mattduck/diffyduck/pkg/sidebyside"
+)
+
+const perfRepo = "/Users/mattduck/f/worktrees/atlas.workbench.c"
+
+func perfModel(t testing.TB) Model {
+	g := git.NewWithDir(perfRepo)
+	t0 := time.Now()
+	base, err := g.MergeBase("origin/master", "HEAD")
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := g.Diff(base, "HEAD")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t1 := time.Now()
+	d, err := diff.Parse(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	files, trunc := sidebyside.TransformDiff(d)
+	t2 := time.Now()
+	pairs := 0
+	for _, f := range files {
+		pairs += len(f.Pairs)
+	}
+	fmt.Printf("git diff %v (%d KB), parse+transform %v, files %d (trunc %d), pairs %d\n", t1.Sub(t0), len(out)/1024, t2.Sub(t1), len(files), trunc, pairs)
+	f := content.NewFetcher(g, content.ModeDiffRefs, base, "HEAD")
+	return NewWithCommits([]sidebyside.CommitSet{{Files: files, FoldLevel: sidebyside.CommitFolded, FilesLoaded: true}}, WithFetcher(f), WithGit(g))
+}
+
+type stat struct {
+	n   int
+	dur time.Duration
+	max time.Duration
+}
+
+func rec(st map[string]*stat, k string, d time.Duration) {
+	s := st[k]
+	if s == nil {
+		s = &stat{}
+		st[k] = s
+	}
+	s.n++
+	s.dur += d
+	if d > s.max {
+		s.max = d
+	}
+}
+
+// drive runs the startup load through a real concurrent loop and times each Update.
+func drive(m Model, cmd tea.Cmd, st map[string]*stat) (Model, time.Duration) {
+	ch := make(chan tea.Msg, 10000)
+	inflight := 0
+	var run func(c tea.Cmd)
+	run = func(c tea.Cmd) {
+		if c == nil {
+			return
+		}
+		inflight++
+		go func() { ch <- c() }()
+	}
+	run(cmd)
+	t0 := time.Now()
+	for inflight > 0 {
+		msg := <-ch
+		inflight--
+		if b, ok := msg.(tea.BatchMsg); ok {
+			for _, c := range b {
+				run(c)
+			}
+			continue
+		}
+		if msg == nil {
+			continue
+		}
+		k := fmt.Sprintf("%T", msg)
+		s := time.Now()
+		nm, c := m.Update(msg)
+		rec(st, k, time.Since(s))
+		m = nm.(Model)
+		run(c)
+	}
+	return m, time.Since(t0)
+}
+
+func dump(st map[string]*stat) {
+	for k, s := range st {
+		fmt.Printf("  %-34s n=%-5d total=%-12v avg=%-10v max=%v\n", k, s.n, s.dur.Round(time.Microsecond), (s.dur / time.Duration(s.n)).Round(time.Microsecond), s.max.Round(time.Microsecond))
+	}
+}
+
+func timeit(name string, n int, f func()) {
+	var a, b runtime.MemStats
+	runtime.ReadMemStats(&a)
+	t := time.Now()
+	for i := 0; i < n; i++ {
+		f()
+	}
+	d := time.Since(t)
+	runtime.ReadMemStats(&b)
+	fmt.Printf("%-52s %10v/op %9.2f MB/op\n", name, (d / time.Duration(n)).Round(time.Microsecond), float64(b.TotalAlloc-a.TotalAlloc)/float64(n)/1048576)
+}
+
+func key(m Model, s string) Model {
+	nm, _ := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(s)})
+	return nm.(Model)
+}
+
+func TestPerfFolded(t *testing.T) { runPerf(t, false) }
+func TestPerfHunks(t *testing.T)  { runPerf(t, true) }
+
+func runPerf(t *testing.T, hunks bool) {
+	fmt.Println("sizeof displayRow", unsafe.Sizeof(displayRow{}), "LinePair", unsafe.Sizeof(sidebyside.LinePair{}), "FilePair", unsafe.Sizeof(sidebyside.FilePair{}))
+	var m Model
+	{
+		m2 := perfModel(t)
+		nm, cmd := m2.Update(tea.WindowSizeMsg{Width: 200, Height: 60})
+		m2 = nm.(Model)
+		if hunks {
+			m2.setCommitsToLevel(0, len(m2.commits), sidebyside.CommitFileHunks)
+			m2.calculateTotalLines()
+		}
+		st := map[string]*stat{}
+		if p := os.Getenv("PERF_PROF"); p != "" {
+			f, _ := os.Create(fmt.Sprintf("%s-load-%v.prof", p, hunks))
+			pprof.StartCPUProfile(f)
+		}
+		m3, wall := drive(m2, cmd, st)
+		pprof.StopCPUProfile()
+		fmt.Printf("== startup load, hunks expanded=%v: rows=%d wall=%v\n", hunks, m3.w().totalLines, wall)
+		dump(st)
+		m = m3
+	}
+	fmt.Println("== loaded, all hunks expanded; rows", m.w().totalLines, "cache MB", float64(uintptr(len(m.w().cachedRows))*unsafe.Sizeof(displayRow{}))/1048576)
+	runtime.GC()
+	var ms runtime.MemStats
+	runtime.ReadMemStats(&ms)
+	fmt.Printf("heap %d MB\n", ms.HeapAlloc/1048576)
+
+	timeit("buildRows", 10, func() { _ = m.buildRows() })
+	timeit("findRowOrNearestAbove (cursor at end)", 10, func() { m.w().scroll = m.maxScroll(); _ = m.findRowOrNearestAbove(m.getCursorRowIdentity()) })
+	timeit("findFileHeaderRow(last)", 10, func() { _ = m.findFileHeaderRow(len(m.files) - 1) })
+	m.w().scroll = 0
+
+	frame := func(label string) {
+		timeit("View @"+label, 20, func() { _ = m.View() })
+		timeit("  renderTopBar", 20, func() { _ = m.renderTopBar() })
+		timeit("  renderStatusBar", 20, func() { _ = m.renderStatusBar() })
+		timeit("  getVisibleRows", 20, func() { _ = m.getVisibleRows(m.w().cachedRows, 55) })
+	}
+	frame("top")
+	m.w().scroll = m.w().totalLines / 2
+	frame("middle")
+	// deepest content row by line number
+	deep, best := 0, 0
+	for i := range m.w().cachedRows {
+		r := &m.w().cachedRows[i]
+		if r.kind == RowKindContent && r.pair.New.Num > best {
+			best, deep = r.pair.New.Num, i
+		}
+	}
+	m.w().scroll = deep
+	fp := m.files[m.w().cachedRows[deep].fileIndex]
+	fmt.Println("deepest line", best, fp.NewPath, "spans", len(m.highlightSpans[m.w().cachedRows[deep].fileIndex].NewSpans))
+	frame("deep line")
+	if p := os.Getenv("PERF_PROF"); p != "" {
+		f, _ := os.Create(p + "-view.prof")
+		pprof.StartCPUProfile(f)
+		for i := 0; i < 400; i++ {
+			m.w().scroll = i * m.w().totalLines / 400
+			_ = m.View()
+		}
+		pprof.StopCPUProfile()
+	}
+	m.w().scroll = m.w().totalLines / 2
+	timeit("j + View", 50, func() { m = key(m, "j"); _ = m.View() })
+	m.focusColour = !m.focusColour
+	timeit("View with focusColour toggled", 20, func() { _ = m.View() })
+	m.focusColour = !m.focusColour
+	timeit("getFocusPredicate-ish scan: goToNextHeading", 20, func() { m.goToNextHeading() })
+	m.w().rowsCacheValid = false
+	timeit("View with INVALID row cache (after r)", 5, func() { _ = m.View() })
+	timeit("j + View with INVALID row cache", 5, func() { m = key(m, "j"); _ = m.View() })
+	m.getRows()
+	m.searchQuery = "zzzznotfound"
+	timeit("search miss, full scan", 5, func() { m.findNextMatchRow(0, true) })
+	m.searchQuery = "import"
+	timeit("View with search active", 10, func() { _ = m.View() })
+	m.searchQuery = ""
+	timeit("handleFoldToggle", 3, func() { nm, _ := m.handleFoldToggle(); m = nm.(Model) })
+	_ = strings.Repeat
+}

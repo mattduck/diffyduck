@@ -1,0 +1,49 @@
+--- a/internal/tui/model.go
++++ b/internal/tui/model.go
+@@ -1164,6 +1164,12 @@
+ // calculateTotalLines counts total lines including file headers and hunk separators.
+ // Also updates maxLineNumSeen based on visible line numbers and maxLessWidth for status bar.
+ func (m *Model) calculateTotalLines() {
++	perfRebuildCalls++
++	if perfThrottle > 0 && m.w().rowsCacheValid && time.Since(perfLast) < perfThrottle {
++		return
++	}
++	perfRebuilds++
++	defer func() { perfLast = time.Now() }()
+ 	// Rebuild the rows cache, which also updates totalLines, maxLineNumSeen, and maxLessWidth
+ 	m.rebuildRowsCache()
+ }
+@@ -3936,3 +3942,11 @@
+ 		m.inlineDiffCache = make(map[inlineDiffKey]inlineDiffResult)
+ 	}
+ }
++
++var (
++	perfThrottle     time.Duration
++	perfLast         time.Time
++	perfRebuildCalls int
++	perfRebuilds     int
++	perfPrealloc     bool
++)
+--- a/internal/tui/view.go
++++ b/internal/tui/view.go
+@@ -1016,6 +1016,9 @@
+ func (m Model) buildRows() []displayRow {
+ 	suffixes := m.commentSuffixMap()
+ 	var rows []displayRow
++	if perfPrealloc {
++		rows = make([]displayRow, 0, len(m.w().cachedRows)+256)
++	}
+ 
+ 	// Handle legacy case where Model was created without using New/NewWithCommits
+ 	// (e.g., tests that directly set m.files)
+@@ -1579,6 +1582,9 @@
+ // comment rows, binary indicators, and truncation indicators.
+ func (m Model) buildHunkRows(fp sidebyside.FilePair, fileIdx int, contentIsLast bool, isLastFile bool, suffixes map[string]string) []displayRow {
+ 	var rows []displayRow
++	if perfPrealloc {
++		rows = make([]displayRow, 0, len(fp.Pairs)+len(fp.Pairs)/8+8)
++	}
+ 
+ 	if fp.IsBinary {
+ 		var msg string

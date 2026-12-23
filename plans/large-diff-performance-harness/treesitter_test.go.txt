@@ -1,0 +1,261 @@
+package highlight
+
+import (
+	"bytes"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	tree_sitter "github.com/tree-sitter/go-tree-sitter"
+)
+
+type src struct {
+	path     string
+	old, new []byte
+	oldR, newR [][2]int // changed line ranges (1-based start, count)
+}
+
+func load(t *testing.T) []*src {
+	root := os.Getenv("TSROOT")
+	m := map[string]*src{}
+	for _, side := range []string{"old", "new"} {
+		base := filepath.Join(root, side)
+		filepath.Walk(base, func(p string, i os.FileInfo, err error) error {
+			if err != nil || !i.Mode().IsRegular() {
+				return nil
+			}
+			rel, _ := filepath.Rel(base, p)
+			b, _ := os.ReadFile(p)
+			if len(b) > 1<<20 {
+				b = b[:1<<20]
+			}
+			s := m[rel]
+			if s == nil {
+				s = &src{path: rel}
+				m[rel] = s
+			}
+			if side == "old" {
+				s.old = b
+			} else {
+				s.new = b
+			}
+			return nil
+		})
+	}
+	d, _ := os.ReadFile(filepath.Join(root, "diff.patch"))
+	re := regexp.MustCompile(`^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@`)
+	var cur *src
+	n := func(s string) int {
+		if s == "" {
+			return 1
+		}
+		v, _ := strconv.Atoi(s)
+		return v
+	}
+	for _, l := range strings.Split(string(d), "\n") {
+		if strings.HasPrefix(l, "diff --git a/") {
+			cur = m[l[strings.LastIndex(l, " b/")+3:]]
+		} else if g := re.FindStringSubmatch(l); g != nil && cur != nil {
+			cur.oldR = append(cur.oldR, [2]int{n(g[1]), n(g[2])})
+			cur.newR = append(cur.newR, [2]int{n(g[3]), n(g[4])})
+		}
+	}
+	h := New()
+	var out []*src
+	for _, s := range m {
+		if h.SupportsFile(filepath.Base(s.path)) {
+			out = append(out, s)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].path < out[j].path })
+	return out
+}
+
+func offs(b []byte) []int {
+	o := []int{0}
+	for i, c := range b {
+		if c == '\n' {
+			o = append(o, i+1)
+		}
+	}
+	return append(o, len(b))
+}
+
+func point(b []byte, off int) tree_sitter.Point {
+	row := bytes.Count(b[:off], []byte("\n"))
+	return tree_sitter.Point{Row: uint(row), Column: uint(off - 1 - bytes.LastIndexByte(b[:off], '\n'))}
+}
+
+func TestTS(t *testing.T) {
+	if os.Getenv("LIBC") != "" {
+		useLibcAlloc()
+	}
+	files := load(t)
+	h := New()
+	tot := 0
+	type ls struct {
+		n, bytes, spans                 int
+		parse, query, extract, inc, rng time.Duration
+	}
+	by := map[string]*ls{}
+	sum := &ls{}
+	for _, s := range files {
+		cfg := h.registry.ForFileWithContent(filepath.Base(s.path), s.new)
+		p, q := h.getParserAndQuery(cfg)
+		if p == nil || q == nil {
+			continue
+		}
+		l := by[cfg.Name]
+		if l == nil {
+			l = &ls{}
+			by[cfg.Name] = l
+		}
+		var oldTree *tree_sitter.Tree
+		for k, c := range [][]byte{s.old, s.new} {
+			if len(c) == 0 {
+				continue
+			}
+			tot += len(c)
+			l.n++
+			l.bytes += len(c)
+			t0 := time.Now()
+			tree := p.Parse(c, nil)
+			t1 := time.Now()
+			sp := h.runQuery(tree.RootNode(), q, c)
+			t2 := time.Now()
+			h.extractor.Extract(tree, c, cfg.Name)
+			t3 := time.Now()
+			l.spans += len(sp)
+			l.parse += t1.Sub(t0)
+			l.query += t2.Sub(t1)
+			l.extract += t3.Sub(t2)
+			// query limited to the hunks
+			rs := s.newR
+			if k == 0 {
+				rs = s.oldR
+			}
+			o := offs(c)
+			names := q.CaptureNames()
+			t4 := time.Now()
+			for _, r := range rs {
+				a := max(r[0]-1, 0)
+				e := min(a+r[1], len(o)-1)
+				if a >= e {
+					continue
+				}
+				cur := tree_sitter.NewQueryCursor()
+				cur.SetByteRange(uint(o[a]), uint(o[e]))
+				cs := cur.Captures(q, tree.RootNode(), c)
+				for {
+					m, i := cs.Next()
+					if m == nil {
+						break
+					}
+					_ = CategoryForCapture(names[m.Captures[i].Index])
+				}
+				cur.Close()
+			}
+			l.rng += time.Since(t4)
+			// incremental parse of new from old, single edit between common prefix and suffix
+			if k == 0 {
+				oldTree = tree
+				continue
+			}
+			t5 := time.Now()
+			if oldTree != nil {
+				a := 0
+				for a < len(s.old) && a < len(c) && s.old[a] == c[a] {
+					a++
+				}
+				z := 0
+				for z < len(s.old)-a && z < len(c)-a && s.old[len(s.old)-1-z] == c[len(c)-1-z] {
+					z++
+				}
+				oldTree.Edit(&tree_sitter.InputEdit{StartByte: uint(a), OldEndByte: uint(len(s.old) - z), NewEndByte: uint(len(c) - z),
+					StartPosition: point(c, a), OldEndPosition: point(s.old, len(s.old)-z), NewEndPosition: point(c, len(c)-z)})
+				nt := p.Parse(c, oldTree)
+				l.inc += time.Since(t5)
+				nt.Close()
+			}
+			tree.Close()
+		}
+		if oldTree != nil {
+			oldTree.Close()
+		}
+	}
+	var names []string
+	for k, l := range by {
+		names = append(names, k)
+		sum.n += l.n
+		sum.bytes += l.bytes
+		sum.spans += l.spans
+		sum.parse += l.parse
+		sum.query += l.query
+		sum.extract += l.extract
+		sum.inc += l.inc
+		sum.rng += l.rng
+	}
+	by["TOTAL"] = sum
+	sort.Strings(names)
+	fmt.Printf("RESULT libc=%v files=%d\n", os.Getenv("LIBC") != "", len(files))
+	for _, k := range append(names, "TOTAL") {
+		l := by[k]
+		r := func(d time.Duration) time.Duration { return d.Round(time.Millisecond) }
+		fmt.Printf("RESULT %-11s sides=%-4d KB=%-6d spans=%-7d parse=%-7v query=%-7v hunkquery=%-7v extract=%-6v incremental-new=%v\n", k, l.n, l.bytes/1024, l.spans, r(l.parse), r(l.query), r(l.rng), r(l.extract), r(l.inc))
+	}
+}
+
+// shared highlighter (one mutex) against one highlighter per worker
+func TestTSParallel(t *testing.T) {
+	if os.Getenv("LIBC") != "" {
+		useLibcAlloc()
+	}
+	files := load(t)
+	for _, own := range []bool{false, true} {
+		for _, workers := range []int{1, 4, 8} {
+			shared := New()
+			ch := make(chan *src)
+			var wg sync.WaitGroup
+			hs := make([]*Highlighter, workers)
+			for i := range hs {
+				hs[i] = shared
+				if own {
+					hs[i] = New()
+				}
+				// compile queries first so this times parsing only
+				for _, s := range files {
+					hs[i].getParserAndQuery(hs[i].registry.ForFileWithContent(filepath.Base(s.path), s.new))
+				}
+			}
+			runtime.GC()
+			t0 := time.Now()
+			for i := 0; i < workers; i++ {
+				wg.Add(1)
+				go func(h *Highlighter) {
+					defer wg.Done()
+					for s := range ch {
+						for _, c := range [][]byte{s.old, s.new} {
+							if len(c) > 0 {
+								h.HighlightWithStructure(filepath.Base(s.path), c)
+							}
+						}
+					}
+				}(hs[i])
+			}
+			for _, s := range files {
+				ch <- s
+			}
+			close(ch)
+			wg.Wait()
+			fmt.Printf("RESULT libc=%v parser-per-worker=%v workers=%d wall=%v\n", os.Getenv("LIBC") != "", own, workers, time.Since(t0).Round(time.Millisecond))
+		}
+	}
+}
