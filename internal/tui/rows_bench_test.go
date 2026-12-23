@@ -15,7 +15,7 @@ import (
 
 // Benchmarks for the row cache on a synthetic large diff. Run them with:
 //
-//	go test ./internal/tui -run '^$' -bench 'Rows|Keys|Load' -benchmem
+//	go test ./internal/tui -run '^$' -bench 'Rows|Keys|Fold|Load' -benchmem
 //
 // The diff has benchFiles files and about 73k line pairs, which is one row
 // per file with every file folded and about 80k rows with every hunk shown.
@@ -169,6 +169,27 @@ func BenchmarkKeys(b *testing.B) {
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
 				m = benchPress(b, m, "tab")
+			}
+		})
+	}
+}
+
+// BenchmarkFoldAll times Shift-Tab with View when no file is loaded: from file
+// headers to structure, and on to hunks. Use -benchtime 3x.
+func BenchmarkFoldAll(b *testing.B) {
+	for _, l := range []struct {
+		name string
+		from sidebyside.CommitFoldLevel
+	}{
+		{"to_structure", sidebyside.CommitFileHeaders},
+		{"to_hunks", sidebyside.CommitFileStructure},
+	} {
+		b.Run(l.name, func(b *testing.B) {
+			for i := 0; i < b.N; i++ {
+				b.StopTimer()
+				m, _ := benchModel(b, l.from, true)
+				b.StartTimer()
+				benchPress(b, m, "shift+tab")
 			}
 		})
 	}

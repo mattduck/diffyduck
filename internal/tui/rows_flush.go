@@ -102,10 +102,10 @@ func (m *Model) holdFrame(loadMsg bool) {
 	}
 }
 
-// isLoadMsg reports whether msg brings the content or highlights of files.
+// isLoadMsg reports whether msg brings the diff, content or highlights of files.
 func isLoadMsg(msg tea.Msg) bool {
 	switch msg.(type) {
-	case FileContentLoadedMsg, HighlightReadyMsg, AllContentLoadedMsg:
+	case FileContentLoadedMsg, HighlightReadyMsg, AllContentLoadedMsg, CommitDiffLoadedMsg:
 		return true
 	}
 	return false
@@ -113,7 +113,8 @@ func isLoadMsg(msg tea.Msg) bool {
 
 // filesLoading reports whether more file content or highlights are due.
 func (m *Model) filesLoading() bool {
-	return len(m.startupQueue) > 0 || len(m.startupInFlight) > 0 ||
+	return len(m.commitQueue) > 0 || len(m.commitInFlight) > 0 ||
+		len(m.startupQueue) > 0 || len(m.startupInFlight) > 0 ||
 		len(m.loadingFiles) > 0 || m.pendingHighlights > 0
 }
 
@@ -123,7 +124,7 @@ func (m *Model) filesLoading() bool {
 // one is safe by default.
 func handlesDirtyRows(msg tea.Msg) bool {
 	switch msg.(type) {
-	case FileContentLoadedMsg, HighlightReadyMsg, AllContentLoadedMsg, // isLoadMsg
+	case FileContentLoadedMsg, HighlightReadyMsg, AllContentLoadedMsg, CommitDiffLoadedMsg, // isLoadMsg
 		rowsFlushMsg,
 		tea.KeyMsg, prefixTimeoutMsg,
 		tea.MouseMsg, tea.FocusMsg, tea.BlurMsg,

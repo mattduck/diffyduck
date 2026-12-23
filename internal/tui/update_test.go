@@ -4656,7 +4656,7 @@ func TestLoadCommitDiff_OctopusMerge_Skipped(t *testing.T) {
 
 func TestFoldToggleAll_LoadsCommitDiff_WhenExpandingToStructure(t *testing.T) {
 	// Shift-tab from CommitFolded through to CommitFileStructure should
-	// trigger loadCommitDiff for unloaded commits so that subsequent
+	// load the diff of unloaded commits, in the background, so that subsequent
 	// expansion to FoldHunks has real diff content (not empty skeleton pairs).
 	diffOutput := "diff --git a/main.go b/main.go\n--- a/main.go\n+++ b/main.go\n@@ -1,3 +1,3 @@\n package main\n-var x = 1\n+var x = 2\n func main() {}\n"
 	mock := &git.MockGit{ShowOutput: diffOutput}
@@ -4685,9 +4685,11 @@ func TestFoldToggleAll_LoadsCommitDiff_WhenExpandingToStructure(t *testing.T) {
 	assert.False(t, m.commits[0].FilesLoaded, "diff should not be loaded at CommitFileHeaders")
 
 	// Shift-tab 2: CommitFileHeaders → CommitFileStructure (should load diff)
-	newM, _ = m.Update(tea.KeyMsg{Type: tea.KeyShiftTab})
+	newM, cmd := m.Update(tea.KeyMsg{Type: tea.KeyShiftTab})
 	m = newM.(Model)
 	assert.Equal(t, sidebyside.CommitFileStructure, m.commitFoldLevel(0))
+	assert.False(t, m.commits[0].FilesLoaded, "the key doesn't wait for the diff")
+	m = runLoads(m, cmd)
 	assert.True(t, m.commits[0].FilesLoaded, "diff should be loaded at CommitFileStructure")
 	assert.NotEmpty(t, m.files[0].Pairs, "file should have real pairs after diff load")
 

@@ -401,6 +401,9 @@ type Window struct {
 	rowsCacheValid bool         // false if cachedRows can't be used and must be built again
 	rowsDirty      bool         // true if cachedRows is older than the files (see markRowsDirty)
 	totalLines     int          // total number of displayable lines
+	// loadsNotShown is the files that finished loading since cachedRows was
+	// built. Their headers keep the loading marker until the rows catch up.
+	loadsNotShown map[int]bool
 
 	// Search navigation state (per-window, though query is shared)
 	searchMatchIdx  int // index of current match within cursor row on current side (0 = first)
@@ -504,6 +507,10 @@ type Model struct {
 	// startupInFlight holds the files the startup queue is loading: a
 	// slot is freed when that file's highlight arrives, not any file's.
 	startupInFlight map[int]bool
+	// commitQueue and commitInFlight are the same for commits whose diff is
+	// read in the background. See queueForFold.
+	commitQueue    []int
+	commitInFlight map[int]bool
 
 	// pendingHighlights counts the highlights asked for by AllContentLoadedMsg
 	// that haven't arrived. rowsFlushPending is true while a rowsFlushMsg is
@@ -587,11 +594,12 @@ type Model struct {
 	// by file, or meant for one view, carries the generation it was asked
 	// for in and is dropped when it no longer matches.
 	reloadGen uint64
-	// filesPrepended counts the files a new snapshot has put ahead of the
-	// existing ones (insertSnapshotCommit) since the last generation bump.
-	// A file-indexed result carries the count it was asked under, and
-	// fileIndexNow moves its index past the files prepended since.
-	filesPrepended int
+	// fileMoves lists the changes to file indices since the last generation
+	// bump: files put ahead of the rest by a new snapshot
+	// (insertSnapshotCommit), and a commit's skeleton files replaced by its
+	// diff (applyCommitDiff). A file-indexed result carries the length of the
+	// list when it was asked for, and fileIndexNow applies the later ones.
+	fileMoves []fileMove
 
 	// Snapshot state (diff mode only)
 	autoSnapshots bool // true when snapshot-taking is enabled
@@ -2071,6 +2079,7 @@ func (m *Model) rebuildRowsCache() {
 	m.w().cachedRows = m.buildWindowRows()
 	m.w().rowsCacheValid = true
 	m.w().rowsDirty = false
+	m.w().loadsNotShown = nil
 	m.w().totalLines = len(m.w().cachedRows)
 	m.updateMaxLessWidth()
 }
@@ -3017,11 +3026,11 @@ func (m *Model) insertSnapshotCommit(commit sidebyside.CommitSet) {
 	}
 
 	// Move everything that names an existing file or commit by index past
-	// the new ones. A result still in flight carries the prepend count it
-	// was asked under, and fileIndexNow moves it as it arrives.
+	// the new ones. A result still in flight is moved by fileIndexNow
+	// as it arrives.
 	m.shiftForPrepend(newFileCount, 1)
 	m.truncatedFileCount += commit.TruncatedFileCount
-	m.filesPrepended += newFileCount
+	m.fileMoves = append(m.fileMoves, fileMove{delta: newFileCount})
 
 	// Match persisted comments for the new snapshot files
 	if m.commentIndex != nil {
@@ -3057,11 +3066,18 @@ func (m *Model) rebuildFilesFromCommits() {
 	}
 }
 
-// fileIndexNow maps a file index from an async result, asked for when
-// prepended files had been inserted, to the file's index now: a snapshot
-// inserted since then has moved every existing file down by its file count.
-func (m *Model) fileIndexNow(index, prepended int) int {
-	return index + m.filesPrepended - prepended
+// fileIndexNow maps a file index from an async result, asked for when fileMoves
+// had the given length, to the file's index now. It is -1 if the file has been
+// replaced since.
+func (m *Model) fileIndexNow(index, moves int) int {
+	for _, mv := range m.fileMoves[min(moves, len(m.fileMoves)):] {
+		if index >= mv.end {
+			index += mv.delta
+		} else if index >= mv.start {
+			return -1
+		}
+	}
+	return index
 }
 
 // resetViewState clears everything derived from the current file list, for
@@ -3073,7 +3089,7 @@ func (m *Model) fileIndexNow(index, prepended int) int {
 // including an open comment or visual selection, whose key is a file index.
 func (m *Model) resetViewState() {
 	m.reloadGen++
-	m.filesPrepended = 0
+	m.fileMoves = nil
 
 	m.highlightSpans = make(map[int]*FileHighlight)
 	m.structureMaps = make(map[int]*FileStructure)
@@ -3083,6 +3099,8 @@ func (m *Model) resetViewState() {
 	m.loadingFiles = make(map[int]time.Time)
 	m.startupQueue = nil
 	m.startupInFlight = nil
+	m.commitQueue = nil
+	m.commitInFlight = nil
 	m.pendingHighlights = 0
 	m.deferredHistory = nil
 
@@ -3853,6 +3871,24 @@ func (m *Model) shiftFileIndexMapsFrom(fromIdx, delta int) {
 		}
 		m.loadingFiles = newMap
 	}
+
+	// Shift the background loads
+	if len(m.startupInFlight) > 0 {
+		newMap := make(map[int]bool, len(m.startupInFlight))
+		for k, v := range m.startupInFlight {
+			if k >= fromIdx {
+				k += delta
+			}
+			newMap[k] = v
+		}
+		m.startupInFlight = newMap
+	}
+	for i, k := range m.startupQueue {
+		if k >= fromIdx {
+			m.startupQueue[i] = k + delta
+		}
+	}
+	m.shiftMoveResultsFrom(fromIdx, delta)
 
 	// Shift comments (commentKey includes fileIndex)
 	if len(m.comments) > 0 {

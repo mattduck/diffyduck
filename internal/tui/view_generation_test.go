@@ -413,10 +413,10 @@ func TestFilterUntrackedFiles_QuotedPath(t *testing.T) {
 func TestInsertSnapshotCommit_InFlightLoadFollowsItsFile(t *testing.T) {
 	m := NewWithCommits([]sidebyside.CommitSet{fileCommit("snap 1", "a.go", "b.go")})
 	m.startupQueue = []int{1}
-	content := FileContentLoadedMsg{FileIndex: 1, NewContent: []string{"b.go content"}, Gen: m.reloadGen, Prepended: m.filesPrepended}
-	all := AllContentLoadedMsg{Gen: m.reloadGen, Prepended: m.filesPrepended,
+	content := FileContentLoadedMsg{FileIndex: 1, NewContent: []string{"b.go content"}, Gen: m.reloadGen, Moves: len(m.fileMoves)}
+	all := AllContentLoadedMsg{Gen: m.reloadGen, Moves: len(m.fileMoves),
 		Contents: []FileContent{{FileIndex: 0, NewContent: []string{"a.go content"}}}}
-	hl := HighlightReadyMsg{FileIndex: 1, Gen: m.reloadGen, Prepended: m.filesPrepended,
+	hl := HighlightReadyMsg{FileIndex: 1, Gen: m.reloadGen, Moves: len(m.fileMoves),
 		NewSpans: []HighlightSpan{{Start: 0, End: 1}}}
 
 	m.insertSnapshotCommit(fileCommit("snap 2", "c.go"))

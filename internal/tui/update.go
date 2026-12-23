@@ -9,7 +9,6 @@ import (
 
 	"github.com/charmbracelet/bubbles/spinner"
 	tea "github.com/charmbracelet/bubbletea"
-	"github.com/mattduck/diffyduck/pkg/diff"
 	"github.com/mattduck/diffyduck/pkg/git"
 	"github.com/mattduck/diffyduck/pkg/movedetect"
 	"github.com/mattduck/diffyduck/pkg/sidebyside"
@@ -136,7 +135,12 @@ func (m Model) handleMsg(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.Gen != m.reloadGen {
 			return m, nil // stale message from before reload
 		}
-		msg.FileIndex = m.fileIndexNow(msg.FileIndex, msg.Prepended)
+		msg.FileIndex = m.fileIndexNow(msg.FileIndex, msg.Moves)
+		if m.startupInFlight[msg.FileIndex] && m.highlightSpans[msg.FileIndex] != nil {
+			// Unfolding the file has loaded it since. Loading it again would
+			// lose the context lines added to it.
+			return m, m.finishFileLoad(msg.FileIndex)
+		}
 		if msg.FileIndex >= 0 && msg.FileIndex < len(m.files) {
 			m.files[msg.FileIndex].OldContent = msg.OldContent
 			m.files[msg.FileIndex].NewContent = msg.NewContent
@@ -156,32 +160,40 @@ func (m Model) handleMsg(msg tea.Msg) (tea.Model, tea.Cmd) {
 			// Trigger syntax highlighting for this file.
 			return m, m.RequestHighlight(msg.FileIndex)
 		}
-		return m, nil
+		return m, m.continueLoading() // the file has been replaced since
+
+	case CommitDiffLoadedMsg:
+		if msg.Gen != m.reloadGen {
+			return m, nil // stale message from before reload
+		}
+		return m, m.handleCommitDiffLoaded(msg)
 
 	case HighlightReadyMsg:
 		if msg.Gen != m.reloadGen {
 			return m, nil // stale message from before reload
 		}
-		msg.FileIndex = m.fileIndexNow(msg.FileIndex, msg.Prepended)
+		msg.FileIndex = m.fileIndexNow(msg.FileIndex, msg.Moves)
+		if msg.FileIndex < 0 {
+			return m, m.continueLoading() // the file has been replaced since
+		}
+		if m.startupInFlight[msg.FileIndex] && m.highlightSpans[msg.FileIndex] != nil {
+			return m, m.finishFileLoad(msg.FileIndex) // as FileContentLoadedMsg
+		}
 		// expandSemanticContext adds context lines, structural diff adds rows.
 		if m.storeHighlightSpans(msg) {
 			m.markRowsDirty()
+			for _, w := range m.windows {
+				if w.loadsNotShown == nil {
+					w.loadsNotShown = make(map[int]bool)
+				}
+				w.loadsNotShown[msg.FileIndex] = true
+			}
 		}
-		// Clear loading state - file is fully loaded now.
-		m.clearFileLoading(msg.FileIndex)
 		if m.pendingHighlights > 0 && !m.startupInFlight[msg.FileIndex] {
 			m.pendingHighlights--
 		}
 
-		// Check if there are more files to load from startup queue
-		var cmds []tea.Cmd
-		if cmd := m.onStartupFileComplete(msg.FileIndex); cmd != nil {
-			cmds = append(cmds, cmd)
-		}
-		if cmd := m.startSpinnerIfNeeded(); cmd != nil {
-			cmds = append(cmds, cmd)
-		}
-		return m, tea.Batch(cmds...)
+		return m, m.finishFileLoad(msg.FileIndex)
 
 	case StoreCommentsLoadedMsg:
 		m.applyStoreCommentsLoaded(msg)
@@ -444,7 +456,7 @@ func (m Model) handleMsg(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if len(msg.Contents) > 0 {
 			for i := range msg.Contents {
 				fc := &msg.Contents[i]
-				fc.FileIndex = m.fileIndexNow(fc.FileIndex, msg.Prepended)
+				fc.FileIndex = m.fileIndexNow(fc.FileIndex, msg.Moves)
 				if fc.FileIndex >= 0 && fc.FileIndex < len(m.files) {
 					m.files[fc.FileIndex].OldContent = fc.OldContent
 					m.files[fc.FileIndex].NewContent = fc.NewContent
@@ -1828,8 +1840,8 @@ func (m Model) handleFoldToggleAll() (tea.Model, tea.Cmd) {
 	}
 
 	// When total files exceed the expand-all budget, limit the cycle to
-	// CommitFolded ↔ CommitFileHeaders. This prevents expensive sync loading
-	// of content for many commits. Individual commit expansion (Tab) is unaffected.
+	// CommitFolded ↔ CommitFileHeaders, so that one key doesn't load the
+	// content of many commits. Individual commit expansion (Tab) is unaffected.
 	// Skip when CommitFolded is not in the cycle (diff view without metadata) —
 	// there's no cheaper level to fall back to.
 	if !skipFolded && len(m.files) > m.expandAllBudget && newLevel > sidebyside.CommitFileHeaders {
@@ -1845,26 +1857,11 @@ func (m Model) handleFoldToggleAll() (tea.Model, tea.Cmd) {
 	newRowIdx := m.findRowOrNearestAbove(identity)
 	m.adjustScrollToRow(newRowIdx)
 
-	// Load diff content + highlighting when expanding to show structure or beyond.
-	// Diff loading (skeleton → real files) is deferred to here rather than
-	// CommitFileHeaders so that shift-tab to file headers stays instant.
+	// Load what isn't loaded yet in the background, when expanding to show
+	// structure or beyond. The rows are filled in as it arrives, keeping the
+	// cursor on its row. File headers alone need nothing loaded.
 	if newLevel >= sidebyside.CommitFileStructure {
-		for ci := startCommit; ci < endCommit; ci++ {
-			if !m.commits[ci].FilesLoaded && m.git != nil {
-				m.loadCommitDiff(ci)
-			}
-		}
-		for ci := startCommit; ci < endCommit; ci++ {
-			startIdx := m.commitFileStarts[ci]
-			endIdx := len(m.files)
-			if ci+1 < len(m.commits) {
-				endIdx = m.commitFileStarts[ci+1]
-			}
-			for i := startIdx; i < endIdx; i++ {
-				m.loadAndHighlightFileSync(i)
-			}
-		}
-		m.calculateTotalLines()
+		return m, m.queueCommitsForFold(startCommit, endCommit)
 	}
 
 	return m, nil
@@ -1991,6 +1988,9 @@ func (m Model) handleFoldToggleAllFiles() (tea.Model, tea.Cmd) {
 	newRowIdx := m.findRowOrNearestAbove(identity)
 	m.adjustScrollToRow(newRowIdx)
 
+	if newLevel != sidebyside.FoldHeader {
+		return m, m.queueForFold(startFile, endFile)
+	}
 	return m, nil
 }
 
@@ -2961,19 +2961,13 @@ func (m Model) handleCommitFoldCycle() (tea.Model, tea.Cmd) {
 	// Apply new level via the shared helper
 	m.setCommitsToLevel(commitIdx, commitIdx+1, newLevel)
 
-	// Synchronously load content + highlighting when expanding to show structure or beyond
-	if newLevel >= sidebyside.CommitFileStructure {
-		startIdx := m.commitFileStarts[commitIdx]
-		endIdx := len(m.files)
-		if commitIdx+1 < len(m.commits) {
-			endIdx = m.commitFileStarts[commitIdx+1]
-		}
-		for i := startIdx; i < endIdx; i++ {
-			m.loadAndHighlightFileSync(i)
-		}
-	}
-
 	m.calculateTotalLines()
+
+	// Load content + highlighting in the background when expanding to show
+	// structure or beyond
+	if newLevel >= sidebyside.CommitFileStructure {
+		return m, m.queueForFold(m.commitFileStarts[commitIdx], m.commitFileEnd(commitIdx))
+	}
 
 	return m, nil
 }
@@ -3003,136 +2997,6 @@ func (m Model) handleCommitInfoFoldToggle() (tea.Model, tea.Cmd) {
 	m.calculateTotalLines()
 
 	return m, nil
-}
-
-// loadCommitDiff fetches and parses the diff for a commit on demand.
-// This replaces the skeleton files with fully parsed FilePairs.
-//
-// A failed git read reports the error in the status bar and leaves the
-// commit unloaded (skeleton files kept), so the next unfold tries again.
-func (m *Model) loadCommitDiff(commitIdx int) {
-	if commitIdx < 0 || commitIdx >= len(m.commits) {
-		return
-	}
-
-	commit := &m.commits[commitIdx]
-	if commit.FilesLoaded {
-		return
-	}
-
-	var diffStr string
-	var err error
-
-	if commit.Info.ParentCount >= 2 {
-		// Merge commit: git show produces combined diff (diff --cc) which
-		// our parser can't handle. Get conflict-resolution files and
-		// generate a standard unified diff against the first parent.
-		if commit.Info.ParentCount >= 3 {
-			// Octopus merge: can't display in two-pane view
-			commit.FilesLoaded = true
-			return
-		}
-		// The user's pathspec limits the conflict files; it is not added
-		// to them (pathspecs after "--" are alternatives).
-		conflictFiles, cfErr := m.git.MergeConflictFiles(commit.Info.SHA, m.logPathspec...)
-		if cfErr != nil {
-			m.setStatusError(fmt.Sprintf("Load merge %s: %v", shortSHA(commit.Info.SHA), cfErr))
-			return
-		}
-		if len(conflictFiles) == 0 {
-			// Clean merge: no conflict-resolution files
-			commit.FilesLoaded = true
-			return
-		}
-		// --no-relative: the conflict files are repo-relative, and
-		// diff.relative=true would drop the ones outside the cwd.
-		diffArgs := []string{"--no-relative", commit.Info.SHA + "^", commit.Info.SHA, "--"}
-		diffArgs = append(diffArgs, git.LiteralPathspecs(conflictFiles)...)
-		diffStr, err = m.git.Diff(diffArgs...)
-	} else {
-		// Normal commit: use git show
-		showArgs := []string{commit.Info.SHA}
-		showArgs = append(showArgs, m.logPathspec...)
-		diffStr, err = m.git.Show(showArgs...)
-	}
-
-	if err != nil {
-		m.setStatusError(fmt.Sprintf("Load commit %s: %v", shortSHA(commit.Info.SHA), err))
-		return
-	}
-
-	// Parse the diff. A parse failure would fail the same way again, so the
-	// commit is marked loaded (with its skeleton files) after reporting it.
-	d, err := diff.Parse(diffStr)
-	if err != nil {
-		m.setStatusError(fmt.Sprintf("Parse commit %s: %v", shortSHA(commit.Info.SHA), err))
-		commit.FilesLoaded = true
-		return
-	}
-
-	// Transform to side-by-side format
-	files, truncatedCount := sidebyside.TransformDiff(d)
-
-	// Get the file range for this commit
-	startIdx := m.commitFileStarts[commitIdx]
-	endIdx := len(m.files)
-	if commitIdx+1 < len(m.commits) {
-		endIdx = m.commitFileStarts[commitIdx+1]
-	}
-	oldFileCount := endIdx - startIdx
-
-	// Replace skeleton files with real ones
-	// If file counts differ, we need to adjust the files slice and update commitFileStarts
-	if len(files) != oldFileCount {
-		// Build new files slice
-		newFiles := make([]sidebyside.FilePair, 0, len(m.files)-oldFileCount+len(files))
-		newFiles = append(newFiles, m.files[:startIdx]...)
-		newFiles = append(newFiles, files...)
-		newFiles = append(newFiles, m.files[endIdx:]...)
-		m.files = newFiles
-
-		// Update commitFileStarts for subsequent commits
-		delta := len(files) - oldFileCount
-		for i := commitIdx + 1; i < len(m.commitFileStarts); i++ {
-			m.commitFileStarts[i] += delta
-		}
-
-		// Shift file-indexed maps (highlights, structure, comments, etc.)
-		// so data for subsequent commits stays aligned with their new indices.
-		m.shiftFileIndexMapsFrom(endIdx, delta)
-	} else {
-		// Same file count - just replace in place
-		for i, f := range files {
-			m.files[startIdx+i] = f
-		}
-	}
-
-	commit.FilesLoaded = true
-	commit.TruncatedFileCount = truncatedCount
-
-	// Recalculate cached commit stats from loaded files
-	// (as the commit row counts unloaded stats: a binary file is +1/-1).
-	commit.TotalAdded = 0
-	commit.TotalRemoved = 0
-	for _, f := range files {
-		added, removed := countFileStats(f)
-		commit.TotalAdded += added
-		commit.TotalRemoved += removed
-	}
-
-	// Match persisted comments for the newly loaded files
-	if m.commentIndex != nil {
-		// Recompute endIdx since file count may have changed
-		newEndIdx := len(m.files)
-		if commitIdx+1 < len(m.commits) {
-			newEndIdx = m.commitFileStarts[commitIdx+1]
-		}
-		m.matchCommentsForFiles(startIdx, newEndIdx)
-	}
-
-	// The files are shared, and their indices may have shifted, so every
-	// window's rows are out of date.
-	m.invalidateAllRowCaches()
 }
 
 // persistSnapshot moves the snapshot ref from prevRef to sha, when this

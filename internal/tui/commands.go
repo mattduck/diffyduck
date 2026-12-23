@@ -89,6 +89,7 @@ func (m *Model) loadAndHighlightFileSync(fileIndex int) {
 	}
 	m.loadFileContentSync(fileIndex)
 	m.highlightFileSync(fileIndex)
+	m.clearFileLoading(fileIndex)
 }
 
 // FetchFileContent returns a command that fetches content for one file.
@@ -112,7 +113,7 @@ func (m Model) FetchFileContent(fileIndex int) tea.Cmd {
 	}
 
 	gen := m.reloadGen
-	prepended := m.filesPrepended
+	moves := len(m.fileMoves)
 	return func() tea.Msg {
 		oldPath := contentPath(fp.OldPath)
 		newPath := contentPath(fp.NewPath)
@@ -146,7 +147,7 @@ func (m Model) FetchFileContent(fileIndex int) tea.Cmd {
 			OldTruncated:     oldTruncated,
 			NewTruncated:     newTruncated,
 			Gen:              gen,
-			Prepended:        prepended,
+			Moves:            moves,
 		}
 	}
 }
@@ -170,7 +171,7 @@ func (m Model) FetchAllFileContent() tea.Cmd {
 	files := m.files
 	fetcher := m.fetcher
 	gen := m.reloadGen
-	prepended := m.filesPrepended
+	moves := len(m.fileMoves)
 
 	return func() tea.Msg {
 		var wg sync.WaitGroup
@@ -220,7 +221,7 @@ func (m Model) FetchAllFileContent() tea.Cmd {
 		}
 
 		wg.Wait()
-		return AllContentLoadedMsg{Contents: results, Gen: gen, Prepended: prepended}
+		return AllContentLoadedMsg{Contents: results, Gen: gen, Moves: moves}
 	}
 }
 
@@ -259,7 +260,7 @@ func (m Model) FetchSnapshotFilesContent(oldRef, newRef string, startIdx, endIdx
 	// Create a fetcher with the snapshot refs.
 	fetcher := content.NewFetcher(m.git, content.ModeDiffRefs, oldRef, newRef)
 	gen := m.reloadGen
-	prepended := m.filesPrepended
+	moves := len(m.fileMoves)
 
 	// Capture the files to fetch
 	filesToFetch := make([]filePairInfo, endIdx-startIdx)
@@ -318,6 +319,6 @@ func (m Model) FetchSnapshotFilesContent(oldRef, newRef string, startIdx, endIdx
 		}
 
 		wg.Wait()
-		return AllContentLoadedMsg{Contents: results, Gen: gen, Prepended: prepended}
+		return AllContentLoadedMsg{Contents: results, Gen: gen, Moves: moves}
 	}
 }

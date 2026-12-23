@@ -29,14 +29,14 @@ type FileContentLoadedMsg struct {
 	NewTruncated     bool // true if new content was truncated
 	Err              error
 	Gen              uint64 // reload generation; stale messages are discarded
-	Prepended        int    // Model.filesPrepended when requested; see fileIndexNow
+	Moves            int    // len(Model.fileMoves) when requested; see fileIndexNow
 }
 
 // AllContentLoadedMsg is sent when content for all files has been fetched.
 type AllContentLoadedMsg struct {
-	Contents  []FileContent
-	Gen       uint64 // reload generation; stale messages are discarded
-	Prepended int    // Model.filesPrepended when requested; see fileIndexNow
+	Contents []FileContent
+	Gen      uint64 // reload generation; stale messages are discarded
+	Moves    int    // len(Model.fileMoves) when requested; see fileIndexNow
 }
 
 // FileContent holds the fetched content for a single file.
@@ -58,7 +58,7 @@ type HighlightReadyMsg struct {
 	OldStructure []StructureEntry // structure for old file content (for structural diff)
 	NewStructure []StructureEntry // structure for new file content (for breadcrumbs)
 	Gen          uint64           // reload generation; stale messages are discarded
-	Prepended    int              // Model.filesPrepended when requested; see fileIndexNow
+	Moves        int              // len(Model.fileMoves) when requested; see fileIndexNow
 }
 
 // HighlightSpan represents a highlighted range with a category.
@@ -87,6 +87,15 @@ type StoreCommentsLoadedMsg struct {
 	Comments []*ticketdb.Comment
 	Err      error
 	Gen      uint64 // storeCommentsLoad.gen when issued; a result from before a reload is dropped
+}
+
+// CommitDiffLoadedMsg is sent when a commit's diff has been read in the
+// background (fetchCommitDiffCmd).
+type CommitDiffLoadedMsg struct {
+	CommitIndex int
+	SHA         string // of the commit asked for
+	Diff        commitDiff
+	Gen         uint64 // reload generation; stale messages are discarded
 }
 
 // CommitStatsLoadedMsg is sent when stats for commits have been fetched asynchronously.

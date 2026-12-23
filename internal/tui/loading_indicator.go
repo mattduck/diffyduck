@@ -49,9 +49,9 @@ func (m *Model) clearFileLoading(fileIndex int) {
 	delete(m.loadingFiles, fileIndex)
 }
 
-// hasAnyLoadingFiles returns true if any files are currently loading.
+// hasAnyLoadingFiles returns true if any files or commits are currently loading.
 func (m Model) hasAnyLoadingFiles() bool {
-	return len(m.loadingFiles) > 0 || m.loadingMoreCommits
+	return len(m.loadingFiles) > 0 || len(m.commitInFlight) > 0 || m.loadingMoreCommits
 }
 
 // fileStatusSymbol returns the status symbol for a file, or the spinner frame if loading.

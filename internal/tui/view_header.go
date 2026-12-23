@@ -8,6 +8,7 @@ import (
 	"unicode"
 
 	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
 	"github.com/mattduck/diffyduck/pkg/highlight"
 	"github.com/mattduck/diffyduck/pkg/sidebyside"
 	"github.com/mattduck/diffyduck/pkg/structure"
@@ -101,6 +102,12 @@ func fileStatusFromPair(fp sidebyside.FilePair) FileStatus {
 	return FileStatusModified
 }
 
+// loadingMarker follows the header of an unfolded file that is still loading.
+// Without it a header with nothing under it reads as "no structural changes".
+const loadingMarker = " loading…"
+
+var loadingMarkerStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("8"))
+
 // renamedStyle is cyan for renamed/copied files.
 var renamedStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("6"))
 
@@ -186,7 +193,8 @@ func (m Model) renderHeader(header string, foldLevel sidebyside.FoldLevel, heade
 	// - Header: no trailing indicator
 	// - Structure: box padding + close with ◐ (no border on next line)
 	// - Hunks: box padding + corner turning down (border continues on next line)
-	result := treeLine + branchConnector + styledIcon + styledHeader + statsBar
+	start := treeLine + branchConnector + styledIcon
+	result := styledHeader + statsBar
 	switch {
 	case foldLevel == sidebyside.FoldHeader:
 		// No trailing indicator
@@ -202,7 +210,16 @@ func (m Model) renderHeader(header string, foldLevel sidebyside.FoldLevel, heade
 		result += boxPadding
 	}
 
-	return result
+	if foldLevel != sidebyside.FoldHeader && (m.isFileWaiting(fileIndex) || m.w().loadsNotShown[fileIndex]) {
+		// The marker goes last, where it moves nothing, or before the path if
+		// the end of the line is cut off.
+		if m.width > 0 && ansi.StringWidth(start+result)+displayWidth(loadingMarker) > m.width {
+			return start + loadingMarkerStyle.Render(loadingMarker) + result
+		}
+		result += loadingMarkerStyle.Render(loadingMarker)
+	}
+
+	return start + result
 }
 
 // styleFileHeaderText applies styling to the file header text.

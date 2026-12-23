@@ -72,7 +72,7 @@ User → rpt CLI → pkg/rpconfig (rules) + pkg/scanner (RPT annotations)
 
 **Bubble Tea Model/Update/View:** The TUI follows Bubble Tea's architecture. State lives in `Model` (model.go), mutations happen in `Update` (update.go), rendering in `View` (view.go).
 
-**Lazy Loading:** File contents are only fetched when a file is expanded. The `Fetcher` caches results.
+**Lazy Loading:** File contents are only fetched when a file is expanded, or preloaded in the background. Unfolding many files at once (Shift-Tab) changes the fold first and queues the loads (`internal/tui/background_loading.go`). The `Fetcher` caches results.
 
 **Three-Level Folding:** Each file has a `FoldLevel`: Folded (header only), Normal (hunks with context), Expanded (full file content).
 

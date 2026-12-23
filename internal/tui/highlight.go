@@ -14,7 +14,7 @@ import (
 // Also extracts code structure for breadcrumbs.
 func (m Model) RequestHighlight(fileIndex int) tea.Cmd {
 	gen := m.reloadGen
-	prepended := m.filesPrepended
+	moves := len(m.fileMoves)
 	// The file is read here, not in the command: Update writes m.files'
 	// backing array while the command runs on another goroutine.
 	if fileIndex < 0 || fileIndex >= len(m.files) {
@@ -30,7 +30,7 @@ func (m Model) RequestHighlight(fileIndex int) tea.Cmd {
 		}
 
 		if m.highlighter == nil {
-			return nil
+			return HighlightReadyMsg{FileIndex: fileIndex, Gen: gen, Moves: moves} // ends the load
 		}
 
 		var oldSpans, newSpans []highlight.Span
@@ -60,7 +60,7 @@ func (m Model) RequestHighlight(fileIndex int) tea.Cmd {
 			OldStructure: convertStructure(oldStructure),
 			NewStructure: convertStructure(newStructure),
 			Gen:          gen,
-			Prepended:    prepended,
+			Moves:        moves,
 		}
 		return msg
 	}

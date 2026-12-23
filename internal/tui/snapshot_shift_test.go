@@ -193,7 +193,7 @@ func TestAllContentLoaded_MatchesCommentPastLastHunk(t *testing.T) {
 	m.insertSnapshotCommit(sidebyside.CommitSet{Info: sidebyside.CommitInfo{Subject: "snap"}, Files: []sidebyside.FilePair{file}})
 	require.Empty(t, m.comments)
 
-	m, _ = updateModel(t, m, AllContentLoadedMsg{Gen: m.reloadGen, Prepended: m.filesPrepended,
+	m, _ = updateModel(t, m, AllContentLoadedMsg{Gen: m.reloadGen, Moves: len(m.fileMoves),
 		Contents: []FileContent{{FileIndex: 0, OldContent: content, NewContent: content}}})
 
 	require.Len(t, m.comments[commentKey{fileIndex: 0, newLineNum: 25}], 1)
@@ -203,7 +203,7 @@ func TestAllContentLoaded_MatchesCommentPastLastHunk(t *testing.T) {
 // their indices now.
 func TestAllContentLoaded_HighlightsShiftedFiles(t *testing.T) {
 	m := sizedModel(NewWithCommits([]sidebyside.CommitSet{fileCommit("c0", "a.go")}))
-	all := AllContentLoadedMsg{Gen: m.reloadGen, Prepended: m.filesPrepended,
+	all := AllContentLoadedMsg{Gen: m.reloadGen, Moves: len(m.fileMoves),
 		Contents: []FileContent{{FileIndex: 0, NewContent: []string{"package a"}}}}
 	m.insertSnapshotCommit(fileCommit("snap", "n.go"))
 
@@ -212,7 +212,7 @@ func TestAllContentLoaded_HighlightsShiftedFiles(t *testing.T) {
 	var got []int
 	for _, msg := range collectMsgs(cmd) {
 		if h, ok := msg.(HighlightReadyMsg); ok {
-			got = append(got, m.fileIndexNow(h.FileIndex, h.Prepended))
+			got = append(got, m.fileIndexNow(h.FileIndex, h.Moves))
 		}
 	}
 	assert.Equal(t, []int{1}, got)
@@ -265,12 +265,12 @@ func TestStartupSlots_OnlyFreedByStartupLoads(t *testing.T) {
 	queued := len(m.startupQueue)
 
 	for i := 12; i < 20; i++ {
-		m, _ = updateModel(t, m, HighlightReadyMsg{FileIndex: i, Gen: m.reloadGen, Prepended: m.filesPrepended})
+		m, _ = updateModel(t, m, HighlightReadyMsg{FileIndex: i, Gen: m.reloadGen, Moves: len(m.fileMoves)})
 	}
 	assert.Len(t, m.startupInFlight, MaxStartupConcurrent)
 	assert.Len(t, m.startupQueue, queued, "no queued load was started")
 
-	m, _ = updateModel(t, m, HighlightReadyMsg{FileIndex: 0, Gen: m.reloadGen, Prepended: m.filesPrepended})
+	m, _ = updateModel(t, m, HighlightReadyMsg{FileIndex: 0, Gen: m.reloadGen, Moves: len(m.fileMoves)})
 	assert.Len(t, m.startupInFlight, MaxStartupConcurrent, "a finished startup load starts the next")
 	assert.Len(t, m.startupQueue, queued-1)
 	assert.False(t, m.startupInFlight[0])
@@ -283,7 +283,7 @@ func TestInsertSnapshotCommit_StartupSlotsFollowTheirFiles(t *testing.T) {
 	m := NewWithCommits([]sidebyside.CommitSet{c}, WithGit(&git.MockGit{}))
 	m.startupQueue = []int{0, 1}
 	m.processStartupQueue()
-	hl := HighlightReadyMsg{FileIndex: 1, Gen: m.reloadGen, Prepended: m.filesPrepended}
+	hl := HighlightReadyMsg{FileIndex: 1, Gen: m.reloadGen, Moves: len(m.fileMoves)}
 
 	m.insertSnapshotCommit(fileCommit("snap", "n.go"))
 	assert.Equal(t, map[int]bool{1: true, 2: true}, m.startupInFlight)

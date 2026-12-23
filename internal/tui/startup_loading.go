@@ -7,7 +7,8 @@ import (
 	"github.com/mattduck/diffyduck/pkg/sidebyside"
 )
 
-// MaxStartupConcurrent is the maximum number of files to load concurrently on startup.
+// MaxStartupConcurrent is the most background loads that run at once: files,
+// and commit diffs (see queueForFold).
 const MaxStartupConcurrent = 8
 
 // initStartupQueue initializes the startup loading queue with supported files.
@@ -68,7 +69,7 @@ func (m *Model) shouldQueueFile(file sidebyside.FilePair) bool {
 }
 
 // queueFilesForAllCommits queues files for all non-folded commits.
-// Called when shift-tab expands all commits at once.
+// Called after a reload, which keeps the fold levels.
 func (m *Model) queueFilesForAllCommits() tea.Cmd {
 	for i := range m.commits {
 		if m.commitFoldLevel(i) != sidebyside.CommitFolded {
@@ -91,35 +92,46 @@ func (m *Model) queueFilesForAllCommits() tea.Cmd {
 	return m.processStartupQueue()
 }
 
-// processStartupQueue starts loading files from the startup queue.
-// Returns commands for up to MaxStartupConcurrent files.
+// processStartupQueue starts loading the queued files and commit diffs, those
+// on screen and nearest the cursor first, until MaxStartupConcurrent loads are
+// running or the queues are empty.
 func (m *Model) processStartupQueue() tea.Cmd {
-	// Need either a fetcher (diff/show) or git object (log mode, creates on-demand fetchers).
-	if m.fetcher == nil && m.git == nil {
+	if len(m.startupQueue) == 0 && len(m.commitQueue) == 0 {
 		return nil
 	}
 
 	var cmds []tea.Cmd
-
-	// Start loading files until we hit the concurrent limit or run out of queue
-	for len(m.startupInFlight) < MaxStartupConcurrent && len(m.startupQueue) > 0 {
-		// Pop first file from queue
-		fileIndex := m.startupQueue[0]
-		m.startupQueue = m.startupQueue[1:]
-
-		// Skip if already has content (might have been loaded by another path)
-		if fileIndex < len(m.files) {
-			file := m.files[fileIndex]
-			if len(file.NewContent) > 0 || len(file.OldContent) > 0 {
-				continue
+	order := m.loadOrder()
+	for len(m.startupInFlight)+len(m.commitInFlight) < MaxStartupConcurrent {
+		// A commit's diff goes before files that are off screen: it shows more.
+		if len(m.commitQueue) > 0 && !anyOnScreen(m.startupQueue, order.files) {
+			var ci int
+			ci, m.commitQueue = popNearest(m.commitQueue, order.commits, order.commit)
+			if m.commitNeedsDiff(ci) && !m.commitInFlight[ci] {
+				if m.commitInFlight == nil {
+					m.commitInFlight = make(map[int]bool)
+				}
+				m.commitInFlight[ci] = true
+				cmds = append(cmds, m.fetchCommitDiffCmd(ci))
 			}
+			continue
 		}
+		if len(m.startupQueue) == 0 {
+			break
+		}
+		var fileIndex int
+		fileIndex, m.startupQueue = popNearest(m.startupQueue, order.files, order.file)
 
-		// Start fetching
-		if m.startupInFlight[fileIndex] {
-			continue // queued twice; its load is already running
+		// Skip a file loaded since by another path, or queued twice
+		if fileIndex >= len(m.files) || m.startupInFlight[fileIndex] || !m.fileNeedsLoad(fileIndex) {
+			continue
 		}
-		if cmd := m.FetchFileContent(fileIndex); cmd != nil {
+		// nil when there is nowhere to read the file from
+		cmd := m.FetchFileContent(fileIndex)
+		if m.files[fileIndex].HasContent() {
+			cmd = m.RequestHighlight(fileIndex)
+		}
+		if cmd != nil {
 			if m.startupInFlight == nil {
 				m.startupInFlight = make(map[int]bool)
 			}
@@ -139,6 +151,13 @@ func (m *Model) processStartupQueue() tea.Cmd {
 	}
 
 	return tea.Batch(cmds...)
+}
+
+// finishFileLoad clears a file's loading state once its highlights have
+// arrived, and starts the next load.
+func (m *Model) finishFileLoad(fileIndex int) tea.Cmd {
+	m.clearFileLoading(fileIndex)
+	return tea.Batch(m.onStartupFileComplete(fileIndex), m.startSpinnerIfNeeded())
 }
 
 // onStartupFileComplete is called when a file's highlight arrives. If the
