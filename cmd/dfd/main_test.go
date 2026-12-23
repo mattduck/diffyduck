@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"github.com/mattduck/diffyduck/pkg/config"
 	"os"
 	"testing"
 	"time"
@@ -767,4 +768,27 @@ func TestEditorCmd(t *testing.T) {
 		os.Unsetenv("EDITOR")
 		assert.Equal(t, "", editorCmd())
 	})
+}
+
+func TestSnapshotsRequested(t *testing.T) {
+	on, off := true, false
+	for _, tc := range []struct {
+		name             string
+		flag, auto, show *bool
+		want             bool
+	}{
+		{name: "off by default", want: false},
+		{name: "--snapshots", flag: &on, want: true},
+		{name: "--snapshots beats config", flag: &on, auto: &off, want: true},
+		{name: "--no-snapshots beats config", flag: &off, auto: &on, show: &on, want: false},
+		{name: "auto_snapshots on", auto: &on, want: true},
+		{name: "show_snapshots alone", show: &on, want: true},
+		{name: "show_snapshots = false", show: &off, want: false},
+		{name: "auto_snapshots off beats show_snapshots", auto: &off, show: &on, want: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := snapshotsRequested(tc.flag, config.FeaturesConfig{AutoSnapshots: tc.auto, ShowSnapshots: tc.show})
+			assert.Equal(t, tc.want, got)
+		})
+	}
 }

@@ -700,9 +700,9 @@ Diff flags:
       --cached     Diff staged changes (alias: --staged)
       --unstaged   Diff unstaged changes only
   -a, --all        Include untracked files
-      --snapshots  Show snapshot history view
+      --snapshots  Take snapshots and show the snapshot history view
       --no-snapshots
-                   Disable taking snapshots
+                   Disable taking snapshots (the default)
   -e, --exclude <glob>
                    Exclude files matching glob (repeatable)
 
@@ -730,9 +730,9 @@ Flags:
       --cached     Diff staged changes (alias: --staged)
       --unstaged   Diff unstaged changes only
   -a, --all        Include untracked files
-      --snapshots  Show snapshot history view
+      --snapshots  Take snapshots and show the snapshot history view
       --no-snapshots
-                   Disable taking snapshots
+                   Disable taking snapshots (the default)
   -b, --branch <branch>
                    Filter comments to a specific branch
   -e, --exclude <glob>
@@ -1000,14 +1000,9 @@ func run() error {
 	// Determine base ref and branch for the diff (used for snapshot keying)
 	baseSHA, branch := snapshotKey(g, args)
 
-	// Determine if snapshots should be taken (auto_snapshots).
-	// --no-snapshots disables taking; auto_snapshots config can also disable.
-	autoSnapshotsDisabled := args.snapshots != nil && !*args.snapshots
-	if !autoSnapshotsDisabled && args.snapshots == nil && cfg.Features.AutoSnapshots != nil && !*cfg.Features.AutoSnapshots {
-		autoSnapshotsDisabled = true
-	}
+	// Determine if snapshots should be taken (off unless asked for).
 	autoSnapshots := args.cmd == "diff" &&
-		!autoSnapshotsDisabled &&
+		snapshotsRequested(args.snapshots, cfg.Features) &&
 		!args.unstaged &&
 		workingTreeInvolved(args)
 
@@ -1828,6 +1823,22 @@ func snapshotKey(g git.Git, args parsedArgs) (baseSHA, branch string) {
 		branch = b
 	}
 	return baseSHA, branch
+}
+
+// snapshotsRequested reports whether the flag or config asks for snapshots.
+// --snapshots/--no-snapshots (flag, nil when neither is given) wins, then
+// auto_snapshots. With neither set, show_snapshots = true turns them on, since
+// that view has nothing to show without them.
+func snapshotsRequested(flag *bool, features config.FeaturesConfig) bool {
+	switch {
+	case flag != nil:
+		return *flag
+	case features.AutoSnapshots != nil:
+		return *features.AutoSnapshots
+	case features.ShowSnapshots != nil && *features.ShowSnapshots:
+		return true
+	}
+	return config.DefaultAutoSnapshots
 }
 
 // snapshotChainOptions returns the reload options for a new snapshot key

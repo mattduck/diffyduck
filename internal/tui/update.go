@@ -3133,7 +3133,7 @@ func (m *Model) ownsSnapshotRefTip(tip, sha string) bool {
 func (m *Model) handleSnapshot() tea.Cmd {
 	if !m.autoSnapshots {
 		now := time.Now()
-		m.statusMessage = "Snapshots not available (no working tree changes)"
+		m.statusMessage = "Snapshots are off (see --snapshots)"
 		m.statusMessageTime = now
 		return m.clearStatusAfter(now)
 	}

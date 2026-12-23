@@ -171,7 +171,7 @@ func TestGenerateExample_ContainsFeatureDefaults(t *testing.T) {
 	assert.Contains(t, output, "commit_batch_size")
 	assert.Contains(t, output, "= 100")
 	assert.Contains(t, output, "snapshots")
-	assert.Contains(t, output, "= true")
+	assert.Contains(t, output, "# auto_snapshots     = false")
 }
 
 func TestGenerateExample_ContainsSyntaxDefaults(t *testing.T) {

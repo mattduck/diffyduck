@@ -4394,7 +4394,7 @@ func TestHandleSnapshot_DisabledShowsStatus(t *testing.T) {
 	newModel, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("S")})
 	result := newModel.(Model)
 
-	assert.Equal(t, "Snapshots not available (no working tree changes)", result.statusMessage)
+	assert.Equal(t, "Snapshots are off (see --snapshots)", result.statusMessage)
 	_ = cmd
 }
 

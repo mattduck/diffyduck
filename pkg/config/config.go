@@ -166,7 +166,7 @@ type SyntaxConfig struct {
 type FeaturesConfig struct {
 	HScrollStep     *int  `toml:"hscroll_step"`
 	CommitBatchSize *int  `toml:"commit_batch_size"`
-	AutoSnapshots   *bool `toml:"auto_snapshots"`    // take snapshots automatically (default: true)
+	AutoSnapshots   *bool `toml:"auto_snapshots"`    // take snapshots automatically (default: false)
 	ShowSnapshots   *bool `toml:"show_snapshots"`    // show snapshot view by default (default: false)
 	ExpandAllBudget *int  `toml:"expand_all_budget"` // max files for full shift-tab expansion (default: 500)
 	ChordTimeoutMs  *int  `toml:"chord_timeout_ms"`  // dual-use prefix timeout in milliseconds (default: 250)
