@@ -270,8 +270,18 @@ On the test case above:
 - Round reviews: correctness with sol
 - Final review (md-finish, no PR): correctness with sol. Run `make check` once at the end; no push.
 
-- r1 — row rebuilds (steps 0-3) — open
+- r1 — row rebuilds (steps 0-3) — done
 - r2 — folding in the background (step 4) — open
 - r3 — batched git reads and the parser pool (steps 5-6) — open
 - r4 — less highlighting (step 7) — open
 - r5 — untracked files (step 8) — open
+
+### r1 handover
+
+- Commits: 89aa15a (benchmarks, refill after each message), 139daa4 (one allocation per build), 987de73 (timed rebuilds while loading), 87e0189 (sol review fixes). Review rvw-20261223-0544: 8 findings, all fixed.
+- Synthetic 379-file diff, 80,726 rows, before -> after: row build 46 -> 8.4ms (442 -> 61MB before the review fixes); `j` after `r` 203 -> 1.1ms; `r` 654 -> 36ms; fold one file 44 -> 9.3ms; `j` during load p90 390 -> 6.4ms, max 489 -> 22ms; whole load 35.9 -> 2.0s (mock git).
+- DECISION: any key or message not listed as safe rebuilds stale rows before it runs. The interval is 100ms, stretching to 500ms when rebuilds are slow. View returns the last frame after a load message until the next rebuild, key or other message.
+- DECISION: move colours are stored on each row when built. Full-file view no longer shows move colours; what it showed before was wrong.
+- Risk: loaded content, and changes in the unfocused window, can show up to 500ms late during a load.
+- Not checked: a real terminal, a real large repo, the race detector. Pre-existing, not fixed: methods under a class can swap order between rebuilds when change counts tie (`structure.TopChanges`).
+- For r2 (new RND item): `handleFoldToggleAll` can leave the cursor on a different line.
