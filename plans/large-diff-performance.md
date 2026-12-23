@@ -272,7 +272,7 @@ On the test case above:
 
 - r1 — row rebuilds (steps 0-3) — done
 - r2 — folding in the background (step 4) — done
-- r3 — batched git reads and the parser pool (steps 5-6) — open
+- r3 — batched git reads and the parser pool (steps 5-6) — done
 - r4 — less highlighting (step 7) — open
 - r5 — untracked files (step 8) — open
 
@@ -296,3 +296,12 @@ On the test case above:
 - Still on the UI thread: unfolding a narrowed commit, reload (R), some files at the first window size.
 - Known gap: if a background commit diff read fails, Tab on one of its files loads only that file; its unfolded siblings stay blank until another Shift-Tab.
 - For r3 (new RND item): `Highlighter.Close` doesn't wait for jobs, and highlighting after it panics.
+
+### r3 handover
+
+- Commits: 548656f (content through one `git cat-file --batch`), f6bee0f (parser pool), f20f87b (sol review fixes). Review rvw-20261223-0641: 9 findings, 7 fixed, 1 judged wrong (1798008313090: `RealGit.Dir` never changes after creation; now documented), 1 moved to r4.
+- Real `atlas.workbench.c` diff, 385 files, before -> after: full load with hunks 6.9-8.2s -> 1.4-1.6s (target 3s); content for 200 files 7.5 -> 0.11s before the review fixes; highlighting 638 sides 2.17 -> 1.34s. Spans and structure of 2,894 real files were identical before and after the pool.
+- DECISION: the batch process answers only for existing files up to 4MB; `git show` handles the rest, so errors are unchanged. It restarts on an index change and on R, and stops after 5s idle. A read that waits over 100ms runs `git show` instead, so a stuck read doesn't hold up others. The reader is `pkg/gitcat`, shared with tdb.
+- DECISION: `MaxStartupConcurrent` is half the cores; tui tests pin it to 4. Every load on the UI thread (Tab, F) runs outside the highlight limit. After `Close`, highlight calls return nothing.
+- Not checked: a real partial clone; Ctrl-C from an editor.
+- For r4 (new RND item): `MergeSpans` can return two spans for one token.
