@@ -3,6 +3,7 @@ package diff
 import (
 	"math"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -36,6 +37,35 @@ func ParseLimit(input string, maxFiles int) (*Diff, error) {
 	if maxFiles <= 0 {
 		maxFiles = math.MaxInt
 	}
+	return parse(input, maxFiles, nil)
+}
+
+// ParsePreferring is ParseLimit, except that over the limit, files that last
+// reports true for are dropped before any other. It holds no more than one file
+// over the limit at a time.
+func ParsePreferring(input string, maxFiles int, last func(File) bool) (*Diff, error) {
+	var lastIdx []int // of the kept files that last reports true for
+	return parse(input, math.MaxInt, func(d *Diff) {
+		n := len(d.Files) - 1
+		if last(d.Files[n]) {
+			lastIdx = append(lastIdx, n)
+		}
+		if n < maxFiles {
+			return
+		}
+		drop := n
+		if len(lastIdx) > 0 {
+			drop = lastIdx[len(lastIdx)-1]
+			lastIdx = lastIdx[:len(lastIdx)-1]
+		}
+		d.Files = slices.Delete(d.Files, drop, drop+1)
+		d.TruncatedFileCount++
+	})
+}
+
+// parse parses a diff, keeping the first maxFiles files. It calls added, if
+// set, after adding each file.
+func parse(input string, maxFiles int, added func(*Diff)) (*Diff, error) {
 	if input == "" {
 		return &Diff{}, nil
 	}
@@ -62,6 +92,9 @@ func ParseLimit(input string, maxFiles int) (*Diff, error) {
 			return false
 		}
 		diff.Files = append(diff.Files, *currentFile)
+		if added != nil {
+			added(diff)
+		}
 		return true
 	}
 
@@ -377,35 +410,4 @@ func HeaderName(p, prefix string) string {
 		}
 	}
 	return strings.TrimPrefix(p, prefix)
-}
-
-// Cap keeps at most maxFiles files, in their order, and counts the rest as
-// truncated. Files that last reports true for are dropped first.
-func (d *Diff) Cap(maxFiles int, last func(File) bool) {
-	if len(d.Files) <= maxFiles {
-		return
-	}
-	isLast := make([]bool, len(d.Files))
-	lastCount := 0
-	for i, f := range d.Files {
-		if last(f) {
-			isLast[i] = true
-			lastCount++
-		}
-	}
-	keepFirst := min(len(d.Files)-lastCount, maxFiles)
-	keepLast := maxFiles - keepFirst
-	kept := make([]File, 0, maxFiles)
-	for i, f := range d.Files {
-		left := &keepFirst
-		if isLast[i] {
-			left = &keepLast
-		}
-		if *left > 0 {
-			*left--
-			kept = append(kept, f)
-		}
-	}
-	d.TruncatedFileCount += len(d.Files) - len(kept)
-	d.Files = kept
 }

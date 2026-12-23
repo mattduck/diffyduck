@@ -3521,7 +3521,10 @@ func (m *Model) loadExpandedCommitDiffs(snap foldSnapshot) {
 			continue
 		}
 		infoExpanded := m.isCommitInfoExpanded(i)
-		m.loadCommitDiff(i)
+		// Not loadCommitDiff: the windows' cursors are for the rows from before
+		// the reload, and are restored after this.
+		m.applyCommitDiff(i, fetchCommitDiff(m.git, m.commits[i].Info, m.logPathspec))
+		m.invalidateAllRowCaches()
 		if !m.commits[i].FilesLoaded {
 			continue // the failure is in the status bar; skeleton kept
 		}

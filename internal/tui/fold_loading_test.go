@@ -6,6 +6,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -287,44 +288,31 @@ func TestFoldAll_TabOnWaitingFile(t *testing.T) {
 	assert.False(t, m.filesLoading())
 }
 
-// Tab and F don't wait for a background file to be highlighted first.
+// Tab and F don't wait for a background file to be highlighted first. Jobs take
+// turns in order, so a key that queued would come after all of these.
 func TestFoldOne_DoesNotWaitForBackgroundHighlights(t *testing.T) {
 	was := runtime.GOMAXPROCS(2) // so that one job fills the highlighter
 	m := foldModel(t, "go")
 	runtime.GOMAXPROCS(was)
 
-	background := func(content string) chan struct{} {
-		done := make(chan struct{})
+	const jobs = 20
+	big := []byte("package p\n" + strings.Repeat("func f() { return g(1, \"a\") }\n", 50_000))
+	var started, done atomic.Int32
+	for range jobs {
 		go func() {
-			defer close(done)
-			_, _, _ = m.highlighter.HighlightWithStructure("x.go", []byte(content))
+			started.Add(1)
+			_, _, _ = m.highlighter.HighlightWithStructure("x.go", big)
+			done.Add(1)
 		}()
-		return done
 	}
-	big := background("package p\n" + strings.Repeat("func f() { return g(1, \"a\") }\n", 100_000))
-	// Once a small job is held up, the big one has the only place.
-	var queued chan struct{}
-	require.Eventually(t, func() bool {
-		queued = background("package p\n")
-		select {
-		case <-queued:
-			return false
-		case <-time.After(200 * time.Millisecond):
-			return true
-		}
-	}, 10*time.Second, time.Millisecond)
+	require.Eventually(t, func() bool { return started.Load() == jobs }, 10*time.Second, time.Millisecond)
+	time.Sleep(20 * time.Millisecond) // for the jobs to queue: too short only hides a failure
 
 	for file, key := range []string{"tab", "F"} {
 		cursorOnHeader(t, m, file)
 		m, _ = sendMsg(m, keyMsg(t, key))
 		require.NotNil(t, m.highlightSpans[file], key)
-		select {
-		case <-queued:
-			t.Fatalf("%s waited for the background job", key)
-		case <-big:
-			t.Fatal("the background job was too short to tell")
-		default:
-		}
+		require.Less(t, done.Load(), int32(jobs/2), "%s waited for the background jobs", key)
 	}
 }
 
@@ -474,6 +462,107 @@ func TestFoldAllLog_DiffMovesLaterFiles(t *testing.T) {
 	assert.NotNil(t, m.highlightSpans[4])
 	assert.False(t, m.filesLoading())
 	assertRowsCurrent(t, m)
+}
+
+// Tab on a commit whose diff is still on its way reads it at once. The other
+// window's cursor and selection stay on their rows as files are added above.
+func TestFoldAllLog_TabOvertakingKeepsOtherWindow(t *testing.T) {
+	for name, diffs := range map[string][]string{
+		"more files": {"new1.go", "a.go", "new2.go"},
+		"same files": {"a.go"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			m, g := logModel(t, [][]string{{"a.go"}, {"x.go", "y.go"}}, [][]string{diffs, {"x.go", "y.go"}})
+			m = splitWindow(m)
+			m.activeWindowIdx = 0
+			// Both windows show hunks, so the diff adds rows even for a.go.
+			for i := range m.windows {
+				m.activeWindowIdx = i
+				m.setCommitsToLevel(0, len(m.commits), sidebyside.CommitFileHunks)
+				m.rebuildRowsCache()
+			}
+			m.activeWindowIdx = 0
+			other := m.windows[1]
+			m.activeWindowIdx = 1
+			cursorOnHeader(t, m, 2) // y.go
+			anchor := other.scroll
+			cursorOnHeader(t, m, 1) // x.go
+			other.visualSelection.Active, other.visualSelection.AnchorRow = true, anchor
+			m.activeWindowIdx = 0
+			m.commitInFlight = map[int]bool{0: true}
+			late := m.fetchCommitDiffCmd(0)()
+
+			m.setFileFoldLevel(0, sidebyside.FoldHeader)
+			m.rebuildRowsCache()
+			cursorOnHeader(t, m, 0) // a.go, which Tab unfolds
+			m, cmd := sendMsg(m, keyMsg(t, "tab"))
+			require.True(t, m.commits[0].FilesLoaded)
+			require.Equal(t, 2, g.calls["sha0"], "the key read it too")
+
+			check := func(when string) {
+				t.Helper()
+				m := m
+				m.activeWindowIdx = 1
+				assert.Equal(t, "b/x.go", m.files[m.getCursorRowIdentity().fileIndex].NewPath, when)
+				at := m.rowIdentityAt(other.visualSelection.AnchorRow)
+				assert.Equal(t, RowKindHeader, at.kind, when)
+				assert.Equal(t, "b/y.go", m.files[at.fileIndex].NewPath, when)
+			}
+			check("after the key")
+			m, cmd2 := sendMsg(m, late)
+			m = runLoads(m, tea.Batch(cmd, cmd2))
+			check("after the loads")
+			assertRowsCurrent(t, m)
+		})
+	}
+}
+
+// A diff can list the files of its skeletons in another order (diff.orderFile
+// changed in between). The cursor and the folds go with each file.
+func TestFoldAllLog_DiffReordersFiles(t *testing.T) {
+	m, _ := logModel(t, [][]string{{"a.go", "z.go"}}, [][]string{{"z.go", "a.go"}})
+	cursorOnHeader(t, m, 0) // a.go
+	m.setFileFoldLevel(0, sidebyside.FoldHunks)
+	m.rebuildRowsPreservingCursor()
+	msg := m.fetchCommitDiffCmd(0)()
+	m.commitInFlight = map[int]bool{0: true}
+	m, cmd := sendMsg(m, msg)
+	m = runLoads(m, cmd)
+
+	id := m.getCursorRowIdentity()
+	assert.Equal(t, RowKindHeader, id.kind)
+	assert.Equal(t, "b/a.go", m.files[id.fileIndex].NewPath)
+	assert.Equal(t, sidebyside.FoldHeader, m.fileFoldLevel(0))
+	assert.Equal(t, sidebyside.FoldHunks, m.fileFoldLevel(1))
+	assertRowsCurrent(t, m)
+}
+
+func TestFileIndexAfterReplace(t *testing.T) {
+	pairs := func(paths ...string) (files []sidebyside.FilePair) {
+		for _, p := range paths {
+			files = append(files, sidebyside.SkeletonFilePairNoStats(p))
+		}
+		return files
+	}
+	for _, tc := range []struct {
+		name     string
+		old, new []sidebyside.FilePair
+		want     []int // of each old file, from index 10
+	}{
+		{"same", pairs("a", "b"), pairs("a", "b"), []int{10, 11}},
+		{"reordered", pairs("a", "b"), pairs("b", "a"), []int{11, 10}},
+		{"named differently", pairs("a", "b"), pairs("a", "c"), []int{10, 11}},
+		{"gone, and another moved into its place", pairs("a", "b"), pairs("b", "c"), []int{-1, 10}},
+		{"listed twice", pairs("a", "a"), pairs("a", "a"), []int{10, 11}},
+		{"fewer", pairs("a", "b"), pairs("b"), []int{-1, 10}},
+	} {
+		moveTo := fileIndexAfterReplace(tc.old, tc.new, 10)
+		for i, want := range tc.want {
+			assert.Equal(t, want, moveTo(10+i), "%s: %d", tc.name, i)
+		}
+		assert.Equal(t, 9, moveTo(9), tc.name)
+		assert.Equal(t, 10+len(tc.old)+len(tc.new)-len(tc.old), moveTo(10+len(tc.old)), tc.name)
+	}
 }
 
 // Content asked for before the file was replaced is dropped, and its slot goes

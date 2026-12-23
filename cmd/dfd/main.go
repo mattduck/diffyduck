@@ -2021,12 +2021,9 @@ func getDiffAll(g *git.RealGit, baseRef string, paths, excludes []string, policy
 		for _, f := range listing.Files {
 			isUntracked[strings.TrimPrefix(strings.TrimSuffix(f, "/"), prefix)] = true
 		}
-		d, err = diff.ParseLimit(output, 0)
-		if err == nil {
-			d.Cap(diff.MaxFiles, func(f diff.File) bool {
-				return (f.OldPath == "/dev/null" || f.IsCopy) && isUntracked[diff.HeaderName(f.NewPath, "b/")]
-			})
-		}
+		d, err = diff.ParsePreferring(output, diff.MaxFiles, func(f diff.File) bool {
+			return (f.OldPath == "/dev/null" || f.IsCopy) && isUntracked[diff.HeaderName(f.NewPath, "b/")]
+		})
 	}
 	if err != nil {
 		return nil, nil, fmt.Errorf("parse diff: %w", err)

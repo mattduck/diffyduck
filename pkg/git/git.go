@@ -1247,7 +1247,10 @@ func (g *RealGit) DiffWithUntracked(baseRef string, files []string, pathspec ...
 		}
 	}
 
-	args := append([]string{"diff"}, prependContextFlag(append([]string{baseRef}, pathspec...))...)
+	// The usual prefixes, whatever diff.mnemonicPrefix or diff.noprefix say, so
+	// that the caller can tell which paths are in files.
+	args := append([]string{"diff", "--src-prefix=a/", "--dst-prefix=b/"},
+		prependContextFlag(append([]string{baseRef}, pathspec...))...)
 	out, err := g.commandWithEnv(env, args...).Output()
 	if err != nil {
 		return "", gitError("git diff", err)

@@ -1172,10 +1172,11 @@ func (m Model) rowIdentityAt(cursorPos int) cursorRowIdentity {
 // findRowOrNearestAbove finds the row matching identity, or the nearest header/separator above.
 // Returns the line index of the found row.
 func (m Model) findRowOrNearestAbove(identity cursorRowIdentity) int {
-	// Use cached rows if valid, otherwise rebuild
+	// Use cached rows if valid, otherwise rebuild. The result is an index into
+	// the rows the window will have, so they are built at its width.
 	rows := m.w().cachedRows
 	if !m.w().rowsCacheValid {
-		rows = m.buildRows()
+		rows = m.buildWindowRows()
 	}
 	if len(rows) == 0 {
 		return 0
@@ -1793,7 +1794,7 @@ func (m Model) separatorMiddleTarget(rows []displayRow, cursorPos int, fileIdx i
 func (m Model) findRowByNewLineNum(fileIdx int, targetLineNum int) int {
 	rows := m.w().cachedRows
 	if !m.w().rowsCacheValid {
-		rows = m.buildRows()
+		rows = m.buildWindowRows()
 	}
 
 	bestIdx := 0

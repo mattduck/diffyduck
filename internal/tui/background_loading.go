@@ -317,16 +317,20 @@ func fetchCommitDiff(g git.Git, info sidebyside.CommitInfo, pathspec []string) c
 
 // loadCommitDiff fetches and parses the diff for a commit on demand.
 // This replaces the skeleton files with fully parsed FilePairs. A failure is
-// reported in the status bar (see fetchCommitDiff).
+// reported in the status bar (see fetchCommitDiff). The other windows' cursors
+// and selections stay on the same logical rows; the caller moves the active
+// window's, and rebuilds its rows.
 func (m *Model) loadCommitDiff(commitIdx int) {
 	if commitIdx < 0 || commitIdx >= len(m.commits) || m.commits[commitIdx].FilesLoaded {
 		return
 	}
 	waiting := m.isCommitWaiting(commitIdx)
-	if m.applyCommitDiff(commitIdx, fetchCommitDiff(m.git, m.commits[commitIdx].Info, m.logPathspec)) {
-		// The files are shared, and their indices may have shifted, so every
-		// window's rows are out of date.
-		m.invalidateAllRowCaches()
+	d := fetchCommitDiff(m.git, m.commits[commitIdx].Info, m.logPathspec)
+	if d.replace {
+		m.replaceKeepingCursors(commitIdx, d, m.activeWindowIdx)
+		m.w().rowsCacheValid = false
+	} else {
+		m.applyCommitDiff(commitIdx, d)
 	}
 	if waiting {
 		// The background read would have queued the files when it arrived, but
@@ -345,29 +349,35 @@ func (m *Model) loadDiffOfFile(i int) int {
 	start, end := m.commitFileStarts[ci], m.commitFileEnd(ci)
 	old := append([]sidebyside.FilePair{}, m.files[start:end]...)
 	m.loadCommitDiff(ci)
-	files := m.files[start:m.commitFileEnd(ci)]
-	if len(files) == len(old) {
-		return i
-	}
-	return fileIndexAfterReplace(old, files, start)(i)
+	return fileIndexAfterReplace(old, m.files[start:m.commitFileEnd(ci)], start)(i)
 }
 
 // applyCommitDiffKeepingCursors applies a diff that arrived in the background,
 // leaving every window's cursor and selection on the same logical rows.
 func (m *Model) applyCommitDiffKeepingCursors(ci int, d commitDiff) {
 	start, end := m.commitFileStarts[ci], m.commitFileEnd(ci)
-	if !d.replace || len(d.files) == end-start {
+	if !d.replace || !replaceMovesFiles(m.files[start:end], d.files) {
 		// No file changes its index, so the rows stay usable until the next
 		// rebuild.
 		m.applyCommitDiff(ci, d)
 		m.markRowsDirty()
 		return
 	}
+	m.replaceKeepingCursors(ci, d, -1)
+}
 
+// replaceKeepingCursors applies a diff that replaces the commit's files, and
+// rebuilds the rows of every window but skip (-1 for none), leaving its cursor
+// and selection on the same logical rows.
+func (m *Model) replaceKeepingCursors(ci int, d commitDiff, skip int) {
+	start, end := m.commitFileStarts[ci], m.commitFileEnd(ci)
 	type place struct{ cursor, anchor cursorRowIdentity }
 	places := make([]place, len(m.windows))
 	active := m.activeWindowIdx
 	for i, w := range m.windows {
+		if i == skip {
+			continue
+		}
 		m.activeWindowIdx = i
 		places[i].cursor = m.getCursorRowIdentity()
 		if w.visualSelection.Active {
@@ -387,6 +397,9 @@ func (m *Model) applyCommitDiffKeepingCursors(ci int, d commitDiff) {
 	}
 	m.applyCommitDiff(ci, d)
 	for i, w := range m.windows {
+		if i == skip {
+			continue
+		}
 		m.activeWindowIdx = i
 		m.rebuildRowsCache()
 		m.adjustScrollToRow(m.findRowOrNearestAbove(move(places[i].cursor)))
@@ -399,17 +412,32 @@ func (m *Model) applyCommitDiffKeepingCursors(ci int, d commitDiff) {
 
 // fileIndexAfterReplace returns a function giving the new index of each file
 // when the files old, from index start, are replaced by files. A replaced file
-// is found by its path, or is -1 if it has gone.
+// is found by its path, or is -1 if it has gone. Between lists of one length, a
+// file whose path is not in the new list takes the same place, unless the file
+// there is another of the old ones: the two can name a file differently.
 func fileIndexAfterReplace(old, files []sidebyside.FilePair, start int) func(int) int {
 	byPath := make(map[string]int, len(files))
 	for i, f := range files {
 		byPath[foldFilePath(f)] = start + i
 	}
+	oldPaths := make(map[string]bool, len(old))
+	for _, f := range old {
+		oldPaths[foldFilePath(f)] = true
+	}
+	sameLen := len(old) == len(files)
 	moved := make([]int, len(old))
 	for i, f := range old {
-		moved[i] = -1
-		if to, ok := byPath[foldFilePath(f)]; ok {
+		path := foldFilePath(f)
+		to, ok := byPath[path]
+		switch {
+		case sameLen && foldFilePath(files[i]) == path: // a path can be listed twice
+			moved[i] = start + i
+		case ok:
 			moved[i] = to
+		case sameLen && !oldPaths[foldFilePath(files[i])]:
+			moved[i] = start + i
+		default:
+			moved[i] = -1
 		}
 	}
 	return func(i int) int {
@@ -423,10 +451,25 @@ func fileIndexAfterReplace(old, files []sidebyside.FilePair, start int) func(int
 	}
 }
 
+// replaceMovesFiles reports whether any file has another index once files take
+// the place of old.
+func replaceMovesFiles(old, files []sidebyside.FilePair) bool {
+	if len(old) != len(files) {
+		return true
+	}
+	moveTo := fileIndexAfterReplace(old, files, 0)
+	for i := range old {
+		if moveTo(i) != i {
+			return true
+		}
+	}
+	return false
+}
+
 // applyCommitDiff puts a commit's diff in place of its skeleton files, and
 // reports whether the files changed. Everything that names a later file by
 // index moves with it. The rows are left as they are: they are out of date, and
-// if the number of files changed they can't be used at all.
+// if any file moved (replaceMovesFiles) they can't be used at all.
 func (m *Model) applyCommitDiff(ci int, d commitDiff) bool {
 	if d.err != "" {
 		m.setStatusError(d.err)
@@ -445,7 +488,7 @@ func (m *Model) applyCommitDiff(ci int, d commitDiff) bool {
 	m.forgetFileLoads(start, end)
 	m.fileMoves = append(m.fileMoves, fileMove{start: start, end: end, delta: delta})
 
-	if delta != 0 {
+	if replaceMovesFiles(m.files[start:end], d.files) {
 		moveTo := fileIndexAfterReplace(m.files[start:end], d.files, start)
 		newFiles := make([]sidebyside.FilePair, 0, len(m.files)+delta)
 		newFiles = append(newFiles, m.files[:start]...)
@@ -508,7 +551,7 @@ func (m *Model) forgetFileLoads(start, end int) {
 }
 
 // moveWindowFiles moves what each window holds by file index after commit ci's
-// skeleton files were replaced by a different number of files. The commit's
+// skeleton files were replaced by files with other indices. The commit's
 // files keep their fold levels by path, and new ones take the commit's level.
 func (m *Model) moveWindowFiles(ci int, moveTo func(int) int) {
 	active := m.activeWindowIdx

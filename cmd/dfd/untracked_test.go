@@ -96,6 +96,16 @@ func TestGetDiffAll_CapKeepsTracked(t *testing.T) {
 	assert.Equal(t, "b/zz.txt", d.Files[diff.MaxFiles-1].NewPath)
 	assert.Equal(t, []string{"venv/ (2 untracked files skipped)"}, skipped)
 
+	// Nor do the prefixes git is set to use change what is dropped.
+	for _, setting := range []string{"diff.mnemonicPrefix", "diff.noprefix"} {
+		runTestGit(t, dir, "config", setting, "true")
+		d, _, err = getDiffAll(git.NewWithDir(dir), "HEAD", nil, nil, all)
+		require.NoError(t, err)
+		assert.Equal(t, 11, d.TruncatedFileCount, setting)
+		assert.Equal(t, "b/zz.txt", d.Files[diff.MaxFiles-1].NewPath, setting)
+		runTestGit(t, dir, "config", "--unset", setting)
+	}
+
 	// Below the root with diff.relative, the diff's paths lack the directory.
 	runTestGit(t, dir, "config", "diff.relative", "true")
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "new", "zz.txt"), []byte("1\n"), 0o644))

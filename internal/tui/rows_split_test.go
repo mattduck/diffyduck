@@ -1,12 +1,14 @@
 package tui
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
 	"github.com/charmbracelet/x/ansi"
 	"github.com/mattduck/diffyduck/pkg/content"
 	"github.com/mattduck/diffyduck/pkg/git"
+	"github.com/mattduck/diffyduck/pkg/sidebyside"
 	"github.com/mattduck/diffyduck/pkg/ticketdb"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -230,4 +232,41 @@ func TestMoveColoursStayOnTheirLinesWhileDirty(t *testing.T) {
 	m, _ = sendMsg(m, rowsFlushMsg{})
 	assert.Equal(t, want, moved(m))
 	assertRowsCurrent(t, m)
+}
+
+// R leaves the cursor on its line in a narrowed window of a vertical split,
+// where a comment above it wraps to more lines than in the whole screen.
+func TestReloadKeepsCursorBelowWrappedComment(t *testing.T) {
+	lines := make([]string, 40)
+	for n := range lines {
+		lines[n] = fmt.Sprintf("new 0.%d", n+1)
+	}
+	store := ticketdb.NewStore(setupTestRepo(t))
+	_, err := store.WriteComment(&ticketdb.Comment{
+		Text: strings.Repeat("some words to wrap ", 20), File: "f0.go", Line: 21,
+		Context: ticketdb.ExtractContextForLine(lines, 21),
+	})
+	require.NoError(t, err)
+
+	var commits []sidebyside.CommitSet
+	reload := func() ([]sidebyside.CommitSet, []Option, error) { return commits, nil, nil }
+	m := loadingModel(t, WithCommentStore(store), WithReloadFunc(reload))
+	commits = append(commits, m.commits...)
+	commits[0].Files = append([]sidebyside.FilePair{}, m.files...)
+	m.commentBranchFilter = CommentBranchAll
+	m.commentDisplayMode = CommentShowAll
+	m = pressKeys(t, m, "ctrl+w %", nil)
+	m.activeWindowIdx = 0
+	m.w().narrow = NarrowScope{Active: true, CommitIdx: 0, FileIdx: 0}
+	m = pressKeys(t, m, "R", nil) // reads the comment
+	m.commentBranchFilter = CommentBranchAll
+	m.commentDisplayMode = CommentShowAll
+	m.rebuildAllRowCachesPreservingCursor()
+	require.Len(t, m.comments[commentKey{fileIndex: 0, newLineNum: 21}], 1)
+	cursorOn(t, m, 0, 24)
+
+	m = pressKeys(t, m, "R", nil)
+	require.True(t, m.w().narrow.Active)
+	require.Len(t, m.comments[commentKey{fileIndex: 0, newLineNum: 21}], 1)
+	assertRowIs(t, m.w(), m.w().scroll, 0, 24)
 }
