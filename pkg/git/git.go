@@ -883,11 +883,19 @@ func (g *RealGit) ListFiles() ([]string, error) {
 // file it tracks is never skipped, since that would read as a deletion. The
 // pathspec (with its leading "--", relative to the command's directory) limits
 // the listing before the policy applies, so naming part of a collapsed
-// directory shows that part.
+// directory shows that part. With a baseRef, so does diff.relative, as it
+// limits the diff.
 func (g *RealGit) UntrackedFiles(policy untracked.Policy, baseRef string, pathspec ...string) (untracked.Listing, error) {
 	files, err := g.listUntracked(pathspec)
 	if err != nil {
 		return untracked.Listing{}, err
+	}
+	if baseRef != "" {
+		prefix, err := g.RelativePrefix()
+		if err != nil {
+			return untracked.Listing{}, err
+		}
+		files = slices.DeleteFunc(files, func(f string) bool { return !strings.HasPrefix(f, prefix) })
 	}
 	root, err := g.repoRoot()
 	if err != nil {
@@ -911,6 +919,49 @@ func (g *RealGit) UntrackedFiles(policy untracked.Policy, baseRef string, pathsp
 		}
 	}
 	return policy.Apply(files, repo)
+}
+
+// RelativePrefix returns the directory, from the repo root and ending in "/",
+// that git diff limits itself to and leaves out of its paths: the command's
+// own when diff.relative is set. "" means the whole repo.
+func (g *RealGit) RelativePrefix() (string, error) {
+	// Fails when the setting is absent, which means false.
+	relative, _ := g.command("config", "--type=bool", "diff.relative").Output()
+	if strings.TrimSpace(string(relative)) != "true" {
+		return "", nil
+	}
+	prefix, err := g.command("rev-parse", "--show-prefix").Output()
+	if err != nil {
+		return "", gitError("git rev-parse", err)
+	}
+	return strings.TrimSuffix(string(prefix), "\n"), nil
+}
+
+// UntrackedBatches splits files (repo-relative), in order, into runs of up to
+// maxBytes of content, so that a caller can diff a large set without holding
+// all of it. A larger file is a batch of its own.
+func (g *RealGit) UntrackedBatches(files []string, maxBytes int64) ([][]string, error) {
+	root, err := g.repoRoot()
+	if err != nil {
+		return nil, err
+	}
+	var batches [][]string
+	start, total := 0, int64(0)
+	for i, f := range files {
+		var size int64
+		if fi, err := os.Lstat(filepath.Join(root, f)); err == nil && fi.Mode().IsRegular() {
+			size = fi.Size()
+		}
+		if i > start && total+size > maxBytes {
+			batches = append(batches, files[start:i])
+			start, total = i, 0
+		}
+		total += size
+	}
+	if start < len(files) {
+		batches = append(batches, files[start:])
+	}
+	return batches, nil
 }
 
 // listUntracked is ListUntrackedFiles limited to a pathspec, as git diff

@@ -1603,7 +1603,7 @@ func (m Model) StatusInfo() StatusInfo {
 		TotalLines: m.w().totalLines,
 	}
 
-	if m.w().totalLines == 0 || len(m.files) == 0 {
+	if m.w().totalLines == 0 {
 		return info
 	}
 

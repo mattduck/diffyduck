@@ -165,19 +165,17 @@ func TestRender_UntrackedExpanded(t *testing.T) {
 	assert.Contains(t, stripped, "+ another.go +15")
 }
 
-func TestRender_UntrackedExpandedOverridesPlain(t *testing.T) {
-	plain := []string{"should_not_appear.go"}
+func TestRender_UntrackedPlainAfterExpanded(t *testing.T) {
+	plain := []string{"nested/"}
 	expanded := []FileChange{
 		{Path: "expanded.go", Status: "+", Added: 10},
 	}
 
-	// When both are provided, expanded wins
 	out := Render("", "", "", nil, nil, plain, expanded, nil)
 	stripped := stripANSI(out)
 
 	assert.Contains(t, stripped, "Untracked:")
-	assert.Contains(t, stripped, "+ expanded.go +10")
-	assert.NotContains(t, stripped, "should_not_appear.go")
+	assert.Regexp(t, `(?s)\+ expanded\.go \+10\n.*  nested/\n`, stripped)
 }
 
 func TestRender_SummaryLine(t *testing.T) {

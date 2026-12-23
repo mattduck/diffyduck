@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/charmbracelet/bubbles/spinner"
@@ -1051,8 +1052,8 @@ type cursorRowIdentity struct {
 	separatorOld   int
 	separatorNew   int
 	separatorIndex int
-	// For skipped notice rows, the notice
-	skippedNotice string
+	// For skipped notice rows, the directory it names
+	skippedDir string
 }
 
 // getCursorRowIdentity returns the identity of the row at the cursor position.
@@ -1143,9 +1144,9 @@ func (m Model) rowIdentityAt(cursorPos int) cursorRowIdentity {
 		}
 	}
 
-	skippedNotice := ""
+	skippedDir := ""
 	if row.kind == RowKindSkippedNotice {
-		skippedNotice = row.truncationMessage
+		skippedDir = noticeDir(row.truncationMessage)
 	}
 
 	return cursorRowIdentity{
@@ -1159,7 +1160,7 @@ func (m Model) rowIdentityAt(cursorPos int) cursorRowIdentity {
 		separatorIndex:      separatorIndex,
 		separatorOld:        separatorOld,
 		separatorNew:        separatorNew,
-		skippedNotice:       skippedNotice,
+		skippedDir:          skippedDir,
 		commentLineNum:      row.commentLineNum,
 		commentID:           row.commentID,
 		commentRowIndex:     row.commentRowIndex,
@@ -1300,6 +1301,11 @@ func (m Model) findRowOrNearestAbove(identity cursorRowIdentity) int {
 		}
 	}
 
+	// A skipped notice that is gone was at the end of the view.
+	if identity.kind == RowKindSkippedNotice {
+		return max(len(rows)-1, 0)
+	}
+
 	// For other rows, find the nearest header or separator above the original position.
 	// For commit rows, find the commit header; for file rows, find the file header.
 	lastHeaderOrSep := 0
@@ -1325,6 +1331,15 @@ func (m Model) findRowOrNearestAbove(identity cursorRowIdentity) int {
 	}
 
 	return lastHeaderOrSep
+}
+
+// noticeDir returns the directory a skipped notice names, without the count
+// after it, which can change on a reload.
+func noticeDir(notice string) string {
+	if i := strings.LastIndex(notice, " ("); i >= 0 {
+		return notice[:i]
+	}
+	return notice
 }
 
 // rowMatchesIdentity checks if a row matches the given identity.
@@ -1431,7 +1446,7 @@ func (m Model) rowMatchesIdentity(row *displayRow, identity cursorRowIdentity, b
 		// One of each at most in a file, or for pagination in the view
 		return row.kind == identity.kind
 	case RowKindSkippedNotice:
-		return row.kind == RowKindSkippedNotice && row.truncationMessage == identity.skippedNotice
+		return row.kind == RowKindSkippedNotice && noticeDir(row.truncationMessage) == identity.skippedDir
 	case RowKindCommitHeader:
 		return row.kind == RowKindCommitHeader && row.commitIndex == identity.commitIndex
 	case RowKindCommitHeaderTopBorder:
@@ -2435,7 +2450,8 @@ func (m *Model) goToPrevComment(includeAll bool) {
 
 // cursorFilePosition returns the file index and line number at the cursor.
 // For non-content rows, lineNum is 0. For commit headers, fileIndex is
-// the first file in the commit (or -1 if no files).
+// the first file in the commit (or -1 if no files), and for the rows after
+// the last file it is the number of files.
 func (m *Model) cursorFilePosition() (fileIndex, lineNum int) {
 	rows := m.getRows()
 	cursorPos := m.cursorLine()
@@ -2449,6 +2465,12 @@ func (m *Model) cursorFilePosition() (fileIndex, lineNum int) {
 		ln = row.pair.New.Num
 	} else if row.kind == RowKindComment {
 		ln = row.commentLineNum
+	}
+	if fi < 0 {
+		switch row.kind {
+		case RowKindTruncationIndicator, RowKindSkippedNotice, RowKindPaginationIndicator:
+			return len(m.files), 0
+		}
 	}
 	// For commit-level rows (fileIndex == -1), use the first file in the commit
 	if fi < 0 && row.commitIndex >= 0 && row.commitIndex < len(m.commitFileStarts) {

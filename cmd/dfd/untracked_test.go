@@ -4,11 +4,13 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/mattduck/diffyduck/pkg/config"
 	"github.com/mattduck/diffyduck/pkg/diff"
 	"github.com/mattduck/diffyduck/pkg/git"
+	"github.com/mattduck/diffyduck/pkg/untracked"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -93,6 +95,18 @@ func TestGetDiffAll_CapKeepsTracked(t *testing.T) {
 	assert.Equal(t, 11, d.TruncatedFileCount)
 	assert.Equal(t, "b/zz.txt", d.Files[diff.MaxFiles-1].NewPath)
 	assert.Equal(t, []string{"venv/ (2 untracked files skipped)"}, skipped)
+
+	// Below the root with diff.relative, the diff's paths lack the directory.
+	runTestGit(t, dir, "config", "diff.relative", "true")
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "new", "zz.txt"), []byte("1\n"), 0o644))
+	runTestGit(t, dir, "add", "new/zz.txt")
+	runTestGit(t, dir, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "new/zz")
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "new", "zz.txt"), []byte("2\n"), 0o644))
+	d, skipped, err = getDiffAll(git.NewWithDir(filepath.Join(dir, "new")), "HEAD", nil, nil, all)
+	require.NoError(t, err)
+	assert.Equal(t, 11, d.TruncatedFileCount)
+	assert.Equal(t, "b/zz.txt", d.Files[diff.MaxFiles-1].NewPath)
+	assert.Empty(t, skipped)
 }
 
 // With nothing but skipped files, diff --all still returns the notices, for
@@ -110,4 +124,91 @@ func TestFetchDiffCommits_OnlySkipped(t *testing.T) {
 	require.Len(t, commits, 1)
 	assert.Empty(t, commits[0].Files)
 	assert.Equal(t, "node_modules/ (3 untracked files skipped)", skippedSummary(commits))
+}
+
+// A nested repository has no diff, so status names it.
+func TestRunStatus_NestedRepoListed(t *testing.T) {
+	dir := newR7Repo(t)
+	nested := filepath.Join(dir, "node_modules", "nested")
+	require.NoError(t, os.MkdirAll(nested, 0o755))
+	runTestGit(t, nested, "init", "-q")
+	runTestGit(t, nested, "-c", "user.email=t@t.com", "-c", "user.name=T", "-c", "commit.gpgsign=false", "commit", "-q", "--allow-empty", "-m", "N")
+	chdirClean(t, dir)
+
+	var err error
+	out := captureStdout(func() { err = runStatus("all", 0, false, untracked.Policy{}) })
+	require.NoError(t, err)
+	assert.Contains(t, out, "node_modules/nested/")
+	assert.NotContains(t, out, "No changes")
+}
+
+// More content than one batch still lists every file, in order.
+func TestRunStatus_UntrackedInBatches(t *testing.T) {
+	dir := newR7Repo(t)
+	writeUntracked(t, dir, "d", 0)
+	line := strings.Repeat("x", 1023) + "\n"
+	for i := range 3 {
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "d", fmt.Sprintf("f%d", i)), []byte(strings.Repeat(line, 5<<10)), 0o644))
+	}
+	chdirClean(t, dir)
+
+	var err error
+	out := captureStdout(func() { err = runStatus("all", 0, false, untracked.Policy{}) })
+	require.NoError(t, err)
+	assert.Regexp(t, `(?s)f0.*f1.*f2.*3 files.*\+15360`, out)
+}
+
+// A setting only diff --all and status use doesn't stop the command that
+// would fix it.
+func TestRun_BadSkipPatternLeavesConfigUsable(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", home)
+	path := config.Path()
+	require.True(t, strings.HasPrefix(path, home), path)
+	require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
+	require.NoError(t, os.WriteFile(path, []byte("[features]\nuntracked_skip_dirs = [\"[x\"]\n"), 0o644))
+	chdirClean(t, newR7Repo(t))
+	args := os.Args
+	t.Cleanup(func() { os.Args = args })
+
+	os.Args = []string{"dfd", "config", "--path"}
+	var err error
+	out := captureStdout(func() { err = run() })
+	require.NoError(t, err)
+	assert.Contains(t, out, path)
+
+	os.Args = []string{"dfd", "status"}
+	captureStdout(func() { err = run() })
+	assert.ErrorContains(t, err, "untracked_skip_dirs")
+}
+
+// With only skipped files to report, a snapshot history that can't be read
+// is still reported.
+func TestRun_OnlySkippedKeepsSnapshotWarning(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	dir := newR7Repo(t)
+	writeUntracked(t, dir, "node_modules", 1)
+	g := git.NewWithDir(dir)
+	head, err := g.RevParse("HEAD")
+	require.NoError(t, err)
+	branch, err := g.CurrentBranch()
+	require.NoError(t, err)
+	ref := filepath.Join(dir, ".git", "refs", "dfd", "snapshots", branch, strings.TrimSpace(head))
+	require.NoError(t, os.MkdirAll(filepath.Dir(ref), 0o755))
+	require.NoError(t, os.WriteFile(ref, []byte(strings.Repeat("1", 40)+"\n"), 0o644))
+	chdirClean(t, dir)
+	args, stderr := os.Args, os.Stderr
+	t.Cleanup(func() { os.Args, os.Stderr = args, stderr })
+	errFile, err := os.Create(filepath.Join(t.TempDir(), "stderr"))
+	require.NoError(t, err)
+	defer errFile.Close()
+
+	os.Args, os.Stderr = []string{"dfd", "diff", "--all", "--snapshots"}, errFile
+	out := captureStdout(func() { err = run() })
+	require.NoError(t, err)
+	assert.Contains(t, out, "No other changes")
+	got, err := os.ReadFile(errFile.Name())
+	require.NoError(t, err)
+	assert.Contains(t, string(got), "reading snapshot history failed")
+	assert.Contains(t, string(got), "node_modules/ (1 untracked file skipped)")
 }

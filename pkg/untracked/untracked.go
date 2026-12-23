@@ -129,6 +129,10 @@ func (p Policy) Apply(files []string, repo Repo) (Listing, error) {
 		return base, nil
 	}
 
+	// inBase reports whether the base holds f, once loaded. git lists a nested
+	// repository as "lib/" when untracked, and as "lib" in a tree.
+	inBase := func(f string) bool { return base[strings.TrimSuffix(f, "/")] }
+
 	matched := map[string]bool{} // matchDir's answers
 	named := map[string]int{}    // directory skipped by name -> files under it
 	dirOf := make([]string, len(files))
@@ -140,7 +144,7 @@ func (p Policy) Apply(files []string, repo Repo) (Listing, error) {
 		if _, err := loadBase(); err != nil {
 			return Listing{}, err
 		}
-		if !base[f] {
+		if !inBase(f) {
 			dirOf[i] = dir
 			named[dir]++
 		}
@@ -150,7 +154,7 @@ func (p Policy) Apply(files []string, repo Repo) (Listing, error) {
 		skipped = append(skipped, Skipped{Dir: d, Files: n})
 	}
 
-	over, err := p.collapse(files, dirOf, repo, loadBase)
+	over, err := p.collapse(files, dirOf, repo, loadBase, inBase)
 	if err != nil {
 		return Listing{}, err
 	}
@@ -228,7 +232,7 @@ func (p Policy) anyExceeded(dirs map[string]*usage) bool {
 // directory up, and a collapsed directory doesn't count towards its parent,
 // so one large folder doesn't hide its siblings. When what remains of the
 // parent is over the limit too, the parent stands for both.
-func (p Policy) collapse(files, dirOf []string, repo Repo, loadBase func() (map[string]bool, error)) ([]Skipped, error) {
+func (p Policy) collapse(files, dirOf []string, repo Repo, loadBase func() (map[string]bool, error), inBase func(string) bool) ([]Skipped, error) {
 	if p.MaxFiles <= 0 && p.MaxBytes <= 0 {
 		return nil, nil
 	}
@@ -244,13 +248,13 @@ func (p Policy) collapse(files, dirOf []string, repo Repo, loadBase func() (map[
 
 	// Most repos stop at one of the two checks below, having listed no
 	// tracked files.
-	var base, tracked map[string]bool // files of the base, directories that aren't new
+	var tracked map[string]bool // directories that aren't new
 	load := func() error {
 		if tracked != nil {
 			return nil
 		}
-		var err error
-		if base, err = loadBase(); err != nil {
+		base, err := loadBase()
+		if err != nil {
 			return err
 		}
 		index, err := repo.Tracked()
@@ -308,7 +312,7 @@ func (p Policy) collapse(files, dirOf []string, repo Repo, loadBase func() (map[
 		dirs = append(dirs, d)
 	}
 	for i, f := range files {
-		if dirOf[i] == "" && !base[f] {
+		if dirOf[i] == "" && !inBase(f) {
 			addTo(left, parent(f), usage{1, size[i]})
 		}
 	}
@@ -330,7 +334,7 @@ func (p Policy) collapse(files, dirOf []string, repo Repo, loadBase func() (map[
 
 	found := map[string]*usage{}
 	for i, f := range files {
-		if dirOf[i] != "" || base[f] {
+		if dirOf[i] != "" || inBase(f) {
 			continue
 		}
 		outermost := ""

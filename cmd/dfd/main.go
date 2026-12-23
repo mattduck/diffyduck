@@ -956,9 +956,12 @@ func run() error {
 		return fmt.Errorf("load config: %w", err)
 	}
 
-	args.untracked, err = untrackedPolicy(cfg.Features, args.includeSkipped)
-	if err != nil {
-		return fmt.Errorf("load config: %w", err)
+	// Only for the commands that use it: dfd config must run to fix it.
+	if args.cmd == "status" || args.allMode {
+		args.untracked, err = untrackedPolicy(cfg.Features, args.includeSkipped)
+		if err != nil {
+			return fmt.Errorf("load config: %w", err)
+		}
 	}
 
 	// Start CPU profiling if requested
@@ -1124,6 +1127,9 @@ func run() error {
 	}
 	if len(commits) == 1 && len(commits[0].Files) == 0 && len(snapshotViewCommits) == 0 {
 		// Nothing to open the TUI on but the notices.
+		if snapshotWarning != "" {
+			fmt.Fprintln(os.Stderr, snapshotWarning)
+		}
 		for _, notice := range commits[0].SkippedNotices {
 			fmt.Fprintln(os.Stderr, notice)
 		}
@@ -1509,6 +1515,10 @@ func runBranches(verbose bool, sinceStr string) error {
 	return nil
 }
 
+// untrackedBatchBytes is how much untracked content dfd status diffs at once.
+// Only the counts and symbols are kept from each batch.
+const untrackedBatchBytes = 8 << 20
+
 // runStatus prints a rich working tree status: branch tree, staged/unstaged
 // changes with structural diffs, and untracked files.
 // untrackedMode is "all" (expand with diffs), "normal" (list paths), or "no" (hide).
@@ -1587,15 +1597,31 @@ func runStatus(untrackedMode string, maxSymbols int, showBranches bool, policy u
 		}
 		skipped = skippedNotices(listing)
 		if untrackedMode == "all" {
-			out, err := g.DiffUntracked(listing.Files)
+			batches, err := g.UntrackedBatches(listing.Files, untrackedBatchBytes)
 			if err != nil {
 				return fmt.Errorf("diff untracked files: %w", err)
 			}
-			parsed, err := diff.ParseLimit(out, 0) // every file is listed
-			if err != nil {
-				return fmt.Errorf("parse untracked diff: %w", err)
+			for _, batch := range batches {
+				out, err := g.DiffUntracked(batch)
+				if err != nil {
+					return fmt.Errorf("diff untracked files: %w", err)
+				}
+				parsed, err := diff.ParseLimit(out, 0) // every file is listed
+				if err != nil {
+					return fmt.Errorf("parse untracked diff: %w", err)
+				}
+				for _, fc := range status.BuildFileChanges(parsed, hl, fetchContent, readFile, false, maxSymbols) {
+					// Copied, since they are slices of the batch's whole diff.
+					fc.Path, fc.OldPath = strings.Clone(fc.Path), strings.Clone(fc.OldPath)
+					untrackedChanges = append(untrackedChanges, fc)
+				}
 			}
-			untrackedChanges = status.BuildFileChanges(parsed, hl, fetchContent, readFile, false, maxSymbols)
+			// A nested repository has no diff, so it is listed by name.
+			for _, f := range listing.Files {
+				if strings.HasSuffix(f, "/") {
+					untrackedPaths = append(untrackedPaths, f)
+				}
+			}
 		} else {
 			untrackedPaths = listing.Files
 		}
@@ -1986,9 +2012,14 @@ func getDiffAll(g *git.RealGit, baseRef string, paths, excludes []string, policy
 	}
 	d, err := diff.Parse(output)
 	if err == nil && d.TruncatedFileCount > 0 && len(listing.Files) > 0 {
+		var prefix string // not in the diff's paths
+		prefix, err = g.RelativePrefix()
+		if err != nil {
+			return nil, nil, err
+		}
 		isUntracked := make(map[string]bool, len(listing.Files))
 		for _, f := range listing.Files {
-			isUntracked[strings.TrimSuffix(f, "/")] = true
+			isUntracked[strings.TrimPrefix(strings.TrimSuffix(f, "/"), prefix)] = true
 		}
 		d, err = diff.ParseLimit(output, 0)
 		if err == nil {

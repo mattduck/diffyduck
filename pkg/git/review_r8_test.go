@@ -40,6 +40,17 @@ func TestRealGit_DiffWithUntracked_SparseCheckout(t *testing.T) {
 	require.NoError(t, err)
 	assert.Contains(t, out, "src/a.go")
 	assert.NotContains(t, out, "scratch/new.go")
+
+	// With no pathspec the file outside the cone, and a repository there,
+	// reach the temporary index.
+	nested := filepath.Join(dir, "scratch", "nested")
+	require.NoError(t, os.Mkdir(nested, 0o755))
+	runGit(t, nested, "init", "-q")
+	runGit(t, nested, "-c", "user.email=t@t.com", "-c", "user.name=T", "-c", "commit.gpgsign=false", "commit", "-q", "--allow-empty", "-m", "N")
+	out, err = diffAll(NewWithDir(dir), "HEAD")
+	require.NoError(t, err)
+	assert.Contains(t, out, "+++ b/scratch/new.go")
+	assert.Contains(t, out, "+++ b/scratch/nested")
 }
 
 // A GIT_INDEX_FILE whose name ends in a space is still the index seeded into

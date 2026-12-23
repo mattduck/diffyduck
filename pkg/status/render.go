@@ -269,8 +269,8 @@ func formatEntrySignature(entry *structure.Entry) string {
 // Render produces the full status output string.
 // repoOp/repoDetail come from git.RepoState() — when non-empty, a header is
 // shown after the branch tree (e.g. "Rebasing: 3/5").
-// untrackedExpanded, when non-nil, replaces the plain untracked listing with
-// full file change details (used by --all mode). skipped holds a notice for
+// untracked holds paths to list by name alone, after untrackedExpanded, the
+// files shown with their change details. skipped holds a notice for
 // each directory of untracked files left out, shown at the end of the
 // untracked section.
 func Render(branchTree string, repoOp, repoDetail string, staged, unstaged []FileChange, untracked []string, untrackedExpanded []FileChange, skipped []string) string {
@@ -325,18 +325,15 @@ func Render(branchTree string, repoOp, repoDetail string, staged, unstaged []Fil
 		needsGap = true
 	}
 
-	// Untracked section — expanded (--all) or plain listing
+	// Untracked section
 	if len(untrackedExpanded) > 0 || len(untracked) > 0 || len(skipped) > 0 {
 		if needsGap {
 			b.WriteByte('\n')
 		}
 		b.WriteString(untrackedBar + bold + "Untracked:" + reset + "\n")
-		if len(untrackedExpanded) > 0 {
-			renderFileChanges(&b, untrackedExpanded, untrackedBar)
-		} else {
-			for _, path := range untracked {
-				b.WriteString(untrackedBar + "  " + fgGray + gitls.Printable(path) + reset + "\n")
-			}
+		renderFileChanges(&b, untrackedExpanded, untrackedBar)
+		for _, path := range untracked {
+			b.WriteString(untrackedBar + "  " + fgGray + gitls.Printable(path) + reset + "\n")
 		}
 		for _, notice := range skipped {
 			b.WriteString(untrackedBar + "  " + fgWhite + notice + reset + "\n")

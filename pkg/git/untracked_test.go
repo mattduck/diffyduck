@@ -64,6 +64,12 @@ func TestRealGit_UntrackedDiffsLeaveNothingBehind(t *testing.T) {
 			dir := plainRepo(t)
 			commitFile(t, dir, "a.txt", "a\n", "A")
 			runGit(t, dir, "config", "core.splitIndex", split)
+			if split == "true" {
+				runGit(t, dir, "update-index", "--split-index")
+				shared, err := filepath.Glob(filepath.Join(dir, ".git", "sharedindex.*"))
+				require.NoError(t, err)
+				require.NotEmpty(t, shared)
+			}
 			writeFile(t, dir, "new.txt", "n\n")
 			writeFile(t, dir, "empty", "")
 			nested := filepath.Join(dir, "nested")
@@ -206,15 +212,79 @@ func TestRealGit_UntrackedFiles_SizeAndIgnored(t *testing.T) {
 // temporary index is not newer than the file.
 func TestRealGit_DiffWithUntracked_SameSecondEdit(t *testing.T) {
 	dir := plainRepo(t)
-	commitFile(t, dir, "a.txt", "1\n", "A")
-	writeFile(t, dir, "a.txt", "2\n")
+	runGit(t, dir, "config", "core.trustctime", "false") // the test can't set a ctime
 	at := time.Now().Add(-time.Hour).Truncate(time.Second)
-	for _, f := range []string{"a.txt", ".git/index"} {
-		require.NoError(t, os.Chtimes(filepath.Join(dir, f), at, at))
-	}
+	setTime := func(name string) { require.NoError(t, os.Chtimes(filepath.Join(dir, name), at, at)) }
+	writeFile(t, dir, "a.txt", "1\n")
+	setTime("a.txt")
+	runGit(t, dir, "add", "a.txt")
+	runGit(t, dir, "commit", "-q", "-m", "A")
+	writeFile(t, dir, "a.txt", "2\n")
+	setTime("a.txt")
+	setTime(".git/index")
 	writeFile(t, dir, "new.txt", "n\n")
 	out, err := diffAll(NewWithDir(dir), "HEAD")
 	require.NoError(t, err)
 	assert.Contains(t, out, "-1\n+2\n")
 	assert.Contains(t, out, "+++ b/new.txt")
+}
+
+// With diff.relative set, git diff covers only the current directory, so the
+// files and notices do too. status (no base ref) still covers the repo.
+func TestRealGit_UntrackedFiles_DiffRelative(t *testing.T) {
+	dir := plainRepo(t)
+	commitFile(t, dir, "a.txt", "a\n", "A")
+	runGit(t, dir, "config", "diff.relative", "true")
+	writeNested(t, dir, "node_modules/x", "x\n")
+	writeNested(t, dir, "sub/venv/x", "x\n")
+	writeNested(t, dir, "sub/y", "y\n")
+	g := NewWithDir(filepath.Join(dir, "sub"))
+
+	l, err := g.UntrackedFiles(defaultPolicy(t, 500), "HEAD")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"sub/y"}, l.Files)
+	assert.Equal(t, []untracked.Skipped{{Dir: "sub/venv", Files: 1}}, l.Skipped)
+
+	l, err = g.UntrackedFiles(defaultPolicy(t, 500), "")
+	require.NoError(t, err)
+	assert.Len(t, l.Skipped, 2)
+}
+
+// A submodule the base tracks, no longer in the index but still checked out,
+// is unchanged, not deleted.
+func TestRealGit_UntrackedFiles_BaseSubmoduleKept(t *testing.T) {
+	dir := plainRepo(t)
+	nested := filepath.Join(dir, "node_modules", "nested")
+	require.NoError(t, os.MkdirAll(nested, 0o755))
+	runGit(t, nested, "init", "-q")
+	runGit(t, nested, "config", "user.email", "test@test.com")
+	runGit(t, nested, "config", "user.name", "Test")
+	runGit(t, nested, "config", "commit.gpgsign", "false")
+	commitFile(t, nested, "n.txt", "n\n", "N")
+	runGit(t, dir, "-c", "advice.addEmbeddedRepo=false", "add", "node_modules/nested")
+	commitFile(t, dir, "a.txt", "a\n", "A")
+	runGit(t, dir, "rm", "-q", "--cached", "node_modules/nested")
+
+	g := NewWithDir(dir)
+	l, err := g.UntrackedFiles(defaultPolicy(t, 500), "HEAD")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"node_modules/nested/"}, l.Files)
+	assert.Empty(t, l.Skipped)
+	out, err := g.DiffWithUntracked("HEAD", l.Files)
+	require.NoError(t, err)
+	assert.Empty(t, out)
+}
+
+func TestRealGit_UntrackedBatches(t *testing.T) {
+	dir := plainRepo(t)
+	for name, size := range map[string]int{"a": 4, "b": 4, "c": 4, "d": 20, "e": 1} {
+		writeFile(t, dir, name, strings.Repeat("x", size))
+	}
+	g := NewWithDir(dir)
+	got, err := g.UntrackedBatches([]string{"a", "b", "c", "d", "e"}, 8)
+	require.NoError(t, err)
+	assert.Equal(t, [][]string{{"a", "b"}, {"c"}, {"d"}, {"e"}}, got)
+	got, err = g.UntrackedBatches(nil, 8)
+	require.NoError(t, err)
+	assert.Empty(t, got)
 }
