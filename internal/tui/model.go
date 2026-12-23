@@ -398,7 +398,8 @@ type Window struct {
 
 	// Row cache - per-window since it depends on fold/narrow state
 	cachedRows     []displayRow // cached result of buildRows()
-	rowsCacheValid bool         // true if cachedRows is up to date
+	rowsCacheValid bool         // false if cachedRows can't be used and must be built again
+	rowsDirty      bool         // true if cachedRows is older than the files (see markRowsDirty)
 	totalLines     int          // total number of displayable lines
 
 	// Search navigation state (per-window, though query is shared)
@@ -502,7 +503,21 @@ type Model struct {
 	startupQueue []int // file indices waiting to be loaded on startup
 	// startupInFlight holds the files the startup queue is loading: a
 	// slot is freed when that file's highlight arrives, not any file's.
-	startupInFlight   map[int]bool
+	startupInFlight map[int]bool
+
+	// pendingHighlights counts the highlights asked for by AllContentLoadedMsg
+	// that haven't arrived. rowsFlushPending is true while a rowsFlushMsg is
+	// due, and rowsFlushTook is how long the last one's rebuild took. See
+	// settleDirtyRows.
+	pendingHighlights int
+	rowsFlushPending  bool
+	rowsFlushTook     time.Duration
+
+	// frame holds the last view drawn, and reuseFrame is true if View can
+	// return it again. See holdFrame.
+	frame      *drawnFrame
+	reuseFrame bool
+
 	startupQueuedInit bool // true once startup queue has been initialized
 
 	// Focus state - true when terminal has focus
@@ -2055,6 +2070,7 @@ func (m *Model) rebuildRowsCache() {
 
 	m.w().cachedRows = m.buildRows()
 	m.w().rowsCacheValid = true
+	m.w().rowsDirty = false
 	m.w().totalLines = len(m.w().cachedRows)
 	m.updateMaxLessWidth()
 }
@@ -2085,35 +2101,33 @@ func (m *Model) invalidateAllRowCaches() {
 
 // rebuildAllRowCachesPreservingCursor rebuilds row caches for ALL windows,
 // preserving each window's cursor position on the same logical row.
-// Use this when shared state changes (e.g., comments added, content loaded).
+// Use this when shared state changes (e.g., comments added).
 func (m *Model) rebuildAllRowCachesPreservingCursor() {
-	if len(m.windows) == 0 {
-		return
-	}
-
 	savedActiveIdx := m.activeWindowIdx
-
-	// Phase 1: Capture cursor identity for each window before invalidating caches
-	identities := make([]cursorRowIdentity, len(m.windows))
 	for i := range m.windows {
 		m.activeWindowIdx = i
-		identities[i] = m.getCursorRowIdentity()
+		m.rebuildRowsPreservingCursor()
 	}
-
-	// Phase 2: Invalidate all caches
-	for _, w := range m.windows {
-		w.rowsCacheValid = false
-	}
-
-	// Phase 3: Rebuild each window and restore cursor position
-	for i := range m.windows {
-		m.activeWindowIdx = i
-		m.rebuildRowsCache()
-		newRowIdx := m.findRowOrNearestAbove(identities[i])
-		m.adjustScrollToRow(newRowIdx)
-	}
-
 	m.activeWindowIdx = savedActiveIdx
+}
+
+// rebuildRowsPreservingCursor rebuilds the active window's rows. The cursor,
+// and the start of a visual selection, stay on the same logical rows, which
+// may have a different index in the new rows.
+func (m *Model) rebuildRowsPreservingCursor() {
+	w := m.w()
+	cursor := m.getCursorRowIdentity()
+	var anchor cursorRowIdentity
+	if w.visualSelection.Active {
+		anchor = m.rowIdentityAt(w.visualSelection.AnchorRow)
+	}
+
+	m.rebuildRowsCache()
+
+	m.adjustScrollToRow(m.findRowOrNearestAbove(cursor))
+	if w.visualSelection.Active {
+		w.visualSelection.AnchorRow = m.findRowOrNearestAbove(anchor)
+	}
 }
 
 // getRows returns the cached rows, rebuilding if necessary.
@@ -3048,6 +3062,7 @@ func (m *Model) resetViewState() {
 	m.loadingFiles = make(map[int]time.Time)
 	m.startupQueue = nil
 	m.startupInFlight = nil
+	m.pendingHighlights = 0
 	m.deferredHistory = nil
 
 	m.comments = make(map[commentKey][]*ticketdb.Comment)
@@ -3061,6 +3076,7 @@ func (m *Model) resetViewState() {
 		w.commitFoldLevels = make(map[int]sidebyside.CommitFoldLevel)
 		w.commitInfoExpanded = make(map[int]bool)
 		w.rowsCacheValid = false
+		w.rowsDirty = false
 		w.cachedRows = nil
 		w.searchMatchIdx = 0
 		w.searchMatchSide = 0

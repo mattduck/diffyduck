@@ -119,7 +119,12 @@ func (m *Model) highlightFileSync(fileIndex int) {
 		OldStructure: convertStructure(oldStructure),
 		NewStructure: convertStructure(newStructure),
 	}
-	m.storeHighlightSpans(msg)
+	if m.storeHighlightSpans(msg) {
+		// The caller acts on the active window's rows next. Other windows
+		// show the file too, and are rebuilt at the end of Update.
+		m.markRowsDirty()
+		m.calculateTotalLines()
+	}
 }
 
 // convertSpans converts highlight.Span to HighlightSpan (avoiding import in messages.go).
@@ -159,7 +164,8 @@ func convertStructure(m *structure.Map) []StructureEntry {
 }
 
 // storeHighlightSpans stores highlight spans, structural diff, and expands semantic context.
-// Returns true if the row layout changed (semantic context expansion or structural diff added rows).
+// Returns true if the row layout changed in any window (semantic context expansion or structural
+// diff added rows). The rows are not rebuilt: the caller does that, or marks them dirty.
 func (m *Model) storeHighlightSpans(msg HighlightReadyMsg) bool {
 	m.highlightSpans[msg.FileIndex] = &FileHighlight{
 		OldSpans: unconvertSpans(msg.OldSpans),
@@ -201,25 +207,19 @@ func (m *Model) storeHighlightSpans(msg HighlightReadyMsg) bool {
 
 	// Check if structural diff would add visible rows.
 	// Structural diff rows appear under file headers, which are only visible
-	// when the commit is not folded. Skip for folded commits to avoid
-	// unnecessary cache rebuilds in log mode.
+	// when the commit is not folded in some window. Skip for folded commits
+	// to avoid unnecessary cache rebuilds in log mode.
 	layoutChanged := pairsChanged
 	if structDiff != nil && structDiff.HasChanges() {
 		commitIdx := m.commitForFile(msg.FileIndex)
 		if commitIdx >= 0 && commitIdx < len(m.commits) {
-			if m.commitFoldLevel(commitIdx) != sidebyside.CommitFolded {
+			if m.commitUnfoldedInAnyWindow(commitIdx) {
 				layoutChanged = true
 			}
 		} else {
 			// No commit structure (e.g., diff mode) - always mark changed
 			layoutChanged = true
 		}
-	}
-	if layoutChanged {
-		// Recalculate totalLines so scroll limits are correct.
-		// Just invalidating rowsCacheValid is not enough because totalLines
-		// is used directly by maxScroll() without triggering a cache rebuild.
-		m.calculateTotalLines()
 	}
 	return layoutChanged
 }

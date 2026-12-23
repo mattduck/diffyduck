@@ -69,10 +69,11 @@ func (m *Model) loadFileContentSync(fileIndex int) bool {
 		}
 	}
 	fp.ContentTruncated = fp.OldContentTruncated || fp.NewContentTruncated
+	// The callers rebuild the active window's rows. Other windows show the
+	// file too, and are rebuilt at the end of Update.
+	m.markRowsDirty()
 	if m.matchCommentsForLoadedContent(fileIndex) > 0 {
-		for _, w := range m.windows {
-			w.rowsCacheValid = false
-		}
+		m.invalidateAllRowCaches()
 	}
 	return true
 }

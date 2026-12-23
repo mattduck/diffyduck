@@ -1211,7 +1211,8 @@ func FuncA() {
 	hlMsg, ok := msg.(HighlightReadyMsg)
 	require.True(t, ok, "expected HighlightReadyMsg")
 
-	m.storeHighlightSpans(hlMsg)
+	nm, _ := m.Update(hlMsg)
+	m = nm.(Model)
 
 	// totalLines should increase to include structural diff rows
 	// because file is folded and structural diff has changes
@@ -1393,7 +1394,8 @@ func FuncA() {
 	hlMsg, ok := msg.(HighlightReadyMsg)
 	require.True(t, ok, "expected HighlightReadyMsg")
 
-	m.storeHighlightSpans(hlMsg)
+	nm, _ := m.Update(hlMsg)
+	m = nm.(Model)
 
 	// totalLines should increase when structural diff has changes (file is folded, so preview rows appear)
 	assert.Greater(t, m.w().totalLines, totalLinesBefore,

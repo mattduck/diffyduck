@@ -393,8 +393,21 @@ func (m Model) buildFileTreePath(fileIdx int, isLastFileInCommit, isFileFolded b
 	}
 }
 
-// View implements tea.Model.
+// View implements tea.Model. While files load it can return the last frame
+// instead of drawing (see holdFrame).
 func (m Model) View() string {
+	if m.reuseFrame && m.frame.view != "" {
+		return m.frame.view
+	}
+	view := m.renderView()
+	if m.frame != nil {
+		m.frame.view = view
+	}
+	return view
+}
+
+// renderView draws the whole screen.
+func (m Model) renderView() string {
 	if m.width == 0 || m.height == 0 {
 		return ""
 	}

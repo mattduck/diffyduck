@@ -67,7 +67,8 @@ func FuncB() {
 	hlMsg, ok := msg.(HighlightReadyMsg)
 	require.True(t, ok, "expected HighlightReadyMsg")
 
-	m.storeHighlightSpans(hlMsg)
+	nm, _ := m.Update(hlMsg)
+	m = nm.(Model)
 
 	// totalLines should now include structural diff rows
 	assert.Greater(t, m.w().totalLines, totalLinesBefore,

@@ -19,13 +19,32 @@ import (
 // the rows of any window whose cache the message left invalid. View has a
 // value receiver and can't keep the rows it builds, so an invalid cache left
 // behind would be built again for every frame until something else built it.
+//
+// Rows that loading files made dirty are rebuilt first if the message needs
+// current ones, and otherwise once every rowsFlushInterval at most
+// (settleDirtyRows).
 func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	// Usually nothing to do: the last Update left them valid. The rows have to
+	// match the files before a load message changes them, as the cursor is
+	// kept on its row by comparing the rows from before and after.
+	m.refillRowCaches()
+	if !handlesDirtyRows(msg) {
+		m.flushDirtyRows()
+	}
 	nm, cmd := m.handleMsg(msg)
 	next, ok := nm.(Model)
 	if !ok {
 		return nm, cmd
 	}
 	next.refillRowCaches()
+	flush := next.settleDirtyRows(isLoadMsg(msg))
+	next.holdFrame(isLoadMsg(msg))
+	if flush != nil {
+		if cmd == nil {
+			return next, flush
+		}
+		return next, tea.Batch(cmd, flush)
+	}
 	return next, cmd
 }
 
@@ -119,37 +138,17 @@ func (m Model) handleMsg(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		msg.FileIndex = m.fileIndexNow(msg.FileIndex, msg.Prepended)
 		if msg.FileIndex >= 0 && msg.FileIndex < len(m.files) {
-			// Check if loading this file's content affects visible rows.
-			// In full-file view, content arrival changes the row layout directly.
-			// Otherwise, content loading only affects layout after highlighting.
-			// completes via storeHighlightSpans.
-			affectsVisibleRows := m.files[msg.FileIndex].ShowFullFile
-
-			// Capture cursor identity before content changes the row layout.
-			var identity cursorRowIdentity
-			if affectsVisibleRows {
-				identity = m.getCursorRowIdentity()
-			}
-
 			m.files[msg.FileIndex].OldContent = msg.OldContent
 			m.files[msg.FileIndex].NewContent = msg.NewContent
 			m.files[msg.FileIndex].ContentTruncated = msg.ContentTruncated
 			m.files[msg.FileIndex].OldContentTruncated = msg.OldTruncated
 			m.files[msg.FileIndex].NewContentTruncated = msg.NewTruncated
-			matched := m.matchCommentsForLoadedContent(msg.FileIndex)
-			m.calculateTotalLines()
+			m.matchCommentsForLoadedContent(msg.FileIndex)
 
-			// Preserve scroll position only if the loaded file affects visible rows.
-			if affectsVisibleRows {
-				newRowIdx := m.findRowOrNearestAbove(identity)
-				m.adjustScrollToRow(newRowIdx)
-			}
-
-			// Comments that matched only once the full content arrived add
-			// rows to every window that shows the file.
-			if matched > 0 {
-				m.rebuildAllRowCachesPreservingCursor()
-			}
+			// The content can add rows in every window that shows the file:
+			// the whole file in full-file view, a separator after the last
+			// hunk, and comments that match only once it has arrived.
+			m.markRowsDirty()
 
 			// File content loaded, but still loading until highlight is ready.
 			// (loading state will be cleared when HighlightReadyMsg arrives)
@@ -164,18 +163,14 @@ func (m Model) handleMsg(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil // stale message from before reload
 		}
 		msg.FileIndex = m.fileIndexNow(msg.FileIndex, msg.Prepended)
-		// Capture cursor identity before highlight changes the row layout.
-		// (expandSemanticContext adds context lines, structural diff adds rows)
-		identity := m.getCursorRowIdentity()
-
-		layoutChanged := m.storeHighlightSpans(msg)
+		// expandSemanticContext adds context lines, structural diff adds rows.
+		if m.storeHighlightSpans(msg) {
+			m.markRowsDirty()
+		}
 		// Clear loading state - file is fully loaded now.
 		m.clearFileLoading(msg.FileIndex)
-
-		// Restore cursor if layout changed (storeHighlightSpans already recalculated totalLines).
-		if layoutChanged {
-			newRowIdx := m.findRowOrNearestAbove(identity)
-			m.adjustScrollToRow(newRowIdx)
+		if m.pendingHighlights > 0 && !m.startupInFlight[msg.FileIndex] {
+			m.pendingHighlights--
 		}
 
 		// Check if there are more files to load from startup queue
@@ -447,10 +442,6 @@ func (m Model) handleMsg(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil // stale message from before reload
 		}
 		if len(msg.Contents) > 0 {
-			// Capture cursor identity before content changes the row layout
-			identity := m.getCursorRowIdentity()
-
-			matched := 0
 			for i := range msg.Contents {
 				fc := &msg.Contents[i]
 				fc.FileIndex = m.fileIndexNow(fc.FileIndex, msg.Prepended)
@@ -462,17 +453,10 @@ func (m Model) handleMsg(msg tea.Msg) (tea.Model, tea.Cmd) {
 					m.files[fc.FileIndex].NewContentTruncated = fc.NewTruncated
 					// As FileContentLoadedMsg: a comment past the last
 					// hunk matches only against the full content.
-					matched += m.matchCommentsForLoadedContent(fc.FileIndex)
+					m.matchCommentsForLoadedContent(fc.FileIndex)
 				}
 			}
-			m.calculateTotalLines()
-
-			// Preserve scroll position
-			newRowIdx := m.findRowOrNearestAbove(identity)
-			m.adjustScrollToRow(newRowIdx)
-			if matched > 0 {
-				m.rebuildAllRowCachesPreservingCursor()
-			}
+			m.markRowsDirty()
 
 			// Highlight the files this batch filled. Not every file: one
 			// whose content hasn't loaded would get an empty highlight,
@@ -480,11 +464,21 @@ func (m Model) handleMsg(msg tea.Msg) (tea.Model, tea.Cmd) {
 			var cmds []tea.Cmd
 			for _, fc := range msg.Contents {
 				if fc.FileIndex >= 0 && fc.FileIndex < len(m.files) {
-					cmds = append(cmds, m.RequestHighlight(fc.FileIndex))
+					if cmd := m.RequestHighlight(fc.FileIndex); cmd != nil {
+						cmds = append(cmds, cmd)
+						m.pendingHighlights++
+					}
 				}
 			}
 			return m, tea.Batch(cmds...)
 		}
+		return m, nil
+
+	case rowsFlushMsg:
+		m.rowsFlushPending = false
+		start := time.Now()
+		m.flushDirtyRows()
+		m.rowsFlushTook = time.Since(start)
 		return m, nil
 
 	case BackgroundCheckMsg:
@@ -657,6 +651,10 @@ func (m Model) dispatchWithModeChecks(action Action) (tea.Model, tea.Cmd) {
 	// Help mode: only navigation subset + close
 	if m.helpMode {
 		return m.dispatchHelpAction(action)
+	}
+
+	if !handlesDirtyRowsAction(action) {
+		m.flushDirtyRows()
 	}
 
 	// Visual mode: intercept exit and yank, fall through for movement/quit
@@ -1045,12 +1043,17 @@ type cursorRowIdentity struct {
 
 // getCursorRowIdentity returns the identity of the row at the cursor position.
 func (m Model) getCursorRowIdentity() cursorRowIdentity {
+	return m.rowIdentityAt(m.cursorLine())
+}
+
+// rowIdentityAt returns the identity of the row at index cursorPos, clamped to
+// the rows there are.
+func (m Model) rowIdentityAt(cursorPos int) cursorRowIdentity {
 	// Use cached rows if valid, otherwise rebuild
 	rows := m.w().cachedRows
 	if !m.w().rowsCacheValid {
 		rows = m.buildRows()
 	}
-	cursorPos := m.cursorLine()
 
 	// Clamp to valid range
 	if cursorPos < 0 {
@@ -1063,7 +1066,7 @@ func (m Model) getCursorRowIdentity() cursorRowIdentity {
 		return cursorRowIdentity{}
 	}
 
-	row := rows[cursorPos]
+	row := &rows[cursorPos]
 
 	// For blank rows, count which blank row this is within the file's blank area
 	blankIndex := 0
@@ -1184,7 +1187,8 @@ func (m Model) findRowOrNearestAbove(identity cursorRowIdentity) int {
 	separatorsSeen := 0
 
 	// First, try to find an exact match
-	for i, row := range rows {
+	for i := range rows {
+		row := &rows[i]
 		// Reset blank counter when file changes
 		if row.fileIndex != lastFileIndexForBlanks {
 			blanksSeen = 0
@@ -1245,7 +1249,8 @@ func (m Model) findRowOrNearestAbove(identity cursorRowIdentity) int {
 	// No exact match — for comment rows, fall back to the content line
 	// the comment was attached to (e.g. when the comment was deleted or shortened).
 	if identity.kind == RowKindComment {
-		for i, row := range rows {
+		for i := range rows {
+			row := &rows[i]
 			if row.kind == RowKindContent && row.fileIndex == identity.fileIndex &&
 				row.pair.New.Num == identity.commentLineNum {
 				return i
@@ -1256,7 +1261,8 @@ func (m Model) findRowOrNearestAbove(identity cursorRowIdentity) int {
 	// For other rows, find the nearest header or separator above the original position.
 	// For commit rows, find the commit header; for file rows, find the file header.
 	lastHeaderOrSep := 0
-	for i, row := range rows {
+	for i := range rows {
+		row := &rows[i]
 		// For commit-related rows (fileIndex == -1), stop when we pass the target commit
 		if identity.fileIndex == -1 {
 			if row.commitIndex > identity.commitIndex {
@@ -1320,7 +1326,8 @@ func hunkStartBelow(rows []displayRow, pos int) (oldNum, newNum int) {
 func findSeparatorRow(rows []displayRow, identity cursorRowIdentity) (int, bool) {
 	type candidate struct{ pos, oldNum, newNum int }
 	var cands []candidate
-	for i, row := range rows {
+	for i := range rows {
+		row := &rows[i]
 		if row.kind == identity.kind && row.fileIndex == identity.fileIndex {
 			o, n := hunkStartBelow(rows, i)
 			cands = append(cands, candidate{i, o, n})
@@ -1355,7 +1362,7 @@ func findSeparatorRow(rows []displayRow, identity cursorRowIdentity) (int, bool)
 // For blank rows, blanksSeen tracks how many blanks we've seen for this file.
 // For commit body rows, commitBodySeen tracks how many body rows we've seen for this commit.
 // For structural diff rows, structuralDiffSeen tracks how many rows we've seen for this file.
-func (m Model) rowMatchesIdentity(row displayRow, identity cursorRowIdentity, blanksSeen, commitBodySeen, commitInfoBodySeen, structuralDiffSeen int) bool {
+func (m Model) rowMatchesIdentity(row *displayRow, identity cursorRowIdentity, blanksSeen, commitBodySeen, commitInfoBodySeen, structuralDiffSeen int) bool {
 	// File index must match
 	if row.fileIndex != identity.fileIndex {
 		return false
@@ -1378,8 +1385,9 @@ func (m Model) rowMatchesIdentity(row displayRow, identity cursorRowIdentity, bl
 		return row.kind == RowKindSeparator
 	case RowKindSeparatorBottom:
 		return row.kind == RowKindSeparatorBottom
-	case RowKindTruncationIndicator:
-		return row.kind == RowKindTruncationIndicator
+	case RowKindTruncationIndicator, RowKindBinaryIndicator, RowKindPaginationIndicator:
+		// One of each at most in a file, or for pagination in the view
+		return row.kind == identity.kind
 	case RowKindCommitHeader:
 		return row.kind == RowKindCommitHeader && row.commitIndex == identity.commitIndex
 	case RowKindCommitHeaderTopBorder:
@@ -1391,6 +1399,8 @@ func (m Model) rowMatchesIdentity(row displayRow, identity cursorRowIdentity, bl
 		return row.kind == RowKindCommitBody && row.commitIndex == identity.commitIndex && commitBodySeen == identity.commitBodyIndex
 	case RowKindCommitInfoHeader:
 		return row.kind == RowKindCommitInfoHeader && row.commitIndex == identity.commitIndex
+	case RowKindCommitInfoBottomBorder:
+		return row.kind == RowKindCommitInfoBottomBorder && row.commitIndex == identity.commitIndex
 	case RowKindCommitInfoBody:
 		// Match the specific commit info body row by index within the info section
 		return row.kind == RowKindCommitInfoBody && row.commitIndex == identity.commitIndex && commitInfoBodySeen == identity.commitInfoBodyIndex
@@ -1976,10 +1986,12 @@ func (m Model) currentFileIndex() int {
 func (m Model) handleSearchInput(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch msg.Type {
 	case tea.KeyEnter:
+		m.flushDirtyRows() // the matches are row indices
 		m.executeSearch()
 		return m, nil
 
 	case tea.KeyEsc:
+		m.flushDirtyRows()
 		m.cancelSearch()
 		return m, nil
 
