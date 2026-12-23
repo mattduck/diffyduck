@@ -271,7 +271,7 @@ On the test case above:
 - Final review (md-finish, no PR): correctness with sol. Run `make check` once at the end; no push.
 
 - r1 — row rebuilds (steps 0-3) — done
-- r2 — folding in the background (step 4) — open
+- r2 — folding in the background (step 4) — done
 - r3 — batched git reads and the parser pool (steps 5-6) — open
 - r4 — less highlighting (step 7) — open
 - r5 — untracked files (step 8) — open
@@ -285,3 +285,14 @@ On the test case above:
 - Risk: loaded content, and changes in the unfocused window, can show up to 500ms late during a load.
 - Not checked: a real terminal, a real large repo, the race detector. Pre-existing, not fixed: methods under a class can swap order between rebuilds when change counts tie (`structure.TopChanges`).
 - For r2 (new RND item): `handleFoldToggleAll` can leave the cursor on a different line.
+
+### r2 handover
+
+- Commits: 8d85038 (background loading for Shift-Tab), 0a76a6c (sol review fixes). Review rvw-20261223-0611: 4 findings, all fixed, plus wrong-file loads found while fixing. The cursor bug from r1 was real and is fixed.
+- Key and redraw with nothing loaded, synthetic diff, before -> after: headers to structure 11.4s -> about 1ms; structure to hunks 7.8s -> 11-14ms. Real `atlas.workbench.c` diff, one run before the review fixes: 1.3ms and 11ms, files on screen loaded after 0.55s, all after 6.5s.
+- Marker: dim `◐ loading…` at the end of an unfolded file's header until its rows are drawn.
+- DECISION: log mode's commit diffs load in the background too, sharing the limit of 8 with files in `processStartupQueue`; r3 plugs in there. Tab on a commit still blocks on its one diff read. F on a file whose commit diff isn't loaded waits for that diff.
+- DECISION: `fileMoves` lists index changes and translates or drops late results. `TestConcurrentLoads_ReachTheirOwnFiles` checks this with loads in goroutines under `-race`.
+- Still on the UI thread: unfolding a narrowed commit, reload (R), some files at the first window size.
+- Known gap: if a background commit diff read fails, Tab on one of its files loads only that file; its unfolded siblings stay blank until another Shift-Tab.
+- For r3 (new RND item): `Highlighter.Close` doesn't wait for jobs, and highlighting after it panics.
