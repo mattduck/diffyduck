@@ -762,6 +762,9 @@ func (m *Model) setCommitFoldLevel(commitIdx int, level sidebyside.CommitFoldLev
 type FileHighlight struct {
 	OldSpans []highlight.Span // spans for old content
 	NewSpans []highlight.Span // spans for new content
+
+	// Where each line starts in that content (see lineOffsets).
+	oldLines, newLines []int32
 }
 
 // FileStructure stores code structure maps for breadcrumbs and structural diff.

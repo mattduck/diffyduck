@@ -2,6 +2,7 @@ package highlight
 
 import (
 	"runtime"
+	"slices"
 	"sort"
 	"sync"
 
@@ -142,7 +143,9 @@ func (h *Highlighter) run(filename string, content []byte, j job) ([]Span, *stru
 	var spans []Span
 	if j.spans {
 		// Merge overlapping spans - later captures in the query override earlier ones
-		spans = MergeSpans(h.runQuery(tree.RootNode(), query, content))
+		// The result is kept for as long as the file is shown, so it is
+		// copied to drop the room MergeSpans allocated and didn't use.
+		spans = slices.Clone(MergeSpans(h.runQuery(tree.RootNode(), query, content)))
 	}
 	var structMap *structure.Map
 	if j.structure {

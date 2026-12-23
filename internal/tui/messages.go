@@ -3,6 +3,7 @@ package tui
 import (
 	"time"
 
+	"github.com/mattduck/diffyduck/pkg/highlight"
 	"github.com/mattduck/diffyduck/pkg/sidebyside"
 	"github.com/mattduck/diffyduck/pkg/ticketdb"
 )
@@ -61,13 +62,8 @@ type HighlightReadyMsg struct {
 	Moves        int              // len(Model.fileMoves) when requested; see fileIndexNow
 }
 
-// HighlightSpan represents a highlighted range with a category.
-// This is a copy of highlight.Span to avoid import cycles.
-type HighlightSpan struct {
-	Start    int // byte offset
-	End      int // byte offset (exclusive)
-	Category int // highlight.Category value
-}
+// HighlightSpan is a highlighted range of a file's content, in bytes.
+type HighlightSpan = highlight.Span
 
 // StructureEntry represents a structural code element for breadcrumbs.
 // This mirrors structure.Entry to avoid import in messages.

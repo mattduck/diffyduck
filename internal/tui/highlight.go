@@ -44,7 +44,7 @@ func highlightSides(fp sidebyside.FilePair, highlightFn func(string, []byte) ([]
 			return nil, nil
 		}
 		spans, structMap, _ := highlightFn(filename, []byte(strings.Join(lines, "\n")))
-		return convertSpans(spans), convertStructure(structMap)
+		return spans, convertStructure(structMap)
 	}
 	var msg HighlightReadyMsg
 	msg.OldSpans, msg.OldStructure = side(fp.OldContent)
@@ -83,22 +83,6 @@ func (m *Model) highlightFileSync(fileIndex int) {
 	}
 }
 
-// convertSpans converts highlight.Span to HighlightSpan (avoiding import in messages.go).
-func convertSpans(spans []highlight.Span) []HighlightSpan {
-	if len(spans) == 0 {
-		return nil
-	}
-	result := make([]HighlightSpan, len(spans))
-	for i, s := range spans {
-		result[i] = HighlightSpan{
-			Start:    s.Start,
-			End:      s.End,
-			Category: int(s.Category),
-		}
-	}
-	return result
-}
-
 // convertStructure converts structure.Map to []StructureEntry (avoiding import in messages.go).
 func convertStructure(m *structure.Map) []StructureEntry {
 	if m == nil || len(m.Entries) == 0 {
@@ -123,10 +107,12 @@ func convertStructure(m *structure.Map) []StructureEntry {
 // Returns true if the row layout changed in any window (semantic context expansion or structural
 // diff added rows). The rows are not rebuilt: the caller does that, or marks them dirty.
 func (m *Model) storeHighlightSpans(msg HighlightReadyMsg) bool {
-	m.highlightSpans[msg.FileIndex] = &FileHighlight{
-		OldSpans: unconvertSpans(msg.OldSpans),
-		NewSpans: unconvertSpans(msg.NewSpans),
+	fh := &FileHighlight{OldSpans: msg.OldSpans, NewSpans: msg.NewSpans}
+	if msg.FileIndex >= 0 && msg.FileIndex < len(m.files) {
+		fp := &m.files[msg.FileIndex]
+		fh.oldLines, fh.newLines = lineOffsets(fp.OldContent), lineOffsets(fp.NewContent)
 	}
+	m.highlightSpans[msg.FileIndex] = fh
 
 	oldStruct := unconvertStructure(msg.OldStructure)
 	newStruct := unconvertStructure(msg.NewStructure)
@@ -189,22 +175,6 @@ func (m *Model) storeHighlightSpans(msg HighlightReadyMsg) bool {
 	return layoutChanged
 }
 
-// unconvertSpans converts HighlightSpan back to highlight.Span.
-func unconvertSpans(spans []HighlightSpan) []highlight.Span {
-	if len(spans) == 0 {
-		return nil
-	}
-	result := make([]highlight.Span, len(spans))
-	for i, s := range spans {
-		result[i] = highlight.Span{
-			Start:    s.Start,
-			End:      s.End,
-			Category: highlight.Category(s.Category),
-		}
-	}
-	return result
-}
-
 // unconvertStructure converts []StructureEntry back to *structure.Map.
 func unconvertStructure(entries []StructureEntry) *structure.Map {
 	if len(entries) == 0 {
@@ -243,36 +213,29 @@ func (m Model) getLineSpansFromFullContent(fileIndex int, lineNum int, isOld boo
 		return nil
 	}
 
-	fp := m.files[fileIndex]
-	var content []string
-	var allSpans []highlight.Span
-
+	lines, spans := fh.newLines, fh.NewSpans
 	if isOld {
-		content = fp.OldContent
-		allSpans = fh.OldSpans
-	} else {
-		content = fp.NewContent
-		allSpans = fh.NewSpans
+		lines, spans = fh.oldLines, fh.OldSpans
 	}
+	if lineNum >= len(lines) || len(spans) == 0 {
+		return nil // past the end, or nothing is highlighted
+	}
+	// The line ends before its newline.
+	return highlight.SpansForLine(spans, int(lines[lineNum-1]), int(lines[lineNum])-1)
+}
 
-	if len(content) == 0 || len(allSpans) == 0 {
+// lineOffsets returns the byte offset of each line's start in the lines joined
+// by newlines, which is the text that is highlighted. One more entry says where
+// a further line would start. It returns nil for no lines.
+func lineOffsets(lines []string) []int32 {
+	if len(lines) == 0 {
 		return nil
 	}
-
-	// Calculate byte offsets for the target line
-	// lineNum is 1-based, so line 1 starts at byte 0
-	lineStart := 0
-	for i := 0; i < lineNum-1 && i < len(content); i++ {
-		lineStart += len(content[i]) + 1 // +1 for newline
+	offsets := make([]int32, len(lines)+1)
+	for i, line := range lines {
+		offsets[i+1] = offsets[i] + int32(len(line)) + 1
 	}
-
-	if lineNum-1 >= len(content) {
-		return nil
-	}
-
-	lineEnd := lineStart + len(content[lineNum-1])
-
-	return highlight.SpansForLine(allSpans, lineStart, lineEnd)
+	return offsets
 }
 
 // extractChangedLines extracts the added and removed line numbers from a file's Pairs.

@@ -1,6 +1,9 @@
 package highlight
 
-import "math"
+import (
+	"math"
+	"sort"
+)
 
 // Span represents a highlighted range in source code.
 type Span struct {
@@ -12,13 +15,14 @@ type Span struct {
 // SpansForLine extracts spans that overlap with a specific line.
 // lineStart and lineEnd are byte offsets for the line (including newline if present).
 // The returned spans have offsets adjusted to be relative to lineStart.
+//
+// spans must be in order and not overlap, as Highlight returns them. It doesn't
+// read the spans before the line, so a line near the end of a file costs about
+// the same as one near the start.
 func SpansForLine(spans []Span, lineStart, lineEnd int) []Span {
+	first := sort.Search(len(spans), func(i int) bool { return spans[i].End > lineStart })
 	var result []Span
-	for _, s := range spans {
-		// Skip spans entirely before this line.
-		if s.End <= lineStart {
-			continue
-		}
+	for _, s := range spans[first:] {
 		// Stop once we're past this line.
 		if s.Start >= lineEnd {
 			break
