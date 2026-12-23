@@ -81,7 +81,7 @@ type Git interface {
 
 	// GetFileContent returns the content of a file at a given ref.
 	// The ref can be a commit, branch, tag, or empty string for the index.
-	// Uses git show <ref>:<path> internally.
+	// The content is what git show <ref>:<path> prints.
 	GetFileContent(ref, path string) (string, error)
 
 	// GetFileContentReader returns a reader for streaming file content at a given ref.

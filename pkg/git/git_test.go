@@ -997,7 +997,7 @@ func TestRealGit_SnapshotRefs_BranchIsolation(t *testing.T) {
 
 // Helper functions for integration tests
 
-func runGit(t *testing.T, dir string, args ...string) string {
+func runGit(t testing.TB, dir string, args ...string) string {
 	t.Helper()
 	cmd := exec.Command("git", args...)
 	cmd.Dir = dir
@@ -1021,7 +1021,7 @@ func runGitWithEnv(t *testing.T, dir string, env []string, args ...string) strin
 	return string(out)
 }
 
-func writeFile(t *testing.T, dir, name, content string) {
+func writeFile(t testing.TB, dir, name, content string) {
 	t.Helper()
 	path := dir + "/" + name
 	if err := os.WriteFile(path, []byte(content), 0644); err != nil {

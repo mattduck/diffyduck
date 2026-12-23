@@ -32,6 +32,9 @@ type RealGit struct {
 	// topMu guards top, the repository root cached by repoRoot.
 	topMu sync.Mutex
 	top   string
+
+	// blobs reads file content (GetFileContent, GetFileContentReader).
+	blobs blobReader
 }
 
 // New creates a new RealGit instance.
@@ -747,10 +750,15 @@ func (g *RealGit) ObjectType(ref, path string) (string, error) {
 	return strings.TrimSpace(string(out)), nil
 }
 
-// GetFileContent returns the content of a file at a given ref.
-// Uses git show <ref>:<path> to retrieve the content.
-// If ref is empty, retrieves from the index (staged content).
+// GetFileContent returns the content of a file at a given ref, as git show
+// <ref>:<path> prints it. If ref is empty, retrieves from the index (staged
+// content). It reads through the shared batch process where that can answer
+// (see blobReader), and runs git show otherwise.
 func (g *RealGit) GetFileContent(ref, path string) (string, error) {
+	if data, ok := g.readBlob(ref, path); ok {
+		return string(data), nil
+	}
+
 	// Build the ref:path specifier
 	specifier := ref + ":" + path
 
@@ -774,7 +782,13 @@ func (g *RealGit) GetFileContent(ref, path string) (string, error) {
 // The caller must close the returned ReadCloser when done.
 // The cleanup function must be called after closing the reader. Pass true when
 // the caller stopped reading before EOF, so the git process can be killed.
+// Like GetFileContent, it runs git show only for what the batch process can't
+// answer.
 func (g *RealGit) GetFileContentReader(ref, path string) (io.ReadCloser, func(earlyStop bool) error, error) {
+	if data, ok := g.readBlob(ref, path); ok {
+		return io.NopCloser(bytes.NewReader(data)), func(bool) error { return nil }, nil
+	}
+
 	specifier := ref + ":" + path
 
 	cmd := g.command("show", specifier)
@@ -1079,19 +1093,27 @@ func (g *RealGit) CreateSnapshot(parentSHA string, message string) (string, erro
 	return strings.TrimSpace(string(commitOut)), nil
 }
 
-// seedIndex copies the index git would use to path, if there is one yet.
-// --git-path index names it: an inherited GIT_INDEX_FILE when unpinned (an
-// alternate index the caller selected), else the repository's (or linked
-// worktree's) own. The path is relative to the command's directory.
-func (g *RealGit) seedIndex(path string) error {
+// indexPath returns the path of the index git would use. --git-path index
+// names it: an inherited GIT_INDEX_FILE when unpinned (an alternate index the
+// caller selected), else the repository's (or linked worktree's) own.
+func (g *RealGit) indexPath() (string, error) {
 	out, err := g.command("rev-parse", "--git-path", "index").Output()
 	if err != nil {
-		return fmt.Errorf("get index path: %w", err)
+		return "", fmt.Errorf("get index path: %w", err)
 	}
 	// Only the trailing newline: a path may itself end in a space.
-	realIndex := strings.TrimSuffix(string(out), "\n")
-	if !filepath.IsAbs(realIndex) && g.Dir != "" {
-		realIndex = filepath.Join(g.Dir, realIndex)
+	path := strings.TrimSuffix(string(out), "\n")
+	if !filepath.IsAbs(path) && g.Dir != "" {
+		path = filepath.Join(g.Dir, path) // it is relative to the command's directory
+	}
+	return path, nil
+}
+
+// seedIndex copies the index git would use to path, if there is one yet.
+func (g *RealGit) seedIndex(path string) error {
+	realIndex, err := g.indexPath()
+	if err != nil {
+		return err
 	}
 	data, err := os.ReadFile(realIndex)
 	if err != nil {

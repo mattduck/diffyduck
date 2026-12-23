@@ -250,12 +250,12 @@ func TestParseTreeMatchesLsTree(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer cf.close()
-	objs, err := cf.get([]string{tree + ":data"})
+	defer cf.Close()
+	objs, err := cf.Get([]string{tree + ":data"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	got, err := parseTree(objs[0].data, len(objs[0].sha)/2)
+	got, err := parseTree(objs[0].Data, len(objs[0].SHA)/2)
 	if err != nil {
 		t.Fatal(err)
 	}

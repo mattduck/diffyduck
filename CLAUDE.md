@@ -56,6 +56,7 @@ User → rpt CLI → pkg/rpconfig (rules) + pkg/scanner (RPT annotations)
 **Shared packages:**
 - **`pkg/ticketdb/`** — git-backed comment/note/ticket store (`Store`, `Comment`, `Index`, `Matcher`)
 - **`pkg/ticketcli/`** — comment/note CLI logic and formatting (cgo-free; used by both `dfd` and `tdb`)
+- **`pkg/gitcat/`** — reads many git objects through one `git cat-file --batch` process (used by `pkg/ticketdb`, and by `pkg/git` for file content)
 - **`pkg/scanner/`** — configurable code-comment marker parser (`RPT`/`NORPT` + `TODO`/`FIXME`/…)
 - **`pkg/rpconfig/`** — `revparrot.toml` rules/globs loader and `Matcher`
 
@@ -64,7 +65,7 @@ User → rpt CLI → pkg/rpconfig (rules) + pkg/scanner (RPT annotations)
 - **`pkg/diff/`** — Unified diff parsing (`Diff` → `File` → `Hunk` → `Line`)
 - **`pkg/sidebyside/`** — Transform diffs to side-by-side pairs (`FilePair`, `LinePair`)
 - **`pkg/content/`** — Lazy content fetching with caching
-- **`pkg/highlight/`** — Tree-sitter syntax highlighting engine
+- **`pkg/highlight/`** — Tree-sitter syntax highlighting engine (a pool of parsers; at most half the cores work at once, except for a file the user is waiting for)
 - **`pkg/inlinediff/`** — Word-level diff highlighting within lines
 - **`pkg/pager/`** — Stdin reading and ANSI stripping
 

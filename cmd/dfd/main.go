@@ -980,6 +980,7 @@ func run() error {
 	}
 
 	g := git.New()
+	defer g.Close()
 
 	// A single "A..B" / "A...B" diff argument becomes two refs. The refs as
 	// written are kept for reload, which splits them again ("..." takes a
@@ -1460,6 +1461,7 @@ func runBranches(verbose bool, sinceStr string) error {
 // untrackedMode is "all" (expand with diffs), "normal" (list paths), or "no" (hide).
 func runStatus(untrackedMode string, maxSymbols int, showBranches bool) error {
 	g := git.New()
+	defer g.Close()
 	hl := highlight.New()
 
 	// 1. Branch tree (only with --branches, filtered to last 30 days)
@@ -1650,6 +1652,7 @@ func runClean() error {
 // the ref named a pull request; reload then refetches it.
 func runLogMode(cfg config.Config, args parsedArgs, prs *prSession) error {
 	g := git.New()
+	defer g.Close()
 
 	// Build extra args for git log (ref range + --since + pathspec)
 	pathspec := buildPathspec(args.paths, args.excludes)

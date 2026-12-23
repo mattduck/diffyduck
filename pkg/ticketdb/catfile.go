@@ -1,128 +1,22 @@
 package ticketdb
 
 import (
-	"bufio"
 	"bytes"
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"io"
-	"os/exec"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
+
+	"github.com/mattduck/diffyduck/pkg/gitcat"
 )
 
-// catFile is one `git cat-file --batch` process, asked for objects in rounds.
-// A read of the store makes every object request through one, so it starts
-// one git process however many rounds it needs; starting a git process is the
-// dominant cost of a small read (around 25-30ms each on macOS).
-type catFile struct {
-	cmd   *exec.Cmd
-	stdin io.WriteCloser
-	out   *bufio.Reader
-}
-
-// gitObject is one cat-file --batch response. missing is set when git could
-// not resolve the name ("missing" or "ambiguous").
-type gitObject struct {
-	sha     string
-	typ     string
-	data    []byte
-	missing bool
-}
-
-// startCatFile starts `git cat-file --batch` in the store's directory.
-func (s *Store) startCatFile() (*catFile, error) {
-	cmd := s.gitCmd("cat-file", "--batch")
-	stdin, err := cmd.StdinPipe()
-	if err != nil {
-		return nil, err
-	}
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return nil, err
-	}
-	if err := cmd.Start(); err != nil {
-		return nil, fmt.Errorf("batch read: %w", err)
-	}
-	return &catFile{cmd: cmd, stdin: stdin, out: bufio.NewReaderSize(stdout, 64<<10)}, nil
-}
-
-// get requests the named objects and returns one response per name, in order.
-// Names are written from a goroutine so a request larger than the pipe buffer
-// can't deadlock against git's output.
-func (c *catFile) get(names []string) ([]gitObject, error) {
-	werr := make(chan error, 1)
-	go func() {
-		var buf bytes.Buffer
-		for _, n := range names {
-			buf.WriteString(n)
-			buf.WriteByte('\n')
-		}
-		_, err := c.stdin.Write(buf.Bytes())
-		werr <- err
-	}()
-
-	objs := make([]gitObject, 0, len(names))
-	var rerr error
-	for range names {
-		obj, err := c.readObject()
-		if err != nil {
-			rerr = err
-			break
-		}
-		objs = append(objs, obj)
-	}
-	if rerr != nil {
-		// Stop git so a blocked writer returns.
-		_ = c.cmd.Process.Kill()
-		<-werr
-		return nil, fmt.Errorf("batch read: %w", rerr)
-	}
-	if err := <-werr; err != nil {
-		return nil, fmt.Errorf("batch read: %w", err)
-	}
-	return objs, nil
-}
-
-// readObject reads one response: "<sha> <type> <size>\n<content>\n", or
-// "<name> missing\n" / "<name> ambiguous\n".
-func (c *catFile) readObject() (gitObject, error) {
-	line, err := c.out.ReadString('\n')
-	if err != nil {
-		return gitObject{}, err
-	}
-	header := strings.TrimSuffix(line, "\n")
-	if strings.HasSuffix(header, " missing") || strings.HasSuffix(header, " ambiguous") {
-		return gitObject{missing: true}, nil
-	}
-	parts := strings.Fields(header)
-	if len(parts) != 3 {
-		return gitObject{}, fmt.Errorf("unexpected header %q", header)
-	}
-	size, err := strconv.Atoi(parts[2])
-	if err != nil || size < 0 {
-		return gitObject{}, fmt.Errorf("unexpected header %q", header)
-	}
-	data := make([]byte, size+1)
-	if _, err := io.ReadFull(c.out, data); err != nil {
-		return gitObject{}, err
-	}
-	if data[size] != '\n' {
-		return gitObject{}, errors.New("object not followed by a newline")
-	}
-	return gitObject{sha: parts[0], typ: parts[1], data: data[:size:size]}, nil
-}
-
-// close ends the process: git exits when its stdin closes.
-func (c *catFile) close() {
-	if c == nil {
-		return
-	}
-	_ = c.stdin.Close()
-	_ = c.cmd.Wait()
+// startCatFile starts `git cat-file --batch` in the store's directory. A read
+// of the store makes every object request through one, so it starts one git
+// process however many rounds it needs.
+func (s *Store) startCatFile() (*gitcat.Process, error) {
+	return gitcat.Start(s.gitCmd("cat-file", "--batch"))
 }
 
 // parseTree parses a raw tree object, as cat-file --batch prints it, into a
@@ -150,13 +44,13 @@ func parseTree(data []byte, hashLen int) (map[string]string, error) {
 
 // openRead resolves the comments ref and finds the common git dir with one
 // `git rev-parse`, while a cat-file --batch process starts beside it. It
-// returns treeSHA "" (and no catFile) when the ref doesn't exist. The caller
-// must close the catFile.
-func (s *Store) openRead() (treeSHA, commonDir string, cf *catFile, err error) {
+// returns treeSHA "" (and no process) when the ref doesn't exist. The caller
+// must close the process.
+func (s *Store) openRead() (treeSHA, commonDir string, cf *gitcat.Process, err error) {
 	var (
 		wg     sync.WaitGroup
 		cfErr  error
-		cfOpen *catFile
+		cfOpen *gitcat.Process
 	)
 	wg.Add(1)
 	go func() {
@@ -166,7 +60,7 @@ func (s *Store) openRead() (treeSHA, commonDir string, cf *catFile, err error) {
 	treeSHA, commonDir, err = s.resolveRefAndCommonDir()
 	wg.Wait()
 	if err != nil || treeSHA == "" {
-		cfOpen.close()
+		cfOpen.Close()
 		return "", "", nil, err
 	}
 	if cfErr != nil {
@@ -234,30 +128,30 @@ func (s *Store) readComments(ids []string, withIndex bool) ([]*Comment, readStat
 	if err != nil || treeSHA == "" {
 		return nil, st, err
 	}
-	defer cf.close()
+	defer cf.Close()
 
 	names := []string{treeSHA + ":data"}
 	if withIndex {
 		names = append(names, treeSHA+":index")
 	}
-	objs, err := cf.get(names)
+	objs, err := cf.Get(names)
 	if err != nil {
 		return nil, st, err
 	}
 	dataObj := objs[0]
-	if dataObj.missing || dataObj.typ != "tree" {
+	if dataObj.Missing || dataObj.Type != "tree" {
 		return nil, st, fmt.Errorf("listing data entries from tree %s: no data tree", treeSHA)
 	}
-	entries, err := parseTree(dataObj.data, len(dataObj.sha)/2)
+	entries, err := parseTree(dataObj.Data, len(dataObj.SHA)/2)
 	if err != nil {
 		return nil, st, fmt.Errorf("listing data entries from tree %s: %w", treeSHA, err)
 	}
 	if withIndex {
 		idxObj := objs[1]
-		if idxObj.missing || idxObj.typ != "blob" {
+		if idxObj.Missing || idxObj.Type != "blob" {
 			return nil, st, fmt.Errorf("reading index from tree %s: no index blob", treeSHA)
 		}
-		ids = ParseIndex(string(idxObj.data)).All()
+		ids = ParseIndex(string(idxObj.Data)).All()
 	}
 
 	cache := loadBlobCache(commonDir)
@@ -287,17 +181,17 @@ func (s *Store) readComments(ids []string, withIndex bool) ([]*Comment, readStat
 	}
 	if len(misses) > 0 {
 		st.reads = len(misses)
-		objs, err := cf.get(misses)
+		objs, err := cf.Get(misses)
 		if err != nil {
 			return nil, st, err
 		}
 		for i, obj := range objs {
-			if obj.missing || obj.typ != "blob" {
+			if obj.Missing || obj.Type != "blob" {
 				delete(contents, misses[i])
 				continue
 			}
-			contents[misses[i]] = obj.data
-			cache.put(misses[i], obj.data)
+			contents[misses[i]] = obj.Data
+			cache.put(misses[i], obj.Data)
 		}
 	}
 	_ = cache.save()
