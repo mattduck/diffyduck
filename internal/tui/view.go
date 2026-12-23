@@ -1012,10 +1012,73 @@ func commitHeaderSearchText(commit sidebyside.CommitSet) string {
 	return s
 }
 
+// fileHeaderInfo is what a file's header row shows, and the width it takes.
+type fileHeaderInfo struct {
+	text           string
+	added, removed int
+	boxWidth       int // width of the header with its border, from fileHeaderBoxWidth
+}
+
+// newFileHeaderInfo formats and measures the header of one file.
+func newFileHeaderInfo(fp *sidebyside.FilePair) fileHeaderInfo {
+	h := fileHeaderInfo{text: formatFileHeader(*fp)}
+	h.added, h.removed = countFileStats(*fp)
+	h.boxWidth = fileHeaderBoxWidth(h.text, h.added, h.removed)
+	return h
+}
+
+// estimateRowCount returns roughly how many rows buildRows will create, so it
+// can allocate them once. A row is large, and growing a slice of tens of
+// thousands copies them all several times over. Too low an estimate costs one
+// more growth and too high a little memory; neither changes the rows.
+func (m Model) estimateRowCount() int {
+	const (
+		rowsPerCommit  = 4  // header, border, commit info header, separator
+		rowsPerFile    = 4  // header, spacer, margin, next file's top border
+		rowsPerHunk    = 3  // the separator's rows
+		rowsPerComment = 10 // borders, author line and a few lines of text
+		slack          = 64 // expanded commit info, structure previews, indicators
+	)
+	n := len(m.commits)*rowsPerCommit + len(m.comments)*rowsPerComment + slack
+	narrow := &m.w().narrow
+	for i := range m.files {
+		if !narrow.IncludesFile(i) {
+			continue
+		}
+		switch m.fileFoldLevel(i) {
+		case sidebyside.FoldHeader:
+			n++
+			continue
+		case sidebyside.FoldStructure:
+			n += rowsPerFile
+			continue
+		}
+		fp := &m.files[i]
+		n += rowsPerFile + len(fp.Pairs)
+		if fp.ShowFullFile && fp.HasContent() {
+			n += max(len(fp.OldContent), len(fp.NewContent))
+			continue
+		}
+		n += 2 * rowsPerHunk // before the first hunk and after the last
+		prevLeft, prevRight := 0, 0
+		for j := range fp.Pairs {
+			pair := &fp.Pairs[j]
+			if j > 0 && isHunkBoundary(prevLeft, prevRight, pair.Old.Num, pair.New.Num) {
+				n += rowsPerHunk
+			}
+			if pair.Old.Num > 0 {
+				prevLeft = pair.Old.Num
+			}
+			if pair.New.Num > 0 {
+				prevRight = pair.New.Num
+			}
+		}
+	}
+	return n
+}
+
 // buildRows creates all displayable rows from the model data.
 func (m Model) buildRows() []displayRow {
-	suffixes := m.commentSuffixMap()
-	var rows []displayRow
 
 	// Handle legacy case where Model was created without using New/NewWithCommits
 	// (e.g., tests that directly set m.files)
@@ -1023,7 +1086,12 @@ func (m Model) buildRows() []displayRow {
 		return m.buildRowsLegacy()
 	}
 
-	// Calculate consistent header box width for borders from max per-file width
+	suffixes := m.commentSuffixMap()
+	rows := make([]displayRow, 0, m.estimateRowCount())
+
+	// Calculate consistent header box width for borders from max per-file width.
+	// The headers are kept for the file rows below.
+	headers := make([]fileHeaderInfo, len(m.files))
 	maxBoxWidth := 0
 	for commitIdx, commit := range m.commits {
 		if commit.Info.HasMetadata() && m.commitFoldLevel(commitIdx) == sidebyside.CommitFolded {
@@ -1035,13 +1103,8 @@ func (m Model) buildRows() []displayRow {
 			endIdx = m.commitFileStarts[commitIdx+1]
 		}
 		for fileIdx := startIdx; fileIdx < endIdx; fileIdx++ {
-			fp := m.files[fileIdx]
-			header := formatFileHeader(fp)
-			added, removed := countFileStats(fp)
-			bw := fileHeaderBoxWidth(header, added, removed)
-			if bw > maxBoxWidth {
-				maxBoxWidth = bw
-			}
+			headers[fileIdx] = newFileHeaderInfo(&m.files[fileIdx])
+			maxBoxWidth = max(maxBoxWidth, headers[fileIdx].boxWidth)
 		}
 	}
 
@@ -1303,8 +1366,11 @@ func (m Model) buildRows() []displayRow {
 			if !m.w().narrow.IncludesFile(fileIdx) {
 				continue
 			}
-			fp := m.files[fileIdx]
-			rows = m.buildFileRows(rows, fileIdx, fp, startIdx, endIdx, headerBoxWidth, suffixes)
+			if headers[fileIdx].boxWidth == 0 {
+				// A file of a folded commit, shown because the view is narrowed to it.
+				headers[fileIdx] = newFileHeaderInfo(&m.files[fileIdx])
+			}
+			rows = m.buildFileRows(rows, fileIdx, headers[fileIdx], startIdx, endIdx, headerBoxWidth, suffixes)
 		}
 
 		// Add separator row between commits (blank line after last file, before next commit)
@@ -1369,17 +1435,14 @@ func (m Model) buildRows() []displayRow {
 // This maintains backward compatibility with tests that directly set m.files.
 func (m Model) buildRowsLegacy() []displayRow {
 	suffixes := m.commentSuffixMap()
-	var rows []displayRow
+	rows := make([]displayRow, 0, m.estimateRowCount())
 
 	// Calculate consistent header box width for borders from max per-file width
+	headers := make([]fileHeaderInfo, len(m.files))
 	maxBoxWidth := 0
-	for _, fp := range m.files {
-		header := formatFileHeader(fp)
-		added, removed := countFileStats(fp)
-		bw := fileHeaderBoxWidth(header, added, removed)
-		if bw > maxBoxWidth {
-			maxBoxWidth = bw
-		}
+	for i := range m.files {
+		headers[i] = newFileHeaderInfo(&m.files[i])
+		maxBoxWidth = max(maxBoxWidth, headers[i].boxWidth)
 	}
 
 	iconPartWidth := 3 + 1 + 1 // "   ◐ "
@@ -1414,12 +1477,12 @@ func (m Model) buildRowsLegacy() []displayRow {
 	// Add file rows (no commit headers in legacy mode)
 	// Note: The first file's top border is rendered specially in getVisibleRows,
 	// not as part of the content rows (so it doesn't affect cursor line numbering).
-	for fileIdx, fp := range m.files {
+	for fileIdx := range m.files {
 		// Skip files outside narrow scope
 		if !m.w().narrow.IncludesFile(fileIdx) {
 			continue
 		}
-		rows = m.buildFileRows(rows, fileIdx, fp, 0, len(m.files), headerBoxWidth, suffixes)
+		rows = m.buildFileRows(rows, fileIdx, headers[fileIdx], 0, len(m.files), headerBoxWidth, suffixes)
 	}
 
 	// Add truncation indicator if files were omitted
@@ -1437,10 +1500,12 @@ func (m Model) buildRowsLegacy() []displayRow {
 	return rows
 }
 
-// buildFileRows adds all rows for a single file to the rows slice.
-func (m Model) buildFileRows(rows []displayRow, fileIdx int, fp sidebyside.FilePair, commitStartIdx, commitEndIdx int, headerBoxWidth int, suffixes map[string]string) []displayRow {
-	added, removed := countFileStats(fp)
-	status := fileStatusFromPair(fp)
+// buildFileRows adds all rows for a single file to the rows slice. info is the
+// file's header, from newFileHeaderInfo.
+func (m Model) buildFileRows(rows []displayRow, fileIdx int, info fileHeaderInfo, commitStartIdx, commitEndIdx int, headerBoxWidth int, suffixes map[string]string) []displayRow {
+	fp := &m.files[fileIdx]
+	header, added, removed := info.text, info.added, info.removed
+	status := fileStatusFromPair(*fp)
 
 	// Check if this is the first file in the commit
 	isFirstFile := fileIdx == commitStartIdx
@@ -1462,51 +1527,36 @@ func (m Model) buildFileRows(rows []displayRow, fileIdx int, fp sidebyside.FileP
 	contentIsLast := false
 
 	// Per-file header box width for unfolded headers (tighter border around own content)
-	header := formatFileHeader(fp)
-	ownBoxWidth := fileHeaderBoxWidth(header, added, removed)
+	ownBoxWidth := info.boxWidth
 
 	// The last file's header uses └ when fully collapsed (no content below),
 	// and ├ when expanded (content rows + ╵ terminator follow).
 	headerIsLast := false
 
 	if isFolded {
-		// Folded path: header (no border) → body content → margin
-		bodyRows := m.buildFileBodyRows(fp, fileIdx, contentIsLast, isLastFile, isFolded, headerBoxWidth, suffixes)
-
-		// Last file with no content below: use └ (IsLast=true), no terminator needed
-		foldedHeaderIsLast := isLastFile && len(bodyRows) == 0
-		effectiveHeaderIsLast := headerIsLast || foldedHeaderIsLast
-		headerTreePath := m.buildFileTreePath(fileIdx, effectiveHeaderIsLast, true, TreeRowHeader)
+		// Folded path: just the header (no border, content or margin).
+		// The last file's header uses └ (IsLast=true), so no terminator is needed.
+		headerTreePath := m.buildFileTreePath(fileIdx, isLastFile, true, TreeRowHeader)
 		rows = append(rows, displayRow{kind: RowKindHeader, fileIndex: fileIdx, isHeader: true, foldLevel: sidebyside.FoldHeader, status: status, header: header, added: added, removed: removed, headerBoxWidth: headerBoxWidth, isLastFileInCommit: isLastFile, treePath: headerTreePath, headerMode: headerMode})
-
-		rows = append(rows, bodyRows...)
-
-		if len(bodyRows) > 0 {
-			// Bottom margin after body content
-			marginTreePath := m.buildFileTreePath(fileIdx, contentIsLast, true, TreeRowContent)
-			rows = append(rows, displayRow{
-				kind:               RowKindBlank,
-				fileIndex:          fileIdx,
-				isBlank:            true,
-				isLastFileInCommit: isLastFile,
-				treeTerminator:     isLastFile,
-				treePath:           marginTreePath,
-			})
-		}
-
 	} else {
 		// Unfolded path: header (with border) → spacer → body content → margin → next top border
 		// Note: First file's top border is added after commit body rows, not here
 		// This prevents content shift when first file is unfolded
 		foldLevel := m.fileFoldLevel(fileIdx)
-		bodyRows := m.buildFileBodyRows(fp, fileIdx, contentIsLast, isLastFile, isFolded, headerBoxWidth, suffixes)
+
+		// A structural diff is short, and whether it has rows decides how the
+		// header is drawn, so build it first. Hunks and full files can be long:
+		// they go straight into rows below.
+		var structRows []displayRow
+		if foldLevel == sidebyside.FoldStructure {
+			structRows = m.buildStructuralDiffRows(fileIdx, headerBoxWidth, contentIsLast, isFolded)
+		}
 
 		// FoldStructure with no structural diff content: treat like folded path
 		// (header only, no spacer/margin/top-border) but keep the ━━━━◐ trailing.
 		// Last file with no content: use └ (IsLast=true), no terminator needed.
-		if foldLevel == sidebyside.FoldStructure && len(bodyRows) == 0 {
-			structHeaderIsLast := headerIsLast || isLastFile
-			headerTreePath := m.buildFileTreePath(fileIdx, structHeaderIsLast, true, TreeRowHeader)
+		if foldLevel == sidebyside.FoldStructure && len(structRows) == 0 {
+			headerTreePath := m.buildFileTreePath(fileIdx, isLastFile, true, TreeRowHeader)
 			rows = append(rows, displayRow{kind: RowKindHeader, fileIndex: fileIdx, isHeader: true, foldLevel: foldLevel, status: status, header: header, added: added, removed: removed, headerBoxWidth: ownBoxWidth, isLastFileInCommit: isLastFile, treePath: headerTreePath, headerMode: headerMode})
 		} else {
 			headerTreePath := m.buildFileTreePath(fileIdx, headerIsLast, false, TreeRowHeader)
@@ -1517,7 +1567,15 @@ func (m Model) buildFileRows(rows []displayRow, fileIdx int, fp sidebyside.FileP
 
 			rows = append(rows, displayRow{kind: RowKindHeaderSpacer, fileIndex: fileIdx, isHeaderSpacer: true, foldLevel: foldLevel, status: status, headerBoxWidth: ownBoxWidth, treePrefixWidth: treeWidth(0, true) + 1, headerMode: headerMode, treePath: contentTreePath})
 
-			rows = append(rows, bodyRows...)
+			switch {
+			case foldLevel == sidebyside.FoldStructure:
+				rows = append(rows, structRows...)
+			case fp.ShowFullFile && fp.HasContent():
+				// Full-file content view (Shift+F) when content is available
+				rows = m.appendExpandedBodyRows(rows, fp, fileIdx, contentIsLast, isLastFile, suffixes)
+			default:
+				rows = m.appendHunkRows(rows, fp, fileIdx, contentIsLast, isLastFile, suffixes)
+			}
 
 			// Bottom margin: one blank row after content.
 			// The next file's HeaderTopBorder provides a second line of spacing for FoldHunks,
@@ -1554,32 +1612,9 @@ func (m Model) buildFileRows(rows []displayRow, fileIdx int, fp sidebyside.FileP
 	return rows
 }
 
-// buildFileBodyRows dispatches to the appropriate content builder based on fold level.
-// Returns content rows (structural diff or hunks) without header/spacer/margin.
-func (m Model) buildFileBodyRows(fp sidebyside.FilePair, fileIdx int, contentIsLast bool, isLastFile bool, isFolded bool, headerBoxWidth int, suffixes map[string]string) []displayRow {
-	foldLevel := m.fileFoldLevel(fileIdx)
-	switch foldLevel {
-	case sidebyside.FoldHeader:
-		// Folded: header only, no content
-		return nil
-	case sidebyside.FoldStructure:
-		// Part-expanded: structural diff preview
-		return m.buildStructuralDiffRows(fileIdx, headerBoxWidth, contentIsLast, isFolded)
-	default: // FoldHunks
-		// Full-file content view (Shift+F) when content is available
-		if fp.ShowFullFile && fp.HasContent() {
-			return m.buildExpandedBodyRows(fp, fileIdx, contentIsLast, isLastFile, suffixes)
-		}
-		// Default: diff hunks
-		return m.buildHunkRows(fp, fileIdx, contentIsLast, isLastFile, suffixes)
-	}
-}
-
-// buildHunkRows creates content rows from diff hunks (Pairs), including hunk separators,
+// appendHunkRows appends content rows from diff hunks (Pairs), including hunk separators,
 // comment rows, binary indicators, and truncation indicators.
-func (m Model) buildHunkRows(fp sidebyside.FilePair, fileIdx int, contentIsLast bool, isLastFile bool, suffixes map[string]string) []displayRow {
-	var rows []displayRow
-
+func (m Model) appendHunkRows(rows []displayRow, fp *sidebyside.FilePair, fileIdx int, contentIsLast bool, isLastFile bool, suffixes map[string]string) []displayRow {
 	if fp.IsBinary {
 		var msg string
 		var showOld, showNew bool
@@ -1637,14 +1672,7 @@ func (m Model) buildHunkRows(fp sidebyside.FilePair, fileIdx int, contentIsLast 
 			}
 		}
 
-		row := displayRow{kind: RowKindContent, fileIndex: fileIdx, pairIndex: i, pair: pair, isLastFileInCommit: isLastFile, treePath: contentTreePath, conflictZone: conflictZn}
-		if i == 0 {
-			row.isFirstLine = true
-		}
-		if i == len(fp.Pairs)-1 {
-			row.isLastLine = true
-		}
-		rows = append(rows, row)
+		rows = append(rows, displayRow{kind: RowKindContent, fileIndex: fileIdx, pairIndex: i, pair: pair, isLastFileInCommit: isLastFile, treePath: contentTreePath, conflictZone: conflictZn, isFirstLine: i == 0, isLastLine: i == len(fp.Pairs)-1})
 
 		if m.hasConflicts {
 			switch conflictZn {
@@ -1663,10 +1691,7 @@ func (m Model) buildHunkRows(fp sidebyside.FilePair, fileIdx int, contentIsLast 
 			thread := m.threadIncludedComments(key)
 			if len(thread) > 0 {
 				// Mark the content row as having a comment (for gutter indicator)
-				lastIdx := len(rows) - 1
-				r := rows[lastIdx]
-				r.hasComment = true
-				rows[lastIdx] = r
+				rows[len(rows)-1].hasComment = true
 				if m.commentDisplayMode != CommentShowNone {
 					// Check if the entire thread is folded — if so, show nothing
 					allFolded := true
@@ -1723,12 +1748,12 @@ func (m Model) buildHunkRows(fp sidebyside.FilePair, fileIdx int, contentIsLast 
 	return rows
 }
 
-// buildExpandedBodyRows creates content rows from full file content, with comment rows interleaved
+// appendExpandedBodyRows appends content rows from full file content, with comment rows interleaved
 // and truncation indicators appended.
-func (m Model) buildExpandedBodyRows(fp sidebyside.FilePair, fileIdx int, contentIsLast bool, isLastFile bool, suffixes map[string]string) []displayRow {
+func (m Model) appendExpandedBodyRows(rows []displayRow, fp *sidebyside.FilePair, fileIdx int, contentIsLast bool, isLastFile bool, suffixes map[string]string) []displayRow {
 	contentTreePath := m.buildFileTreePath(fileIdx, contentIsLast, false, TreeRowContent)
 
-	expandedRows := m.buildExpandedRows(fp)
+	expandedRows := m.buildExpandedRows(*fp)
 	markConflictBlocks(expandedRows, m.hasConflicts)
 	for i := range expandedRows {
 		expandedRows[i].fileIndex = fileIdx
@@ -1743,7 +1768,6 @@ func (m Model) buildExpandedBodyRows(fp sidebyside.FilePair, fileIdx int, conten
 	}
 
 	// Append expanded rows with comment rows interleaved
-	var rows []displayRow
 	for _, expRow := range expandedRows {
 		// Mark content rows that have an included comment thread and interleave visible comment rows
 		if expRow.kind == RowKindContent && expRow.pair.New.Num > 0 {

@@ -9,7 +9,14 @@ import (
 // displayWidth returns the display width of a string, accounting for
 // wide characters (CJK, emoji) that take 2 cells.
 func displayWidth(s string) int {
-	return runewidth.StringWidth(s)
+	// Printable ASCII takes one cell a character. Most paths and headers are
+	// only that, and splitting a string into grapheme clusters is slow.
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] > 0x7e {
+			return runewidth.StringWidth(s)
+		}
+	}
+	return len(s)
 }
 
 // truncateLeft removes the first width display columns from a string.

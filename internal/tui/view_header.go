@@ -104,6 +104,9 @@ func fileStatusFromPair(fp sidebyside.FilePair) FileStatus {
 // renamedStyle is cyan for renamed/copied files.
 var renamedStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("6"))
 
+// modifiedStyle is bright blue for modified files.
+var modifiedStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("12"))
+
 // fileStatusIndicator returns the symbol and style for a file status.
 // + (green) for added, - (red) for deleted, → (cyan) for renamed/copied, ~ (blue) for modified.
 func fileStatusIndicator(status FileStatus) (symbol string, style lipgloss.Style) {
@@ -115,7 +118,7 @@ func fileStatusIndicator(status FileStatus) (symbol string, style lipgloss.Style
 	case FileStatusRenamed, FileStatusCopied:
 		return "→", renamedStyle
 	default: // FileStatusModified
-		return "~", lipgloss.NewStyle().Foreground(lipgloss.Color("12"))
+		return "~", modifiedStyle
 	}
 }
 
