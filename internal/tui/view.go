@@ -526,9 +526,9 @@ func (m Model) renderVerticalSplitView() string {
 	return strings.Join(output, "\n")
 }
 
-// renderHorizontalSplitView renders multiple windows stacked vertically with a horizontal divider.
-func (m Model) renderHorizontalSplitView() string {
-	// Calculate window heights based on split ratio
+// stackedWindowHeights returns the heights of the two windows of a horizontal
+// split, from the split ratio.
+func (m Model) stackedWindowHeights() (top, bottom int) {
 	dividerHeight := 1
 	totalContentHeight := m.height - dividerHeight
 
@@ -537,8 +537,13 @@ func (m Model) renderHorizontalSplitView() string {
 	if ratio <= 0 || ratio >= 1 {
 		ratio = 0.5 // fallback to 50/50 if uninitialized or invalid
 	}
-	topHeight := int(float64(totalContentHeight) * ratio)
-	bottomHeight := totalContentHeight - topHeight
+	top = int(float64(totalContentHeight) * ratio)
+	return top, totalContentHeight - top
+}
+
+// renderHorizontalSplitView renders multiple windows stacked vertically with a horizontal divider.
+func (m Model) renderHorizontalSplitView() string {
+	topHeight, bottomHeight := m.stackedWindowHeights()
 
 	// Render each window's content with their respective heights
 	topLines := m.renderWindowContentWithHeight(0, m.width, topHeight)

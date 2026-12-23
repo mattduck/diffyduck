@@ -64,15 +64,23 @@ func (m *Model) commitNeedsDiff(ci int) bool {
 }
 
 func (m *Model) queueCommitDiff(ci int) {
+	if !m.isCommitWaiting(ci) {
+		m.commitQueue = append(m.commitQueue, ci)
+	}
+}
+
+// isCommitWaiting reports whether the commit's diff is queued or being read in
+// the background.
+func (m *Model) isCommitWaiting(ci int) bool {
 	if m.commitInFlight[ci] {
-		return
+		return true
 	}
 	for _, q := range m.commitQueue {
 		if q == ci {
-			return
+			return true
 		}
 	}
-	m.commitQueue = append(m.commitQueue, ci)
+	return false
 }
 
 // isFileWaiting reports whether the file is queued or loading in the
@@ -82,15 +90,8 @@ func (m Model) isFileWaiting(i int) bool {
 		return false
 	}
 	if len(m.commitQueue) > 0 || len(m.commitInFlight) > 0 {
-		if ci := m.commitForFile(i); m.commitNeedsDiff(ci) {
-			if m.commitInFlight[ci] {
-				return true
-			}
-			for _, q := range m.commitQueue {
-				if q == ci {
-					return true
-				}
-			}
+		if ci := m.commitForFile(i); m.commitNeedsDiff(ci) && m.isCommitWaiting(ci) {
+			return true
 		}
 	}
 	if !m.fileNeedsLoad(i) {
@@ -116,13 +117,21 @@ type loadOrder struct {
 
 func (m *Model) loadOrder() loadOrder {
 	o := loadOrder{files: make(map[int]bool), commits: make(map[int]bool)}
-	active := m.activeWindowIdx
-	defer func() { m.activeWindowIdx = active }()
+	active, height := m.activeWindowIdx, m.height
+	defer func() { m.activeWindowIdx, m.height = active, height }()
+	stacked := len(m.windows) > 1 && !m.windowSplitV
+	top, bottom := m.stackedWindowHeights()
 	for i, w := range m.windows {
 		if !w.rowsCacheValid {
 			continue // the row indices mean nothing until it is rebuilt
 		}
 		m.activeWindowIdx = i
+		if stacked {
+			// Each window is drawn as if the terminal had its height.
+			if m.height = top; i > 0 {
+				m.height = bottom
+			}
+		}
 		rows := w.cachedRows
 		start := max(m.contentStartLine(), 0)
 		end := min(start+m.contentHeight(), len(rows))
@@ -203,15 +212,22 @@ func (m *Model) handleCommitDiffLoaded(msg CommitDiffLoadedMsg) tea.Cmd {
 	delete(m.commitInFlight, ci)
 	if ci < len(m.commits) && m.commits[ci].Info.SHA == msg.SHA && !m.commits[ci].FilesLoaded {
 		m.applyCommitDiffKeepingCursors(ci, msg.Diff)
-		if m.commits[ci].FilesLoaded {
-			for i := m.commitFileStarts[ci]; i < m.commitFileEnd(ci); i++ {
-				if m.fileUnfoldedInAnyWindow(i) {
-					m.startupQueue = append(m.startupQueue, i)
-				}
-			}
-		}
+		m.queueUnfoldedFiles(ci)
 	}
 	return m.continueLoading()
+}
+
+// queueUnfoldedFiles queues the content of the files of a commit whose diff has
+// just been read, if some window has unfolded them.
+func (m *Model) queueUnfoldedFiles(ci int) {
+	if !m.commits[ci].FilesLoaded {
+		return
+	}
+	for i := m.commitFileStarts[ci]; i < m.commitFileEnd(ci); i++ {
+		if m.fileUnfoldedInAnyWindow(i) {
+			m.startupQueue = append(m.startupQueue, i)
+		}
+	}
 }
 
 // fileUnfoldedInAnyWindow reports whether some window shows the file's
@@ -306,11 +322,34 @@ func (m *Model) loadCommitDiff(commitIdx int) {
 	if commitIdx < 0 || commitIdx >= len(m.commits) || m.commits[commitIdx].FilesLoaded {
 		return
 	}
+	waiting := m.isCommitWaiting(commitIdx)
 	if m.applyCommitDiff(commitIdx, fetchCommitDiff(m.git, m.commits[commitIdx].Info, m.logPathspec)) {
 		// The files are shared, and their indices may have shifted, so every
 		// window's rows are out of date.
 		m.invalidateAllRowCaches()
 	}
+	if waiting {
+		// The background read would have queued the files when it arrived, but
+		// is now ignored. They start when a load that is running finishes.
+		m.queueUnfoldedFiles(commitIdx)
+	}
+}
+
+// loadDiffOfFile reads the diff of the file's commit now if it is not loaded,
+// and returns the file's index afterwards, or -1 if the diff doesn't have it.
+func (m *Model) loadDiffOfFile(i int) int {
+	ci := m.commitForFile(i)
+	if !m.commitNeedsDiff(ci) {
+		return i
+	}
+	start, end := m.commitFileStarts[ci], m.commitFileEnd(ci)
+	old := append([]sidebyside.FilePair{}, m.files[start:end]...)
+	m.loadCommitDiff(ci)
+	files := m.files[start:m.commitFileEnd(ci)]
+	if len(files) == len(old) {
+		return i
+	}
+	return fileIndexAfterReplace(old, files, start)(i)
 }
 
 // applyCommitDiffKeepingCursors applies a diff that arrived in the background,

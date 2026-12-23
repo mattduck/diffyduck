@@ -1570,13 +1570,11 @@ func (m Model) handleFoldToggle() (tea.Model, tea.Cmd) {
 	// commit's diff is loaded (skeleton → real files) and content/highlighting
 	// are ready so the first render is complete.
 	if newLevel == sidebyside.FoldHunks || newLevel == sidebyside.FoldStructure {
-		if len(m.commits) > 0 && m.git != nil {
-			commitIdx := m.commitForFile(fileIdx)
-			if commitIdx >= 0 && commitIdx < len(m.commits) && !m.commits[commitIdx].FilesLoaded {
-				m.loadCommitDiff(commitIdx)
-			}
-		}
+		fileIdx = m.loadDiffOfFile(fileIdx)
 		m.loadAndHighlightFileSync(fileIdx)
+		if identity.fileIndex >= 0 {
+			identity.fileIndex = fileIdx
+		}
 	}
 
 	m.calculateTotalLines()
@@ -1603,6 +1601,18 @@ func (m Model) handleFullFileToggle() (tea.Model, tea.Cmd) {
 	// When cursor is on a hunk separator, determine a target line number to
 	// navigate to after the layout changes (separators disappear in full-file view).
 	targetNewLineNum := m.fullFileToggleSeparatorTarget(fileIdx)
+
+	// Full-file view is kept on the file, so the commit's diff has to replace
+	// its skeleton files first.
+	if !m.files[fileIdx].ShowFullFile {
+		if fileIdx = m.loadDiffOfFile(fileIdx); fileIdx < 0 {
+			m.calculateTotalLines()
+			return m, nil // the diff doesn't have the file
+		}
+		if identity.fileIndex >= 0 {
+			identity.fileIndex = fileIdx
+		}
+	}
 
 	// If file is not at FoldHunks, expand it first
 	if m.fileFoldLevel(fileIdx) != sidebyside.FoldHunks {
@@ -2668,8 +2678,9 @@ func (m *Model) navigateToComment(key commentKey, commentID string) {
 		commitIdx := m.commitForFile(key.fileIndex)
 		if commitIdx >= 0 && commitIdx < len(m.commits) {
 			// Load diff if skeleton
-			if !m.commits[commitIdx].FilesLoaded && m.git != nil {
-				m.loadCommitDiff(commitIdx)
+			if key.fileIndex = m.loadDiffOfFile(key.fileIndex); key.fileIndex < 0 {
+				m.calculateTotalLines()
+				return // the diff doesn't have the file
 			}
 			// Unfold commit to at least file headers
 			if m.commitFoldLevel(commitIdx) == sidebyside.CommitFolded {
@@ -2742,6 +2753,9 @@ func (m Model) handleContextExpand() (tea.Model, tea.Cmd) {
 	boundaries := findHunkBoundaries(fp.Pairs)
 	if len(boundaries) == 0 {
 		return m, nil
+	}
+	if fp.OriginalPairs == nil {
+		fp.SaveOriginalPairs() // not highlighted yet (see storeHighlightSpans)
 	}
 
 	// Find which hunk boundary this separator represents.

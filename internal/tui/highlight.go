@@ -199,7 +199,16 @@ func (m *Model) storeHighlightSpans(msg HighlightReadyMsg) bool {
 		expandSemanticContext(&m.files[msg.FileIndex], newStruct, SemanticContextThreshold)
 		pairsChanged = len(m.files[msg.FileIndex].Pairs) != pairsBefore
 		// Snapshot pairs after semantic expansion so fold toggle can restore them
-		m.files[msg.FileIndex].SaveOriginalPairs()
+		if fp := &m.files[msg.FileIndex]; fp.OriginalPairs == nil {
+			fp.SaveOriginalPairs()
+		} else {
+			// The user expanded context before the highlights arrived. Leave
+			// that out of what a fold restores.
+			original := *fp
+			original.ResetPairs()
+			expandSemanticContext(&original, newStruct, SemanticContextThreshold)
+			fp.OriginalPairs = original.Pairs
+		}
 		// Recompute move detection for this commit if active — semantic context
 		// insertion shifts pair indices, so cached results would map to wrong lines.
 		m.recomputeMoveDetectIfActive(msg.FileIndex)

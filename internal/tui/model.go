@@ -2522,15 +2522,13 @@ func (m *Model) unfoldNarrowTarget() {
 
 	if ns.FileIdx >= 0 {
 		// File scope: ensure parent commit's diff is loaded first
-		commitIdx := m.commitForFile(ns.FileIdx)
-		if commitIdx >= 0 && commitIdx < len(m.commits) {
-			if !m.commits[commitIdx].FilesLoaded && m.git != nil {
-				m.loadCommitDiff(commitIdx)
-			}
+		fileIdx := m.loadDiffOfFile(ns.FileIdx)
+		if fileIdx < 0 {
+			return // the diff doesn't have the file
 		}
 		// Unfold to FoldHunks and load content
-		m.setFileFoldLevel(ns.FileIdx, sidebyside.FoldHunks)
-		m.loadAndHighlightFileSync(ns.FileIdx)
+		m.setFileFoldLevel(fileIdx, sidebyside.FoldHunks)
+		m.loadAndHighlightFileSync(fileIdx)
 		return
 	}
 
