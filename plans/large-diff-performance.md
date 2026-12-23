@@ -1,7 +1,7 @@
 # Plan: make dfd fast on large diffs
 
-Status: investigation done. Only the snapshot default has changed (see Decisions). Measured
-2026-12-23 at `6fe5865`.
+Status: built in five rounds, except step 7a (see Rounds). The sections before Rounds describe the
+code as it was before the work, measured 2026-12-23 at `6fe5865`.
 
 ## Summary
 
@@ -274,7 +274,7 @@ On the test case above:
 - r2 — folding in the background (step 4) — done
 - r3 — batched git reads and the parser pool (steps 5-6) — done
 - r4 — less highlighting (step 7) — done, except 7a
-- r5 — untracked files (step 8) — open
+- r5 — untracked files (step 8) — done
 
 ### r1 handover
 
@@ -313,3 +313,14 @@ On the test case above:
 - Pruned and full structure walks were identical on 10,687 real Python files. `TestPythonParents_MatchGrammar` fails if a grammar update adds a node that can hold a definition.
 - Visible change: the span fix alters some colours, mostly Python ALL_CAPS names, now coloured as constants. Not looked at in a real terminal.
 - OPEN, for Matt: 7a (1798003425099, highlight only the hunks) was prototyped and left out. It gets the load to 0.92-1.08s and saves 21MB, for about 180 more lines, a second background load after F or context expansion, and lines without colour until that finishes. Colours matched in 6,829 real files. The patch, against a65ac41, is `plans/large-diff-performance-harness/hunk-highlight-prototype.patch.txt`; it still needs TUI tests and a race check.
+
+### r5 handover
+
+- Commits: e4e3e5b (untracked policy, one git call), 5c66897 (sol review fixes). Review rvw-20261223-0731: 13 findings, all fixed.
+- Before -> after, synthetic repos: `status` with 6,000 dependency files 75.7 -> 0.13s (about 1.7s with everything shown); `status` with 400 ordinary files 5.0 -> 0.2s; `diff -a` with 6,000 files 2.0 -> 0.2s to the first frame.
+- Flag `--include-skipped` (status, `diff --all`); config `[features]` `untracked_skip_dirs`, `untracked_max_files` (500), `untracked_max_mb` (20). Notices show in status's Untracked section, as rows at the end of `diff -a`, and on stderr when nothing else changed.
+- DECISION: the size limits only collapse directories with no tracked file below, so `data/.gitkeep` beside thousands of new files still lists them all. Files the base ref tracks are never skipped in `diff -a`.
+- DECISION: `diff.relative` still limits `diff --all` to the current directory. `status` diffs untracked files in 8MB batches; `diff --all` still holds its whole diff in memory.
+- DECISION, made in the review fixes, for Matt to confirm: `status -u all` now names each untracked nested git repo.
+- Also fixed: `diff -a` could miss a same-size edit made within a second of `git add`. `CreateSnapshot` has the same gap, left alone.
+- Not checked: Linux, sha256 repos, git versions other than 2.44.
