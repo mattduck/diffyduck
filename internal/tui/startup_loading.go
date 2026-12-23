@@ -4,12 +4,13 @@ import (
 	"path/filepath"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/mattduck/diffyduck/pkg/highlight"
 	"github.com/mattduck/diffyduck/pkg/sidebyside"
 )
 
 // MaxStartupConcurrent is the most background loads that run at once: files,
-// and commit diffs (see queueForFold).
-const MaxStartupConcurrent = 8
+// and commit diffs (see queueForFold). It is as many as are highlighted at once.
+var MaxStartupConcurrent = highlight.MaxJobs()
 
 // initStartupQueue initializes the startup loading queue with supported files.
 // Only queues files in non-folded commits to avoid unnecessary work.

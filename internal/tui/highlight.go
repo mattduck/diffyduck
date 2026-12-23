@@ -22,48 +22,34 @@ func (m Model) RequestHighlight(fileIndex int) tea.Cmd {
 	}
 	fp := m.files[fileIndex]
 	return func() tea.Msg {
-
-		// Determine filename for language detection
-		filename := fp.NewPath
-		if filename == "/dev/null" {
-			filename = fp.OldPath
+		var msg HighlightReadyMsg // with no spans, it still ends the load
+		if m.highlighter != nil {
+			msg = highlightSides(fp, m.highlighter.HighlightWithStructure)
 		}
-
-		if m.highlighter == nil {
-			return HighlightReadyMsg{FileIndex: fileIndex, Gen: gen, Moves: moves} // ends the load
-		}
-
-		var oldSpans, newSpans []highlight.Span
-		var oldStructure, newStructure *structure.Map
-
-		// Parse old content if available (with structure for structural diff)
-		if len(fp.OldContent) > 0 {
-			content := []byte(strings.Join(fp.OldContent, "\n"))
-			spans, structMap, _ := m.highlighter.HighlightWithStructure(filename, content)
-			oldSpans = spans
-			oldStructure = structMap
-		}
-
-		// Parse new content if available (with structure for breadcrumbs)
-		if len(fp.NewContent) > 0 {
-			content := []byte(strings.Join(fp.NewContent, "\n"))
-			spans, structMap, _ := m.highlighter.HighlightWithStructure(filename, content)
-			newSpans = spans
-			newStructure = structMap
-		}
-
-		// Convert to message format
-		msg := HighlightReadyMsg{
-			FileIndex:    fileIndex,
-			OldSpans:     convertSpans(oldSpans),
-			NewSpans:     convertSpans(newSpans),
-			OldStructure: convertStructure(oldStructure),
-			NewStructure: convertStructure(newStructure),
-			Gen:          gen,
-			Moves:        moves,
-		}
+		msg.FileIndex, msg.Gen, msg.Moves = fileIndex, gen, moves
 		return msg
 	}
+}
+
+// highlightSides highlights both sides of a file, as far as they are loaded,
+// with the structure for the structural diff and breadcrumbs.
+func highlightSides(fp sidebyside.FilePair, highlightFn func(string, []byte) ([]highlight.Span, *structure.Map, error)) HighlightReadyMsg {
+	// Determine filename for language detection
+	filename := fp.NewPath
+	if filename == "/dev/null" {
+		filename = fp.OldPath
+	}
+	side := func(lines []string) ([]HighlightSpan, []StructureEntry) {
+		if len(lines) == 0 {
+			return nil, nil
+		}
+		spans, structMap, _ := highlightFn(filename, []byte(strings.Join(lines, "\n")))
+		return convertSpans(spans), convertStructure(structMap)
+	}
+	var msg HighlightReadyMsg
+	msg.OldSpans, msg.OldStructure = side(fp.OldContent)
+	msg.NewSpans, msg.NewStructure = side(fp.NewContent)
+	return msg
 }
 
 // RequestHighlightAll returns a command that parses syntax highlighting for all files.
@@ -82,43 +68,13 @@ func (m *Model) highlightFileSync(fileIndex int) {
 		return
 	}
 
-	fp := m.files[fileIndex]
-
-	// Determine filename for language detection
-	filename := fp.NewPath
-	if filename == "/dev/null" {
-		filename = fp.OldPath
-	}
-
 	if m.highlighter == nil {
 		return
 	}
 
-	var oldSpans, newSpans []highlight.Span
-	var oldStructure, newStructure *structure.Map
-
-	if len(fp.OldContent) > 0 {
-		content := []byte(strings.Join(fp.OldContent, "\n"))
-		spans, structMap, _ := m.highlighter.HighlightWithStructure(filename, content)
-		oldSpans = spans
-		oldStructure = structMap
-	}
-
-	if len(fp.NewContent) > 0 {
-		content := []byte(strings.Join(fp.NewContent, "\n"))
-		spans, structMap, _ := m.highlighter.HighlightWithStructure(filename, content)
-		newSpans = spans
-		newStructure = structMap
-	}
-
-	// Store directly via storeHighlightSpans (reusing the same logic as the async path)
-	msg := HighlightReadyMsg{
-		FileIndex:    fileIndex,
-		OldSpans:     convertSpans(oldSpans),
-		NewSpans:     convertSpans(newSpans),
-		OldStructure: convertStructure(oldStructure),
-		NewStructure: convertStructure(newStructure),
-	}
+	// The user is waiting, so this doesn't queue behind background files.
+	msg := highlightSides(m.files[fileIndex], m.highlighter.HighlightWithStructureNow)
+	msg.FileIndex = fileIndex
 	if m.storeHighlightSpans(msg) {
 		// The caller acts on the active window's rows next. Other windows
 		// show the file too, and are rebuilt at the end of Update.

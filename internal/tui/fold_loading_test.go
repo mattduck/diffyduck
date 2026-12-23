@@ -142,7 +142,7 @@ func TestFoldAll_LoadsNearestCursorFirst(t *testing.T) {
 	cursorOnHeader(t, m, 20)
 	m, _ = shiftTab(t, m)
 	for i := range m.startupInFlight {
-		assert.InDelta(t, 20, i, MaxStartupConcurrent, "file %d", i)
+		assert.InDelta(t, 20, i, float64(MaxStartupConcurrent), "file %d", i)
 	}
 	assert.True(t, m.startupInFlight[20])
 	require.Len(t, m.startupInFlight, MaxStartupConcurrent)
