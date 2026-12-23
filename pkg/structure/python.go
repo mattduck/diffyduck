@@ -19,71 +19,94 @@ func (p *pythonExtractor) Extract(tree *tree_sitter.Tree, content []byte) []Entr
 		return nil
 	}
 
-	var entries []Entry
-	p.walkNode(tree.RootNode(), content, &entries)
-	return entries
+	root := tree.RootNode()
+	w := pythonWalker{content: content, hasErrors: root.HasError()}
+	w.walkNode(root)
+	return w.entries
 }
 
-// walkNode recursively walks the tree and collects structural entries.
-func (p *pythonExtractor) walkNode(node *tree_sitter.Node, content []byte, entries *[]Entry) {
-	if node == nil {
-		return
-	}
+// pythonParents are the nodes that can have a definition somewhere below them:
+// blocks, compound statements and their clauses. Expressions and simple
+// statements can't, and are most of the tree. If a new version of the grammar
+// adds one, it must be added here.
+var pythonParents = map[string]bool{
+	"module":               true,
+	"block":                true,
+	"decorated_definition": true,
+	"function_definition":  true,
+	"class_definition":     true,
+	"if_statement":         true,
+	"elif_clause":          true,
+	"else_clause":          true,
+	"for_statement":        true,
+	"while_statement":      true,
+	"try_statement":        true,
+	"except_clause":        true,
+	"finally_clause":       true,
+	"with_statement":       true,
+	"match_statement":      true,
+	"case_clause":          true,
+}
 
+// pythonWalker collects the structural entries of one tree.
+type pythonWalker struct {
+	content []byte
+	// hasErrors is true if the source has syntax errors. An error can have
+	// definitions below it, and can be anywhere, so nodes with an error in
+	// them are walked too.
+	hasErrors bool
+	entries   []Entry
+}
+
+// walkNode collects the entries of node and what is below it.
+func (w *pythonWalker) walkNode(node *tree_sitter.Node) {
 	nodeType := node.Kind()
 
 	// Handle decorated definitions (functions/classes with @decorators).
 	if nodeType == "decorated_definition" {
-		// The actual function/class is in the "definition" field
+		// The actual function/class is in the "definition" field. The
+		// decorators are not walked.
 		defNode := node.ChildByFieldName("definition")
-		if defNode != nil {
-			defType := defNode.Kind()
-			if kind, ok := pythonStructuralTypes[defType]; ok {
-				entry := p.extractEntry(defNode, kind, content)
-				if entry != nil {
-					// Use the decorated_definition's span (includes decorators)
-					entry.StartLine = int(node.StartPosition().Row) + 1
-					entry.EndLine = int(node.EndPosition().Row) + 1
-					*entries = append(*entries, *entry)
-				}
-			}
-			// Recurse into the definition to find nested structures (e.g., methods in decorated classes).
-			p.walkNode(defNode, content, entries)
+		if defNode == nil {
+			return
 		}
-		// Don't recurse into other children (decorators) to avoid issues.
+		kind, ok := pythonStructuralTypes[defNode.Kind()]
+		if !ok {
+			w.walkNode(defNode)
+			return
+		}
+		if entry := extractPythonEntry(defNode, kind, w.content); entry != nil {
+			// Use the decorated_definition's span (includes decorators)
+			entry.StartLine = int(node.StartPosition().Row) + 1
+			entry.EndLine = int(node.EndPosition().Row) + 1
+			w.entries = append(w.entries, *entry)
+		}
+		w.walkChildren(defNode) // nested ones, e.g. methods in decorated classes
 		return
 	}
 
-	// Check if this is a structural node type.
 	if kind, ok := pythonStructuralTypes[nodeType]; ok {
-		// Skip if parent is decorated_definition (already handled above).
-		parent := node.Parent()
-		if parent != nil && parent.Kind() == "decorated_definition" {
-			// Still recurse into children (e.g., methods in a decorated class)
-			childCount := node.ChildCount()
-			for i := uint(0); i < uint(childCount); i++ {
-				child := node.Child(i)
-				p.walkNode(child, content, entries)
-			}
-			return
-		}
-
-		entry := p.extractEntry(node, kind, content)
-		if entry != nil {
-			*entries = append(*entries, *entry)
+		if entry := extractPythonEntry(node, kind, w.content); entry != nil {
+			w.entries = append(w.entries, *entry)
 		}
 	}
+	w.walkChildren(node)
+}
 
-	// Recurse into children.
-	childCount := node.ChildCount()
-	for i := uint(0); i < uint(childCount); i++ {
-		child := node.Child(i)
-		p.walkNode(child, content, entries)
+// walkChildren walks the children of node that can have definitions.
+func (w *pythonWalker) walkChildren(node *tree_sitter.Node) {
+	cursor := node.Walk()
+	defer cursor.Close()
+	for ok := cursor.GotoFirstChild(); ok; ok = cursor.GotoNextSibling() {
+		child := cursor.Node()
+		if pythonParents[child.Kind()] || w.hasErrors && child.HasError() {
+			w.walkNode(child)
+		}
 	}
 }
 
-// extractEntry extracts an Entry from a structural node.
-func (p *pythonExtractor) extractEntry(node *tree_sitter.Node, kind string, content []byte) *Entry {
+// extractPythonEntry extracts an Entry from a structural node.
+func extractPythonEntry(node *tree_sitter.Node, kind string, content []byte) *Entry {
 	nameNode := node.ChildByFieldName("name")
 	if nameNode == nil {
 		return nil
@@ -99,16 +122,16 @@ func (p *pythonExtractor) extractEntry(node *tree_sitter.Node, kind string, cont
 
 	// Only functions have parameters and return types.
 	if node.Kind() == "function_definition" {
-		entry.Params = p.extractParams(node, content)
-		entry.ReturnType = p.extractReturnType(node, content)
+		entry.Params = extractPythonParams(node, content)
+		entry.ReturnType = extractPythonReturnType(node, content)
 	}
 
 	return entry
 }
 
-// extractReturnType extracts the return type annotation from a function definition.
+// extractPythonReturnType extracts the return type annotation from a function definition.
 // Returns e.g., "None" or "" if no return type is specified.
-func (p *pythonExtractor) extractReturnType(node *tree_sitter.Node, content []byte) string {
+func extractPythonReturnType(node *tree_sitter.Node, content []byte) string {
 	returnTypeNode := node.ChildByFieldName("return_type")
 	if returnTypeNode == nil {
 		return ""
@@ -116,9 +139,9 @@ func (p *pythonExtractor) extractReturnType(node *tree_sitter.Node, content []by
 	return normalizeWhitespace(returnTypeNode.Utf8Text(content))
 }
 
-// extractParams extracts the parameters from a function definition.
+// extractPythonParams extracts the parameters from a function definition.
 // Walks the AST to extract only parameter nodes, filtering out comments.
-func (p *pythonExtractor) extractParams(node *tree_sitter.Node, content []byte) []string {
+func extractPythonParams(node *tree_sitter.Node, content []byte) []string {
 	paramsNode := node.ChildByFieldName("parameters")
 	if paramsNode == nil {
 		return nil
