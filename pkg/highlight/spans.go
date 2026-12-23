@@ -1,5 +1,7 @@
 package highlight
 
+import "math"
+
 // Span represents a highlighted range in source code.
 type Span struct {
 	Start    int      // byte offset from start of content
@@ -33,61 +35,44 @@ func SpansForLine(spans []Span, lineStart, lineEnd int) []Span {
 	return result
 }
 
-// MergeSpans combines overlapping spans, preferring the later span's category.
-// Input spans should be sorted by Start position.
+// MergeSpans makes overlapping spans into spans that don't overlap, in order.
+// Each byte gets the category of the last span in the input that covers it.
+// Input spans must be sorted by Start; the order of those with the same Start
+// decides which wins.
 func MergeSpans(spans []Span) []Span {
 	if len(spans) == 0 {
 		return nil
 	}
 
 	result := make([]Span, 0, len(spans))
-	current := spans[0]
-
-	for i := 1; i < len(spans); i++ {
-		next := spans[i]
-		if next.Start >= current.End {
-			// No overlap, emit current and move on.
-			result = append(result, current)
-			current = next
-		} else {
-			// Overlap: later span wins for the overlapping region.
-			if next.Start > current.Start {
-				// Emit the non-overlapping part of current.
-				result = append(result, Span{
-					Start:    current.Start,
-					End:      next.Start,
-					Category: current.Category,
-				})
+	// open holds the spans that may still cover bytes from pos on, in input
+	// order, so the last one that hasn't ended wins.
+	var open []Span
+	pos := 0
+	emitTo := func(end int) {
+		for pos < end && len(open) > 0 {
+			top := open[len(open)-1]
+			if stop := min(top.End, end); stop > pos {
+				result = append(result, Span{Start: pos, End: stop, Category: top.Category})
+				pos = stop
 			}
-			// The overlapping region uses next's category.
-			if next.End > current.End {
-				current = next
-			} else {
-				// next is contained within current.
-				// Emit next, then continue with remainder of current.
-				result = append(result, next)
-				if next.End < current.End {
-					current = Span{
-						Start:    next.End,
-						End:      current.End,
-						Category: current.Category,
-					}
-				} else {
-					// next.End == current.End, need to get next span.
-					if i+1 < len(spans) {
-						current = spans[i+1]
-						i++
-					} else {
-						current = Span{} // Will be skipped
-					}
-				}
+			if top.End <= pos {
+				open = open[:len(open)-1]
 			}
 		}
 	}
-
-	if current.End > current.Start {
-		result = append(result, current)
+	for _, s := range spans {
+		if s.End <= s.Start {
+			continue // empty: covers nothing
+		}
+		emitTo(s.Start)
+		pos = s.Start
+		// Spans that end within this one will not be seen again.
+		for len(open) > 0 && open[len(open)-1].End <= s.End {
+			open = open[:len(open)-1]
+		}
+		open = append(open, s)
 	}
-
+	emitTo(math.MaxInt)
 	return result
 }

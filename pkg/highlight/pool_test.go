@@ -212,8 +212,8 @@ func TestHighlighter_CloseDuringJobs(t *testing.T) {
 	}
 }
 
-// TestHighlight_LastCaptureWins checks the spans keep the query's order where
-// captures start at the same byte, in a file with many of them.
+// TestHighlight_LastCaptureWins checks that each byte has the category of the
+// last capture that covers it, in files where many start at the same byte.
 func TestHighlight_LastCaptureWins(t *testing.T) {
 	h := New()
 	defer h.Close()
@@ -227,6 +227,20 @@ func TestHighlight_LastCaptureWins(t *testing.T) {
 
 		spans, err := h.Highlight(f.name, f.content)
 		require.NoError(t, err)
-		assert.Equal(t, MergeSpans(captures), spans, f.name)
+		want, got := make([]Category, len(f.content)), make([]Category, len(f.content))
+		for _, s := range captures {
+			for b := s.Start; b < s.End; b++ {
+				want[b] = s.Category
+			}
+		}
+		end := 0
+		for _, s := range spans {
+			require.GreaterOrEqual(t, s.Start, end, "%s: overlapping spans", f.name)
+			end = s.End
+			for b := s.Start; b < s.End; b++ {
+				got[b] = s.Category
+			}
+		}
+		assert.Equal(t, want, got, f.name)
 	}
 }

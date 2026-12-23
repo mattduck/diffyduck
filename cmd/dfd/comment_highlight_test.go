@@ -39,6 +39,29 @@ func TestContextHighlighter_AddsColor(t *testing.T) {
 	assert.Greater(t, len(joined), len(stripANSIDfd(joined)), "highlighting should add ANSI codes")
 }
 
+// TestContextHighlighter_KeepsText checks the text comes out once where several
+// query patterns match one token (FOO is a variable, a constructor and a
+// constant).
+func TestContextHighlighter_KeepsText(t *testing.T) {
+	lipgloss.SetColorProfile(termenv.ANSI)
+	defer lipgloss.SetColorProfile(termenv.Ascii)
+
+	ad := newContextHighlighter()
+	defer ad.Close()
+
+	lines := []string{"FOO = 1", "@app.route(BAR)", "def f(x: Foo = BAZ) -> None:", "    return f\"{QUX!r} {x}\"  # done"}
+	got := ad.HighlightContext(&ticketdb.Comment{
+		File:    "a.py",
+		Line:    2,
+		Context: ticketdb.LineContext{Above: lines[:1], Line: lines[1], Below: lines[2:]},
+	})
+	for i, line := range got {
+		assert.NotEqual(t, lines[i], line, "not coloured")
+		got[i] = stripANSIDfd(line)
+	}
+	assert.Equal(t, lines, got)
+}
+
 // TestContextHighlighter_UnsupportedLanguage verifies the adapter falls back to
 // plain text for an unsupported file type.
 func TestContextHighlighter_UnsupportedLanguage(t *testing.T) {
