@@ -148,6 +148,18 @@ func TestHighlighter_CloseWaitsForJobs(t *testing.T) {
 	assert.True(t, isDone(closed, 10*time.Second))
 }
 
+// A slot can come free as Close is called, before a waiting job has noticed
+// either.
+func TestHighlighter_ClosingBeatsAFreeSlot(t *testing.T) {
+	h := New()
+	close(h.closing)
+	for i := 0; i < 100; i++ {
+		require.False(t, h.begin(false))
+	}
+	assert.Empty(t, h.slots)
+	h.jobs.Wait()
+}
+
 func TestHighlighter_AfterClose(t *testing.T) {
 	h := New()
 	f := poolFiles(1)[0]

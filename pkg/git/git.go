@@ -26,7 +26,8 @@ const DefaultContext = 8
 // RealGit implements Git by executing actual git commands.
 type RealGit struct {
 	// Dir is the working directory for git commands.
-	// If empty, uses the current directory.
+	// If empty, uses the current directory. It must not change once the
+	// RealGit is in use: the repository root and a git process are kept.
 	Dir string
 
 	// topMu guards top, the repository root cached by repoRoot.

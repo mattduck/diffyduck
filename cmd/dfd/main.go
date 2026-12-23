@@ -1146,6 +1146,9 @@ func run() error {
 	// came from the checkout: the branch and base that key the snapshot
 	// chain (a new key reads that key's chain), and the comment branch.
 	reloadFn := func() ([]sidebyside.CommitSet, []tui.Option, error) {
+		// Read content through a new git process: one keeps the replacement
+		// refs (git replace) it started with.
+		g.Close()
 		// Refetch any PR first: an open PR may have moved.
 		rArgs, prErr := prs.reload(argsAsWritten)
 		if prErr != nil {
@@ -1723,6 +1726,9 @@ func runLogMode(cfg config.Config, args parsedArgs, prs *prSession) error {
 
 	// Build reload closure for hard reset (R key)
 	reloadFn := func() ([]sidebyside.CommitSet, []tui.Option, error) {
+		// Read content through a new git process: one keeps the replacement
+		// refs (git replace) it started with.
+		g.Close()
 		var prOpts []tui.Option
 		if prs != nil {
 			// Refetch the PR: an open PR may have moved, and its merge

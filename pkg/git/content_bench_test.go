@@ -42,5 +42,6 @@ func BenchmarkFileContent(b *testing.B) {
 				}
 			}
 		}
+		g.Close()
 	}
 }

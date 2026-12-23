@@ -166,10 +166,17 @@ func (h *Highlighter) begin(now bool) bool {
 	}
 	select {
 	case h.slots <- struct{}{}:
-		return true
 	case <-h.closing:
 		h.jobs.Done()
 		return false
+	}
+	// With both ready, select picks either, so check again.
+	select {
+	case <-h.closing:
+		h.end(now)
+		return false
+	default:
+		return true
 	}
 }
 
@@ -296,8 +303,8 @@ func (h *Highlighter) Close() {
 	h.closeOnce.Do(func() {
 		h.mu.Lock()
 		h.closed = true
-		h.mu.Unlock()
 		close(h.closing)
+		h.mu.Unlock()
 		h.jobs.Wait()
 
 		h.mu.Lock()

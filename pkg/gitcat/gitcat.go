@@ -19,9 +19,10 @@ import (
 // use. After any error the process has been stopped, and only Close may be
 // called.
 type Process struct {
-	cmd   *exec.Cmd
-	stdin io.WriteCloser
-	out   *bufio.Reader
+	cmd    *exec.Cmd
+	stdin  io.WriteCloser
+	stdout io.Closer
+	out    *bufio.Reader // reads stdout
 }
 
 // Object is one response. Missing is set when git could not resolve the name
@@ -50,7 +51,7 @@ func Start(cmd *exec.Cmd) (*Process, error) {
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("batch read: %w", err)
 	}
-	return &Process{cmd: cmd, stdin: stdin, out: bufio.NewReaderSize(stdout, 64<<10)}, nil
+	return &Process{cmd: cmd, stdin: stdin, stdout: stdout, out: bufio.NewReaderSize(stdout, 64<<10)}, nil
 }
 
 // Get requests the named objects and returns one response per name, in order.
@@ -141,10 +142,14 @@ func (p *Process) readObject(limit int) (Object, error) {
 	return Object{SHA: parts[0], Type: parts[1], Data: data[:size:size]}, nil
 }
 
-// Kill stops git without waiting for what it is doing. Close must still be
-// called.
+// Kill stops git without waiting for what it is doing. Unlike the other
+// methods it may be called during a Get, which then fails. Close must still
+// be called.
 func (p *Process) Kill() {
 	_ = p.cmd.Process.Kill()
+	// A process git started, such as a fetch in a partial clone, can outlive
+	// it and hold the other end open, so a read wouldn't end by itself.
+	_ = p.stdout.Close()
 }
 
 // Close ends the process and waits for it: git exits when its stdin closes.

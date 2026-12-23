@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -170,6 +171,7 @@ func TestGetFileContent_Concurrent(t *testing.T) {
 
 func TestGetFileContent_ProcessEnds(t *testing.T) {
 	g := NewWithDir(contentRepo(t))
+	g.blobs.idleTime = time.Hour // only this test stops it
 	read := func() *gitcat.Process {
 		t.Helper()
 		content, err := g.GetFileContent("HEAD", "plain.txt")
@@ -186,7 +188,7 @@ func TestGetFileContent_ProcessEnds(t *testing.T) {
 
 	g.blobs.stopIfIdle()
 	assert.NotNil(t, read(), "still in use")
-	g.blobs.lastUse = time.Now().Add(-batchIdle)
+	g.blobs.lastUse = time.Now().Add(-time.Hour)
 	g.blobs.stopIfIdle()
 	assert.Nil(t, g.blobs.proc, "stopped once idle")
 
@@ -195,4 +197,86 @@ func TestGetFileContent_ProcessEnds(t *testing.T) {
 	assert.Nil(t, g.blobs.proc)
 	g.Close()
 	New().Close()
+}
+
+// Both ways to read content use the process, not only readBlob.
+func TestGetFileContent_BothUseTheProcess(t *testing.T) {
+	g := NewWithDir(contentRepo(t))
+	g.blobs.idleTime = time.Hour
+	defer g.Close()
+
+	_, err := g.GetFileContent("HEAD", "plain.txt")
+	require.NoError(t, err)
+	assert.NotNil(t, g.blobs.proc)
+
+	g.Close()
+	require.Nil(t, g.blobs.proc)
+	r, cleanup, err := g.GetFileContentReader("HEAD", "plain.txt")
+	require.NoError(t, err)
+	r.Close()
+	require.NoError(t, cleanup(false))
+	assert.NotNil(t, g.blobs.proc)
+}
+
+// TestGetFileContent_StuckRead has one read wait for a process that never
+// answers, as git does while it downloads an object. The shell's child holds
+// the pipe open after the shell is killed, as git's fetch would.
+func TestGetFileContent_StuckRead(t *testing.T) {
+	g := NewWithDir(contentRepo(t))
+	g.blobs.idleTime = time.Hour
+	stuck, err := gitcat.Start(exec.Command("sh", "-c", "sleep 30; :"))
+	require.NoError(t, err)
+	g.blobs.proc = stuck
+
+	read := func() chan string {
+		done := make(chan string, 1)
+		go func() {
+			content, _ := g.GetFileContent("HEAD", "plain.txt")
+			done <- content
+		}()
+		return done
+	}
+	wait := func(done chan string, what string) {
+		t.Helper()
+		select {
+		case content := <-done:
+			assert.Equal(t, "committed\n", content, what)
+		case <-time.After(10 * time.Second):
+			t.Fatal(what)
+		}
+	}
+
+	first := read()
+	require.Eventually(t, func() bool {
+		if g.blobs.takeTurn(0) {
+			g.blobs.endTurn()
+			return false
+		}
+		return true
+	}, 10*time.Second, time.Millisecond)
+	wait(read(), "another read doesn't wait for it")
+	assert.Empty(t, first)
+
+	closed := make(chan string, 1)
+	go func() {
+		g.Close()
+		closed <- "committed\n"
+	}()
+	wait(closed, "nor does Close")
+	wait(first, "Close ends the stuck read, which asks git show")
+	assert.Nil(t, g.blobs.proc)
+}
+
+// git reads the replacement refs once per process.
+func TestGetFileContent_CloseSeesReplacements(t *testing.T) {
+	dir := contentRepo(t)
+	g := NewWithDir(dir)
+	defer g.Close()
+	_, err := g.GetFileContent("HEAD", "plain.txt")
+	require.NoError(t, err)
+	runGit(t, dir, "replace", "HEAD:plain.txt", "HEAD:sub/file.txt")
+	g.Close()
+	content, err := g.GetFileContent("HEAD", "plain.txt")
+	require.NoError(t, err)
+	assert.Equal(t, "in a directory\n", content)
 }

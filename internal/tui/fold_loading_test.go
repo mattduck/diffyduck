@@ -3,9 +3,11 @@ package tui
 import (
 	"errors"
 	"fmt"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/charmbracelet/bubbles/spinner"
 	tea "github.com/charmbracelet/bubbletea"
@@ -283,6 +285,47 @@ func TestFoldAll_TabOnWaitingFile(t *testing.T) {
 	assert.Equal(t, pairs, m.files[0].Pairs)
 	assert.Len(t, m.highlightSpans, foldTestFiles)
 	assert.False(t, m.filesLoading())
+}
+
+// Tab and F don't wait for a background file to be highlighted first.
+func TestFoldOne_DoesNotWaitForBackgroundHighlights(t *testing.T) {
+	was := runtime.GOMAXPROCS(2) // so that one job fills the highlighter
+	m := foldModel(t, "go")
+	runtime.GOMAXPROCS(was)
+
+	background := func(content string) chan struct{} {
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			_, _, _ = m.highlighter.HighlightWithStructure("x.go", []byte(content))
+		}()
+		return done
+	}
+	big := background("package p\n" + strings.Repeat("func f() { return g(1, \"a\") }\n", 100_000))
+	// Once a small job is held up, the big one has the only place.
+	var queued chan struct{}
+	require.Eventually(t, func() bool {
+		queued = background("package p\n")
+		select {
+		case <-queued:
+			return false
+		case <-time.After(200 * time.Millisecond):
+			return true
+		}
+	}, 10*time.Second, time.Millisecond)
+
+	for file, key := range []string{"tab", "F"} {
+		cursorOnHeader(t, m, file)
+		m, _ = sendMsg(m, keyMsg(t, key))
+		require.NotNil(t, m.highlightSpans[file], key)
+		select {
+		case <-queued:
+			t.Fatalf("%s waited for the background job", key)
+		case <-big:
+			t.Fatal("the background job was too short to tell")
+		default:
+		}
+	}
 }
 
 func TestFoldAll_NarrowedToFileLoadsIt(t *testing.T) {
