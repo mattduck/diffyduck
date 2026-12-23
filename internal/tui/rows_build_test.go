@@ -32,6 +32,30 @@ func TestEstimateRowCountCoversDiff(t *testing.T) {
 	}
 }
 
+// A view narrowed to one commit doesn't reserve rows for the others' hunks, and
+// neither does a folded commit.
+func TestEstimateRowCountSkipsHiddenCommits(t *testing.T) {
+	commits := cacheTestCommits()
+	big := &commits[1].Files[0]
+	for n := 100; n < 20100; n++ {
+		big.Pairs = append(big.Pairs, sidebyside.LinePair{
+			Old: sidebyside.Line{Num: n, Content: "x"}, New: sidebyside.Line{Num: n, Content: "x"},
+		})
+	}
+	m := NewWithCommits(commits, WithGit(&git.MockGit{}))
+	m.setCommitsToLevel(0, 2, sidebyside.CommitFileHunks)
+	assert.Greater(t, m.estimateRowCount(), 20000)
+
+	m.w().narrow = NarrowScope{Active: true, CommitIdx: 0, FileIdx: -1}
+	est, rows := m.estimateRowCount(), len(m.buildRows())
+	assert.GreaterOrEqual(t, est, rows)
+	assert.Less(t, est, rows+200)
+
+	m.w().narrow = NarrowScope{}
+	m.setCommitFoldLevel(1, sidebyside.CommitFolded)
+	assert.Less(t, m.estimateRowCount(), 1000)
+}
+
 // Narrowing to a file shows it even when its commit is folded, and its header
 // is measured like any other.
 func TestNarrowedFileOfFoldedCommitHasHeader(t *testing.T) {

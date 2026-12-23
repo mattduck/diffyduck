@@ -475,9 +475,8 @@ func (m Model) renderSingleWindowView() string {
 	return strings.Join(output, "\n")
 }
 
-// renderVerticalSplitView renders multiple windows side by side with a vertical divider.
-func (m Model) renderVerticalSplitView() string {
-	// Calculate window widths based on split ratio
+// splitWidths returns the widths of the two windows of a vertical split.
+func (m Model) splitWidths() (left, right int) {
 	dividerWidth := 1
 	totalContentWidth := m.width - dividerWidth
 
@@ -486,8 +485,13 @@ func (m Model) renderVerticalSplitView() string {
 	if ratio <= 0 || ratio >= 1 {
 		ratio = 0.5 // fallback to 50/50 if uninitialized or invalid
 	}
-	leftWidth := int(float64(totalContentWidth) * ratio)
-	rightWidth := totalContentWidth - leftWidth
+	left = int(float64(totalContentWidth) * ratio)
+	return left, totalContentWidth - left
+}
+
+// renderVerticalSplitView renders multiple windows side by side with a vertical divider.
+func (m Model) renderVerticalSplitView() string {
+	leftWidth, rightWidth := m.splitWidths()
 
 	// Render each window's content
 	leftLines := m.renderWindowContent(0, leftWidth)
@@ -733,7 +737,10 @@ type displayRow struct {
 	kind      RowKind // type of row - use this for identity matching
 	fileIndex int     // index of the file this row belongs to (-1 for summary row)
 
-	pairIndex int // index within the file's Pairs slice (for move detection lookup)
+	// Move detection group of each side's line, 0 for none. Kept here, not
+	// looked up when drawing: the groups are keyed by position in Pairs, which
+	// a load changes before the rows are rebuilt.
+	moveGroupOld, moveGroupNew int
 
 	// Legacy boolean flags - kept for backward compatibility during refactor.
 	// These are derived from 'kind' and will be removed in a future cleanup.
@@ -1054,23 +1061,23 @@ func (m Model) estimateRowCount() int {
 	)
 	n := len(m.commits)*rowsPerCommit + len(m.comments)*rowsPerComment + slack
 	narrow := &m.w().narrow
-	for i := range m.files {
+	addFile := func(i int) {
 		if !narrow.IncludesFile(i) {
-			continue
+			return
 		}
 		switch m.fileFoldLevel(i) {
 		case sidebyside.FoldHeader:
 			n++
-			continue
+			return
 		case sidebyside.FoldStructure:
 			n += rowsPerFile
-			continue
+			return
 		}
 		fp := &m.files[i]
 		n += rowsPerFile + len(fp.Pairs)
 		if fp.ShowFullFile && fp.HasContent() {
 			n += max(len(fp.OldContent), len(fp.NewContent))
-			continue
+			return
 		}
 		n += 2 * rowsPerHunk // before the first hunk and after the last
 		prevLeft, prevRight := 0, 0
@@ -1087,12 +1094,31 @@ func (m Model) estimateRowCount() int {
 			}
 		}
 	}
+
+	if len(m.commits) == 0 { // buildRowsLegacy
+		for i := range m.files {
+			addFile(i)
+		}
+		return n
+	}
+	// Only the files buildRows shows: another commit's hunks can be far more
+	// rows than the commit the view is narrowed to.
+	for ci := range m.commits {
+		if !narrow.IncludesCommit(ci) {
+			continue
+		}
+		if m.commits[ci].Info.HasMetadata() && m.commitFoldLevel(ci) == sidebyside.CommitFolded && !narrow.IsFileLevelOrBelow() {
+			continue
+		}
+		for i := m.commitFileStarts[ci]; i < m.commitFileEnd(ci); i++ {
+			addFile(i)
+		}
+	}
 	return n
 }
 
 // buildRows creates all displayable rows from the model data.
 func (m Model) buildRows() []displayRow {
-
 	// Handle legacy case where Model was created without using New/NewWithCommits
 	// (e.g., tests that directly set m.files)
 	if len(m.commits) == 0 && len(m.files) > 0 {
@@ -1659,6 +1685,10 @@ func (m Model) appendHunkRows(rows []displayRow, fp *sidebyside.FilePair, fileId
 	var lastChunkStartLine int  // tracks previous separator's chunkStartLine for repeat detection
 	var conflictZn conflictZone // tracks which part of a conflict block we're in
 	contentTreePath := m.buildFileTreePath(fileIdx, contentIsLast, false, TreeRowContent)
+	var moveGroups map[movedetect.Key]int // nil unless move detection is on for the commit
+	if r := m.moveDetectResultForFile(fileIdx); r != nil {
+		moveGroups = r.Groups
+	}
 	for i, pair := range fp.Pairs {
 		if i == 0 && (pair.Old.Num > 1 || pair.New.Num > 1) {
 			chunkStartLine := findFirstNewLineNum(fp.Pairs, i)
@@ -1685,7 +1715,12 @@ func (m Model) appendHunkRows(rows []displayRow, fp *sidebyside.FilePair, fileId
 			}
 		}
 
-		rows = append(rows, displayRow{kind: RowKindContent, fileIndex: fileIdx, pairIndex: i, pair: pair, isLastFileInCommit: isLastFile, treePath: contentTreePath, conflictZone: conflictZn, isFirstLine: i == 0, isLastLine: i == len(fp.Pairs)-1})
+		var moveOld, moveNew int
+		if len(moveGroups) > 0 {
+			moveOld = moveGroups[movedetect.Key{FileIndex: fileIdx, PairIndex: i, Side: 1}]
+			moveNew = moveGroups[movedetect.Key{FileIndex: fileIdx, PairIndex: i, Side: 0}]
+		}
+		rows = append(rows, displayRow{kind: RowKindContent, fileIndex: fileIdx, moveGroupOld: moveOld, moveGroupNew: moveNew, pair: pair, isLastFileInCommit: isLastFile, treePath: contentTreePath, conflictZone: conflictZn, isFirstLine: i == 0, isLastLine: i == len(fp.Pairs)-1})
 
 		if m.hasConflicts {
 			switch conflictZn {
@@ -2246,13 +2281,7 @@ func (m Model) renderDisplayRow(row displayRow, leftHalfWidth, rightHalfWidth, l
 	} else if row.kind == RowKindComment {
 		return m.renderCommentRow(row, leftHalfWidth, rightHalfWidth, lineNumWidth, isCursorRow)
 	}
-	// Look up move detection group for this line pair (per-commit toggle)
-	var moveGroupOld, moveGroupNew int
-	if r := m.moveDetectResultForFile(row.fileIndex); r != nil && r.Groups != nil {
-		moveGroupOld = r.Groups[movedetect.Key{FileIndex: row.fileIndex, PairIndex: row.pairIndex, Side: 1}]
-		moveGroupNew = r.Groups[movedetect.Key{FileIndex: row.fileIndex, PairIndex: row.pairIndex, Side: 0}]
-	}
-	return m.renderLinePair(row.pair, row.fileIndex, leftHalfWidth, rightHalfWidth, lineNumWidth, rowIndex, isCursorRow, row.isFirstLine, row.isLastLine, hideRightTrailingGutter, row.treePath, row.conflictZone, moveGroupOld, moveGroupNew, row.hasComment)
+	return m.renderLinePair(row.pair, row.fileIndex, leftHalfWidth, rightHalfWidth, lineNumWidth, rowIndex, isCursorRow, row.isFirstLine, row.isLastLine, hideRightTrailingGutter, row.treePath, row.conflictZone, row.moveGroupOld, row.moveGroupNew, row.hasComment)
 }
 
 // renderHunkSeparator renders a separator line between hunks.

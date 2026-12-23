@@ -152,7 +152,7 @@ func assertRowsCurrent(t *testing.T, m Model) {
 	assertRowCachesValid(t, m, "update")
 	for i, w := range m.windows {
 		m.activeWindowIdx = i
-		assert.Equalf(t, m.buildRows(), w.cachedRows, "window %d: rows out of date", i)
+		assert.Equalf(t, m.buildWindowRows(), w.cachedRows, "window %d: rows out of date", i)
 	}
 }
 

@@ -124,10 +124,33 @@ func TestLastLoadRebuildsAtOnce(t *testing.T) {
 // A load that never finishes leaves the rebuild to the timer.
 func TestUnfinishedLoadStillRebuilds(t *testing.T) {
 	m := loadingModel(t)
-	m = loadFile(m, 0)
+	require.False(t, m.rowsFlushPending)
+	lines := make([]string, 40)
+	m, cmd := sendMsg(m, FileContentLoadedMsg{FileIndex: 0, OldContent: lines, NewContent: lines, Gen: m.reloadGen})
 	require.True(t, m.filesLoading())
+	require.True(t, m.w().rowsDirty)
+	require.True(t, commandSendsFlush(cmd), "the load's command includes the timer")
 	m, _ = sendMsg(m, rowsFlushMsg{})
 	assertRowsCurrent(t, m)
+}
+
+// commandSendsFlush runs cmd, and each command of a batch, and reports whether
+// one sends a rowsFlushMsg.
+func commandSendsFlush(cmd tea.Cmd) bool {
+	if cmd == nil {
+		return false
+	}
+	switch msg := cmd().(type) {
+	case rowsFlushMsg:
+		return true
+	case tea.BatchMsg:
+		for _, c := range msg {
+			if commandSendsFlush(c) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func TestAllContentHighlightsShareRebuilds(t *testing.T) {
@@ -223,13 +246,16 @@ func TestActionsOnDirtyRowsHitTheirRow(t *testing.T) {
 	})
 	t.Run("search", func(t *testing.T) {
 		m := pressKeys(t, dirty(t), "/", nil)
-		m = loadFile(m, 2) // while the search is typed
-		for _, k := range []string{"3", ".", "2", "1"} {
+		m = loadFile(m, 3) // while the search is typed
+		for _, k := range []string{"e", "space", "1", "2"} {
 			m = pressKeys(t, m, k, nil)
 		}
+		require.Equal(t, "e 12", m.searchInput)
 		assert.True(t, m.w().rowsDirty, "typing doesn't rebuild")
 		m = pressKeys(t, m, "enter", nil)
-		assertRowIs(t, m.w(), m.w().scroll, 3, 21)
+		// Line 12 is a row the load added. The old rows have it only in the
+		// files above the cursor.
+		assertRowIs(t, m.w(), m.w().scroll, 3, 12)
 	})
 	t.Run("fold", func(t *testing.T) {
 		m := loadingModel(t)

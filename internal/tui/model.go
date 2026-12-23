@@ -2068,11 +2068,32 @@ func (m *Model) rebuildRowsCache() {
 	// NOTE: maxLineNumSeen, maxNewContentWidth, and column widths are NOT updated
 	// automatically here for performance. Press 'r' to refresh layout.
 
-	m.w().cachedRows = m.buildRows()
+	m.w().cachedRows = m.buildWindowRows()
 	m.w().rowsCacheValid = true
 	m.w().rowsDirty = false
 	m.w().totalLines = len(m.w().cachedRows)
 	m.updateMaxLessWidth()
+}
+
+// buildWindowRows builds the active window's rows at the width it is drawn at:
+// comment wrapping and header boxes depend on it, and a vertical split gives
+// each window part of the screen.
+func (m Model) buildWindowRows() []displayRow {
+	m.width = m.windowWidth(m.activeWindowIdx)
+	return m.buildRows()
+}
+
+// windowWidth returns the width window i is drawn at, given the screen's width
+// in m.width.
+func (m Model) windowWidth(i int) int {
+	if len(m.windows) < 2 || !m.windowSplitV || m.width <= 0 {
+		return m.width
+	}
+	left, right := m.splitWidths()
+	if i == 0 {
+		return left
+	}
+	return right
 }
 
 // refillRowCaches builds the rows of every window whose cache is invalid, and

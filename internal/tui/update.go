@@ -1246,6 +1246,28 @@ func (m Model) findRowOrNearestAbove(identity cursorRowIdentity) int {
 		}
 	}
 
+	// A comment can move while files load: one matched by its text goes to its
+	// exact line once that is known, maybe in another file. Follow it, in its
+	// own file if it is shown there.
+	if identity.kind == RowKindComment && identity.commentID != "" {
+		moved := -1
+		for i := range rows {
+			row := &rows[i]
+			if row.kind != RowKindComment || row.commentID != identity.commentID || row.commentRowIndex != identity.commentRowIndex {
+				continue
+			}
+			if row.fileIndex == identity.fileIndex {
+				return i
+			}
+			if moved < 0 {
+				moved = i
+			}
+		}
+		if moved >= 0 {
+			return moved
+		}
+	}
+
 	// No exact match — for comment rows, fall back to the content line
 	// the comment was attached to (e.g. when the comment was deleted or shortened).
 	if identity.kind == RowKindComment {
@@ -1508,12 +1530,16 @@ func (m Model) handleFoldToggle() (tea.Model, tea.Cmd) {
 
 	newLevel := m.nextFoldLevelForFile(m.fileFoldLevel(fileIdx), m.files[fileIdx])
 	m.setFileFoldLevel(fileIdx, newLevel)
+	wasFull, pairsBefore := m.files[fileIdx].ShowFullFile, len(m.files[fileIdx].Pairs)
 	// Clear full-file view when cycling away from FoldHunks
 	if newLevel != sidebyside.FoldHunks {
 		m.files[fileIdx].ShowFullFile = false
 	}
 	// Reset pairs to original state (undo any user context expansion)
 	m.files[fileIdx].ResetPairs()
+	if m.files[fileIdx].ShowFullFile != wasFull || len(m.files[fileIdx].Pairs) != pairsBefore {
+		m.markRowsDirty() // the other window shows these too
+	}
 	// Recompute move detection if active — pair indices changed
 	m.recomputeMoveDetectIfActive(fileIdx)
 
@@ -1580,8 +1606,9 @@ func (m Model) handleFullFileToggle() (tea.Model, tea.Cmd) {
 		}
 	}
 
-	// Toggle full-file view
+	// Toggle full-file view, in every window that shows the file
 	m.files[fileIdx].ShowFullFile = !m.files[fileIdx].ShowFullFile
+	m.markRowsDirty()
 
 	// When enabling full-file view, also narrow to this file if not already narrowed
 	if m.files[fileIdx].ShowFullFile && !m.w().narrow.Active {
@@ -1591,6 +1618,12 @@ func (m Model) handleFullFileToggle() (tea.Model, tea.Cmd) {
 			FileIdx:   fileIdx,
 			HunkIdx:   -1,
 		}
+	}
+
+	// If enabling full-file, ensure content and highlighting are loaded, before
+	// the cursor is placed: they change the rows.
+	if m.files[fileIdx].ShowFullFile {
+		m.loadAndHighlightFileSync(fileIdx)
 	}
 
 	m.calculateTotalLines()
@@ -1604,11 +1637,6 @@ func (m Model) handleFullFileToggle() (tea.Model, tea.Cmd) {
 		// Normal identity-based scroll preservation
 		newRowIdx := m.findRowOrNearestAbove(identity)
 		m.adjustScrollToRow(newRowIdx)
-	}
-
-	// If enabling full-file, ensure content and highlighting are loaded
-	if m.files[fileIdx].ShowFullFile {
-		m.loadAndHighlightFileSync(fileIdx)
 	}
 
 	return m, nil
@@ -2081,6 +2109,9 @@ func (m Model) windowSplitVertical() (tea.Model, tea.Cmd) {
 	m.activeWindowIdx = len(m.windows) - 1 // Focus the new window
 	m.windowSplitV = true                  // Mark as vertical split
 
+	// Both windows are narrower than the one there was.
+	m.rebuildAllRowCachesPreservingCursor()
+
 	return m, nil
 }
 
@@ -2115,6 +2146,11 @@ func (m Model) windowClose() (tea.Model, tea.Cmd) {
 	// Adjust active index if needed
 	if m.activeWindowIdx >= len(m.windows) {
 		m.activeWindowIdx = len(m.windows) - 1
+	}
+
+	// The window left takes the whole width.
+	if m.windowSplitV {
+		m.rebuildAllRowCachesPreservingCursor()
 	}
 
 	return m, nil
@@ -2179,6 +2215,7 @@ func (m Model) windowResizeLeft() (tea.Model, tea.Cmd) {
 		if m.windowSplitRatio < 0.2 {
 			m.windowSplitRatio = 0.2
 		}
+		m.rebuildAllRowCachesPreservingCursor()
 	}
 	return m, nil
 }
@@ -2195,6 +2232,7 @@ func (m Model) windowResizeRight() (tea.Model, tea.Cmd) {
 		if m.windowSplitRatio > 0.8 {
 			m.windowSplitRatio = 0.8
 		}
+		m.rebuildAllRowCachesPreservingCursor()
 	}
 	return m, nil
 }
@@ -2773,6 +2811,7 @@ func (m Model) handleContextExpand() (tea.Model, tea.Cmd) {
 
 	// Recompute move detection if active — context expansion shifts pair indices
 	m.recomputeMoveDetectIfActive(fileIdx)
+	m.markRowsDirty() // the other window shows the added lines too
 
 	m.calculateTotalLines()
 
