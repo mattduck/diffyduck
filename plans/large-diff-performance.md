@@ -324,3 +324,12 @@ On the test case above:
 - DECISION, made in the review fixes, for Matt to confirm: `status -u all` now names each untracked nested git repo.
 - Also fixed: `diff -a` could miss a same-size edit made within a second of `git add`. `CreateSnapshot` has the same gap, left alone.
 - Not checked: Linux, sha256 repos, git versions other than 2.44.
+
+### Final review
+
+- Commits: ba7a2d4 (sol review fixes), 7fdef89 (first snapshot when only skipped files changed). Review rvw-20261223-0748 over b8770f7..17af14a: 7 findings, all fixed.
+- Targets on the final code, `atlas.workbench.c` diff, in-process, 3 runs: movement keys p90 at most 1.1ms during load and 0.7ms after `r`; full load with hunks 1.38-1.80s; Shift-Tab at most 14ms with nothing loaded and 38ms with everything loaded; Tab among expanded files at most 25ms. `dfd status` with 6,000 dependency files: 0.82s on the first run, 0.12s after.
+- `r` itself takes 72-81ms; no target was set.
+- Smoke test in tmux on a small repo: folding, movement, `r`, `F`, split, `R` and quit work. Not tried in a terminal on the large diff.
+- `make check` parts and `go test -race` pass; lint was skipped because staticcheck isn't installed.
+- Open: 7a (see r4), and confirming the nested repo line in `status` (see r5).
