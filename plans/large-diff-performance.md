@@ -261,3 +261,17 @@ On the test case above:
 - There is no Notion ticket. Commit titles take no ticket, e.g. `perf: <summary>`.
 - The repo has no CI workflow, so `make check` is the gate.
 - After each round, run the benchmarks and record before and after in the round's handover.
+
+## Rounds
+
+- Ticket: `large-diff-1223` (local tag, not for commit titles; RND items `--prefix RND --ticket large-diff-1223`,
+  scopes `large-diff-1223-r1`…`r5`)
+- Branch: `matt/large-diff-1223/performance`, off `matt/leftovers-1213/review-leftovers` at `b8770f7`; not pushed
+- Round reviews: correctness with sol
+- Final review (md-finish, no PR): correctness with sol. Run `make check` once at the end; no push.
+
+- r1 — row rebuilds (steps 0-3) — open
+- r2 — folding in the background (step 4) — open
+- r3 — batched git reads and the parser pool (steps 5-6) — open
+- r4 — less highlighting (step 7) — open
+- r5 — untracked files (step 8) — open
