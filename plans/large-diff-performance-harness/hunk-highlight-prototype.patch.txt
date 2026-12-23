@@ -1,0 +1,550 @@
+diff --git a/internal/tui/highlight.go b/internal/tui/highlight.go
+index 0dd018a..023efce 100644
+--- a/internal/tui/highlight.go
++++ b/internal/tui/highlight.go
+@@ -24,7 +24,7 @@ func (m Model) RequestHighlight(fileIndex int) tea.Cmd {
+ 	return func() tea.Msg {
+ 		var msg HighlightReadyMsg // with no spans, it still ends the load
+ 		if m.highlighter != nil {
+-			msg = highlightSides(fp, m.highlighter.HighlightWithStructure)
++			msg = highlightSides(m.highlighter, fp, false)
+ 		}
+ 		msg.FileIndex, msg.Gen, msg.Moves = fileIndex, gen, moves
+ 		return msg
+@@ -32,23 +32,31 @@ func (m Model) RequestHighlight(fileIndex int) tea.Cmd {
+ }
+ 
+ // highlightSides highlights both sides of a file, as far as they are loaded,
+-// with the structure for the structural diff and breadcrumbs.
+-func highlightSides(fp sidebyside.FilePair, highlightFn func(string, []byte) ([]highlight.Span, *structure.Map, error)) HighlightReadyMsg {
++// with the structure for the structural diff and breadcrumbs. Unless the whole
++// file is shown it returns highlights for only the lines in the hunks (see
++// highlightRest). now is for a file the user is waiting for: it doesn't queue
++// behind background files.
++func highlightSides(h *highlight.Highlighter, fp sidebyside.FilePair, now bool) HighlightReadyMsg {
+ 	// Determine filename for language detection
+ 	filename := fp.NewPath
+ 	if filename == "/dev/null" {
+ 		filename = fp.OldPath
+ 	}
+-	side := func(lines []string) ([]HighlightSpan, []StructureEntry) {
++	side := func(lines []string, ranges []lineRange) ([]HighlightSpan, []StructureEntry) {
+ 		if len(lines) == 0 {
+ 			return nil, nil
+ 		}
+-		spans, structMap, _ := highlightFn(filename, []byte(strings.Join(lines, "\n")))
++		highlightFn := h.HighlightRangesWithStructure
++		if now {
++			highlightFn = h.HighlightRangesWithStructureNow
++		}
++		spans, structMap, _ := highlightFn(filename, []byte(strings.Join(lines, "\n")), byteRanges(lines, ranges))
+ 		return spans, convertStructure(structMap)
+ 	}
+ 	var msg HighlightReadyMsg
+-	msg.OldSpans, msg.OldStructure = side(fp.OldContent)
+-	msg.NewSpans, msg.NewStructure = side(fp.NewContent)
++	msg.lines = hunkLines(fp)
++	msg.OldSpans, msg.OldStructure = side(fp.OldContent, msg.lines.old)
++	msg.NewSpans, msg.NewStructure = side(fp.NewContent, msg.lines.new)
+ 	return msg
+ }
+ 
+@@ -73,7 +81,7 @@ func (m *Model) highlightFileSync(fileIndex int) {
+ 	}
+ 
+ 	// The user is waiting, so this doesn't queue behind background files.
+-	msg := highlightSides(m.files[fileIndex], m.highlighter.HighlightWithStructureNow)
++	msg := highlightSides(m.highlighter, m.files[fileIndex], true)
+ 	msg.FileIndex = fileIndex
+ 	if m.storeHighlightSpans(msg) {
+ 		// The caller acts on the active window's rows next. Other windows
+@@ -107,12 +115,12 @@ func convertStructure(m *structure.Map) []StructureEntry {
+ // Returns true if the row layout changed in any window (semantic context expansion or structural
+ // diff added rows). The rows are not rebuilt: the caller does that, or marks them dirty.
+ func (m *Model) storeHighlightSpans(msg HighlightReadyMsg) bool {
+-	fh := &FileHighlight{OldSpans: msg.OldSpans, NewSpans: msg.NewSpans}
++	var fp sidebyside.FilePair
+ 	if msg.FileIndex >= 0 && msg.FileIndex < len(m.files) {
+-		fp := &m.files[msg.FileIndex]
+-		fh.oldLines, fh.newLines = lineOffsets(fp.OldContent), lineOffsets(fp.NewContent)
++		fp = m.files[msg.FileIndex]
+ 	}
+-	m.highlightSpans[msg.FileIndex] = fh
++	fh := newFileHighlight(&fp, msg)
++	m.highlightSpans[msg.FileIndex] = &fh
+ 
+ 	oldStruct := unconvertStructure(msg.OldStructure)
+ 	newStruct := unconvertStructure(msg.NewStructure)
+diff --git a/internal/tui/highlight_test.go b/internal/tui/highlight_test.go
+index 0be66af..fa4c714 100644
+--- a/internal/tui/highlight_test.go
++++ b/internal/tui/highlight_test.go
+@@ -19,8 +19,8 @@ func TestSyntaxHighlighting_SpansGenerated(t *testing.T) {
+ 			NewPath: "b/test.go",
+ 			Pairs: []sidebyside.LinePair{
+ 				{
+-					Old: sidebyside.Line{Num: 1, Content: "package main", Type: sidebyside.Context},
+-					New: sidebyside.Line{Num: 1, Content: "package main", Type: sidebyside.Context},
++					Old: sidebyside.Line{Num: 1, Content: "package main", Type: sidebyside.Removed},
++					New: sidebyside.Line{Num: 1, Content: "package main", Type: sidebyside.Added},
+ 				},
+ 			},
+ 			FoldLevel:  sidebyside.FoldHunks,
+@@ -74,6 +74,8 @@ func TestSyntaxHighlighting_GetLineSpans(t *testing.T) {
+ 			FoldLevel:  sidebyside.FoldHunks,
+ 			OldContent: []string{"package main", "", "func hello() {"},
+ 			NewContent: []string{"package main", "", "func hello() {"},
++
++			ShowFullFile: true,
+ 		},
+ 	}
+ 
+@@ -350,6 +352,8 @@ func TestHighlightFileSync(t *testing.T) {
+ 			},
+ 			OldContent: []string{"package main", "// comment"},
+ 			NewContent: []string{"package main", "// comment"},
++
++			ShowFullFile: true,
+ 		},
+ 	}
+ 
+diff --git a/internal/tui/hunk_highlight.go b/internal/tui/hunk_highlight.go
+new file mode 100644
+index 0000000..849f72a
+--- /dev/null
++++ b/internal/tui/hunk_highlight.go
+@@ -0,0 +1,135 @@
++package tui
++
++import (
++	"sort"
++
++	tea "github.com/charmbracelet/bubbletea"
++	"github.com/mattduck/diffyduck/pkg/highlight"
++	"github.com/mattduck/diffyduck/pkg/sidebyside"
++)
++
++// Highlights are only kept for the lines in a file's hunks, which on a large
++// diff are a small part of the files. Full-file view, and context the user
++// adds to a hunk, show other lines. highlightRest then highlights the whole
++// file in the background, and those lines have no colours until it is done.
++
++// lineRange is a range of line numbers, from 1, with last included.
++type lineRange struct{ first, last int }
++
++// highlightedLines says which lines of each side have highlights, in order. A
++// nil side has them for the whole file.
++type highlightedLines struct{ old, new []lineRange }
++
++// hunkLines returns the lines of a file to highlight: all of them in full-file
++// view, and otherwise those in its hunks. Above each hunk it adds the lines
++// that expandSemanticContext may, once the structure is known.
++func hunkLines(fp sidebyside.FilePair) highlightedLines {
++	if fp.ShowFullFile {
++		return highlightedLines{}
++	}
++	lines := highlightedLines{old: []lineRange{}, new: []lineRange{}}
++	for _, pair := range fp.Pairs {
++		if oldSideHighlighted(pair) {
++			lines.old = addLine(lines.old, pair.Old.Num, 0)
++		}
++		if pair.New.Num > 0 {
++			lines.new = addLine(lines.new, pair.New.Num, SemanticContextThreshold)
++		}
++	}
++	return lines
++}
++
++// oldSideHighlighted reports whether the old side of a pair is drawn with
++// highlights. Context lines are dimmed there (renderLineWithSpans).
++func oldSideHighlighted(pair sidebyside.LinePair) bool {
++	return pair.Old.Num > 0 && pair.Old.Type != sidebyside.Context
++}
++
++// addLine adds a line after those in ranges. If it doesn't follow on from the
++// last range, it starts a new one, with up to above more lines before it.
++func addLine(ranges []lineRange, line, above int) []lineRange {
++	first := max(line-above, 1)
++	if n := len(ranges); n > 0 && first <= ranges[n-1].last+1 {
++		ranges[n-1].last = max(ranges[n-1].last, line)
++		return ranges
++	}
++	return append(ranges, lineRange{first, line})
++}
++
++// hasLine reports whether a line is in ranges, or ranges is nil (all lines).
++func hasLine(ranges []lineRange, line int) bool {
++	i := sort.Search(len(ranges), func(i int) bool { return ranges[i].last >= line })
++	return ranges == nil || i < len(ranges) && ranges[i].first <= line
++}
++
++// hasAllLines reports whether lines 1 to count are in ranges.
++func hasAllLines(ranges []lineRange, count int) bool {
++	return ranges == nil || count == 0 ||
++		len(ranges) == 1 && ranges[0].first == 1 && ranges[0].last >= count
++}
++
++// byteRanges returns where the lines in ranges are in the content that is
++// highlighted, or nil for all of it.
++func byteRanges(content []string, ranges []lineRange) []highlight.Range {
++	if ranges == nil {
++		return nil
++	}
++	offsets := lineOffsets(content)
++	result := make([]highlight.Range, 0, len(ranges))
++	for _, r := range ranges {
++		// The content can be cut short, and have fewer lines than the diff.
++		if last := min(r.last, len(content)); r.first <= last {
++			result = append(result, highlight.Range{Start: int(offsets[r.first-1]), End: int(offsets[last]) - 1})
++		}
++	}
++	return result
++}
++
++// restHighlightedMsg brings the highlights of a whole file (highlightRest).
++type restHighlightedMsg struct {
++	of   *FileHighlight // what to replace, wherever the file is by now
++	with FileHighlight
++}
++
++// highlightRest returns a command that highlights the whole file, if some of
++// the lines it shows now have no highlights. It returns nil if they all do, or
++// if none have arrived yet: those are checked when they do.
++func (m *Model) highlightRest(fileIndex int) tea.Cmd {
++	if fileIndex < 0 || fileIndex >= len(m.files) || m.highlighter == nil {
++		return nil
++	}
++	fp, fh := m.files[fileIndex], m.highlightSpans[fileIndex]
++	if fh == nil || fh.restRequested || fh.lines.coverFile(fp) {
++		return nil
++	}
++	fh.restRequested = true
++	h := m.highlighter
++	fp.ShowFullFile = true // in this copy, to highlight all of it
++	return func() tea.Msg {
++		msg := highlightSides(h, fp, true)
++		return restHighlightedMsg{of: fh, with: newFileHighlight(&fp, msg)}
++	}
++}
++
++// coverFile reports whether every line that fp shows has highlights.
++func (lines highlightedLines) coverFile(fp sidebyside.FilePair) bool {
++	if fp.ShowFullFile {
++		return hasAllLines(lines.old, len(fp.OldContent)) && hasAllLines(lines.new, len(fp.NewContent))
++	}
++	for _, pair := range fp.Pairs {
++		if pair.New.Num > 0 && !hasLine(lines.new, pair.New.Num) ||
++			oldSideHighlighted(pair) && !hasLine(lines.old, pair.Old.Num) {
++			return false
++		}
++	}
++	return true
++}
++
++// newFileHighlight returns what the model keeps of a file's highlights.
++func newFileHighlight(fp *sidebyside.FilePair, msg HighlightReadyMsg) FileHighlight {
++	return FileHighlight{
++		OldSpans: msg.OldSpans, NewSpans: msg.NewSpans,
++		oldLines: lineOffsets(fp.OldContent), newLines: lineOffsets(fp.NewContent),
++		lines: msg.lines,
++	}
++}
+diff --git a/internal/tui/line_spans_test.go b/internal/tui/line_spans_test.go
+index 62b7ca3..90c1537 100644
+--- a/internal/tui/line_spans_test.go
++++ b/internal/tui/line_spans_test.go
+@@ -43,7 +43,7 @@ func TestGetLineSpans_EveryLine(t *testing.T) {
+ 		t.Run(name, func(t *testing.T) {
+ 			newLines := strings.Split(text, "\n")
+ 			oldLines := append([]string{"// only in the old side"}, newLines...)
+-			m := New([]sidebyside.FilePair{{OldPath: "a/x.go", NewPath: "b/x.go", OldContent: oldLines, NewContent: newLines}})
++			m := New([]sidebyside.FilePair{{OldPath: "a/x.go", NewPath: "b/x.go", OldContent: oldLines, NewContent: newLines, ShowFullFile: true}})
+ 			defer m.highlighter.Close()
+ 			m.highlightFileSync(0)
+ 			fh := m.highlightSpans[0]
+@@ -69,7 +69,7 @@ func BenchmarkLineSpans(b *testing.B) {
+ 	for i := range text {
+ 		text[i] = fmt.Sprintf("\tvalue%d := lookup(ctx, id, %q)", i, "name")
+ 	}
+-	m := New([]sidebyside.FilePair{{OldPath: "a/x.go", NewPath: "b/x.go", NewContent: text}})
++	m := New([]sidebyside.FilePair{{OldPath: "a/x.go", NewPath: "b/x.go", NewContent: text, ShowFullFile: true}})
+ 	defer m.highlighter.Close()
+ 	m.highlightFileSync(0)
+ 	for _, line := range []int{10, lines - 10} {
+diff --git a/internal/tui/messages.go b/internal/tui/messages.go
+index 8cce545..e7cf720 100644
+--- a/internal/tui/messages.go
++++ b/internal/tui/messages.go
+@@ -60,6 +60,8 @@ type HighlightReadyMsg struct {
+ 	NewStructure []StructureEntry // structure for new file content (for breadcrumbs)
+ 	Gen          uint64           // reload generation; stale messages are discarded
+ 	Moves        int              // len(Model.fileMoves) when requested; see fileIndexNow
++
++	lines highlightedLines // the lines that the spans are for
+ }
+ 
+ // HighlightSpan is a highlighted range of a file's content, in bytes.
+diff --git a/internal/tui/model.go b/internal/tui/model.go
+index 193dac4..482ed06 100644
+--- a/internal/tui/model.go
++++ b/internal/tui/model.go
+@@ -765,6 +765,9 @@ type FileHighlight struct {
+ 
+ 	// Where each line starts in that content (see lineOffsets).
+ 	oldLines, newLines []int32
++
++	lines         highlightedLines // the lines that have highlights
++	restRequested bool             // highlightRest is working on the others
+ }
+ 
+ // FileStructure stores code structure maps for breadcrumbs and structural diff.
+diff --git a/internal/tui/rows_flush.go b/internal/tui/rows_flush.go
+index 056ec9d..01de6af 100644
+--- a/internal/tui/rows_flush.go
++++ b/internal/tui/rows_flush.go
+@@ -125,7 +125,7 @@ func (m *Model) filesLoading() bool {
+ func handlesDirtyRows(msg tea.Msg) bool {
+ 	switch msg.(type) {
+ 	case FileContentLoadedMsg, HighlightReadyMsg, AllContentLoadedMsg, CommitDiffLoadedMsg, // isLoadMsg
+-		rowsFlushMsg,
++		rowsFlushMsg, restHighlightedMsg,
+ 		tea.KeyMsg, prefixTimeoutMsg,
+ 		tea.MouseMsg, tea.FocusMsg, tea.BlurMsg,
+ 		spinner.TickMsg, BackgroundCheckMsg, ClearStatusMsg:
+diff --git a/internal/tui/update.go b/internal/tui/update.go
+index 509721a..fc0c8a9 100644
+--- a/internal/tui/update.go
++++ b/internal/tui/update.go
+@@ -193,7 +193,12 @@ func (m Model) handleMsg(msg tea.Msg) (tea.Model, tea.Cmd) {
+ 			m.pendingHighlights--
+ 		}
+ 
+-		return m, m.finishFileLoad(msg.FileIndex)
++		// The user may have shown more of the file since it was asked for.
++		return m, tea.Batch(m.finishFileLoad(msg.FileIndex), m.highlightRest(msg.FileIndex))
++
++	case restHighlightedMsg:
++		*msg.of = msg.with
++		return m, nil
+ 
+ 	case StoreCommentsLoadedMsg:
+ 		m.applyStoreCommentsLoaded(msg)
+@@ -1661,7 +1666,7 @@ func (m Model) handleFullFileToggle() (tea.Model, tea.Cmd) {
+ 		m.adjustScrollToRow(newRowIdx)
+ 	}
+ 
+-	return m, nil
++	return m, m.highlightRest(fileIdx)
+ }
+ 
+ // fullFileToggleSeparatorTarget determines the target new-side line number when
+@@ -2835,7 +2840,7 @@ func (m Model) handleContextExpand() (tea.Model, tea.Cmd) {
+ 		m.adjustScrollToRow(newRowIdx)
+ 	}
+ 
+-	return m, nil
++	return m, m.highlightRest(fileIdx)
+ }
+ 
+ // enterExpandMiddle handles the middle-separator Enter expansion.
+diff --git a/pkg/highlight/highlighter.go b/pkg/highlight/highlighter.go
+index 9a8b885..e797658 100644
+--- a/pkg/highlight/highlighter.go
++++ b/pkg/highlight/highlighter.go
+@@ -99,6 +99,22 @@ func (h *Highlighter) HighlightWithStructureNow(filename string, content []byte)
+ 	return spans, structMap, nil
+ }
+ 
++// HighlightRangesWithStructure is HighlightWithStructure with spans for only
++// the given byte ranges of the content. Within them the spans are those of the
++// whole file, cut at the edges of the range. The ranges must be in order and
++// not overlap. The structure is that of the whole file, which is still parsed.
++func (h *Highlighter) HighlightRangesWithStructure(filename string, content []byte, ranges []Range) ([]Span, *structure.Map, error) {
++	spans, structMap := h.run(filename, content, job{spans: true, ranges: ranges, structure: true})
++	return spans, structMap, nil
++}
++
++// HighlightRangesWithStructureNow is HighlightRangesWithStructure for a file
++// the user is waiting for (see HighlightWithStructureNow).
++func (h *Highlighter) HighlightRangesWithStructureNow(filename string, content []byte, ranges []Range) ([]Span, *structure.Map, error) {
++	spans, structMap := h.run(filename, content, job{spans: true, ranges: ranges, structure: true, now: true})
++	return spans, structMap, nil
++}
++
+ // ExtractStructure returns only the structure map for the given source code,
+ // without computing highlight spans. Returns nil if the language is not
+ // supported, or after Close.
+@@ -110,6 +126,7 @@ func (h *Highlighter) ExtractStructure(filename string, content []byte) *structu
+ // job says what to work out for a file, and whether to do it outside MaxJobs.
+ type job struct {
+ 	spans, structure, now bool
++	ranges                []Range // what to return spans for, or nil for the whole file
+ }
+ 
+ // run does one job: it parses the file and works out what the job asks for.
+@@ -145,7 +162,7 @@ func (h *Highlighter) run(filename string, content []byte, j job) ([]Span, *stru
+ 		// Merge overlapping spans - later captures in the query override earlier ones
+ 		// The result is kept for as long as the file is shown, so it is
+ 		// copied to drop the room MergeSpans allocated and didn't use.
+-		spans = slices.Clone(MergeSpans(h.runQuery(tree.RootNode(), query, content)))
++		spans = slices.Clone(h.querySpans(tree.RootNode(), query, content, j.ranges))
+ 	}
+ 	var structMap *structure.Map
+ 	if j.structure {
+@@ -232,6 +249,28 @@ func (h *Highlighter) query(cfg *LanguageConfig) *tree_sitter.Query {
+ 	return query
+ }
+ 
++// querySpans returns the merged spans of the ranges, or of the whole file if
++// ranges is nil.
++func (h *Highlighter) querySpans(node *tree_sitter.Node, query *tree_sitter.Query, content []byte, ranges []Range) []Span {
++	if ranges == nil {
++		return MergeSpans(h.runQuery(node, query, content, nil))
++	}
++	var spans []Span
++	for _, r := range ranges {
++		if r.End <= r.Start {
++			continue // SetByteRange takes an end of 0 as no limit
++		}
++		// The query returns whole captures that overlap the range.
++		for _, s := range MergeSpans(h.runQuery(node, query, content, &r)) {
++			s.Start, s.End = max(s.Start, r.Start), min(s.End, r.End)
++			if s.Start < s.End {
++				spans = append(spans, s)
++			}
++		}
++	}
++	return spans
++}
++
+ // spanWithOrder tracks capture order for stable sorting.
+ // When multiple patterns match the same node (e.g., @variable and @function both
+ // matching an identifier), we need "last match wins" semantics. Since sort.Slice
+@@ -242,12 +281,16 @@ type spanWithOrder struct {
+ }
+ 
+ // runQuery executes the highlight query and collects spans, sorted by start
+-// position and then by capture order, as MergeSpans needs them.
+-func (h *Highlighter) runQuery(node *tree_sitter.Node, query *tree_sitter.Query, content []byte) []Span {
++// position and then by capture order, as MergeSpans needs them. With a range it
++// collects only the captures that overlap it.
++func (h *Highlighter) runQuery(node *tree_sitter.Node, query *tree_sitter.Query, content []byte, r *Range) []Span {
+ 	var spansOrdered []spanWithOrder
+ 
+ 	cursor := tree_sitter.NewQueryCursor()
+ 	defer cursor.Close()
++	if r != nil {
++		cursor.SetByteRange(uint(r.Start), uint(r.End))
++	}
+ 
+ 	captures := cursor.Captures(query, node, content)
+ 	captureNames := query.CaptureNames()
+diff --git a/pkg/highlight/pool_test.go b/pkg/highlight/pool_test.go
+index f7eb87f..38a0e29 100644
+--- a/pkg/highlight/pool_test.go
++++ b/pkg/highlight/pool_test.go
+@@ -221,7 +221,7 @@ func TestHighlight_LastCaptureWins(t *testing.T) {
+ 		cfg := h.registry.ForFile(f.name)
+ 		parser := h.borrowParser(cfg)
+ 		tree := parser.Parse(f.content, nil)
+-		captures := h.runQuery(tree.RootNode(), h.query(cfg), f.content)
++		captures := h.runQuery(tree.RootNode(), h.query(cfg), f.content, nil)
+ 		tree.Close()
+ 		h.returnParser(cfg, parser)
+ 
+diff --git a/pkg/highlight/spans.go b/pkg/highlight/spans.go
+index 4f0d090..51717ce 100644
+--- a/pkg/highlight/spans.go
++++ b/pkg/highlight/spans.go
+@@ -12,6 +12,12 @@ type Span struct {
+ 	Category Category // semantic category for this span
+ }
+ 
++// Range is a range of bytes in source code.
++type Range struct {
++	Start int // byte offset from start of content
++	End   int // byte offset from start of content (exclusive)
++}
++
+ // SpansForLine extracts spans that overlap with a specific line.
+ // lineStart and lineEnd are byte offsets for the line (including newline if present).
+ // The returned spans have offsets adjusted to be relative to lineStart.
+diff --git a/pkg/highlight/spans_test.go b/pkg/highlight/spans_test.go
+index ca6e860..dd7283a 100644
+--- a/pkg/highlight/spans_test.go
++++ b/pkg/highlight/spans_test.go
+@@ -5,6 +5,7 @@ import (
+ 	"sort"
+ 	"testing"
+ 
++	"github.com/mattduck/diffyduck/pkg/structure"
+ 	"github.com/stretchr/testify/assert"
+ 	"github.com/stretchr/testify/require"
+ )
+@@ -86,3 +87,66 @@ func TestHighlight_OneSpanPerToken(t *testing.T) {
+ 		assert.Equal(t, tt.want, spans, tt.code)
+ 	}
+ }
++
++// TestHighlightRanges compares the spans of ranges with those of the whole
++// file cut to the same ranges.
++func TestHighlightRanges(t *testing.T) {
++	h := New()
++	defer h.Close()
++	files := append(poolFiles(6),
++		poolFile{"long.py", []byte("def f():\n    \"\"\"One\n    two {x}\n    three\n    \"\"\"\n    x = f\"\"\"a {FOO +\n      len(b)} c\n    d\"\"\"\n    return (\n        FOO,\n        Bar(k=1),\n    )\n")},
++		poolFile{"long.go", []byte("package a\n\n/* one\ntwo\nthree */\nvar s = `raw\nstill raw\n`\n\nfunc F(a int) (b string) {\n\treturn fmt.Sprint(a) // é世\n}\n")},
++		poolFile{"long.ts", []byte("/** doc\n * more\n */\nexport const f = (a: number): string => `x ${a +\n  1} y\n z`;\nclass A extends B { m() { return this.x } }\n")},
++		poolFile{"long.html", []byte("<!-- a\nb -->\n<div class=\"x\n y\">text <b>bold</b>\n<script>\nlet a = 1;\n</script></div>\n")},
++		poolFile{"long.sh", []byte("cat <<EOF\nhello $USER\n\"$(date)\"\nEOF\nfor f in a b; do\n  echo \"$f\n  more\"\ndone\n")},
++		poolFile{"crlf.py", []byte("class A(B):\r\n    \"\"\"One\r\n    two\"\"\"\r\n    FOO = 1\r\n")},
++		poolFile{"broken.py", []byte("def f(:\n  x = [1,\nclass B\n    \"\"\"open\n FOO = 1\n")},
++	)
++	cut := func(spans []Span, r Range) []Span {
++		var out []Span
++		for _, s := range spans {
++			if s.Start, s.End = max(s.Start, r.Start), min(s.End, r.End); s.Start < s.End {
++				out = append(out, s)
++			}
++		}
++		return out
++	}
++	for _, f := range files {
++		whole, structMap, _ := h.HighlightWithStructure(f.name, f.content)
++		require.NotEmpty(t, whole, f.name)
++		starts := []int{0}
++		for i, c := range f.content {
++			if c == '\n' {
++				starts = append(starts, i+1)
++			}
++		}
++		for first := 0; first+1 < len(starts); first++ {
++			var ranges []Range
++			var want []Span
++			// Every line alone, and then every other group of lines from here.
++			size := 1 + first%4
++			for i := first; i+1 < len(starts); i += 2 * size {
++				r := Range{starts[i], starts[min(i+size, len(starts)-1)] - 1}
++				ranges = append(ranges, r)
++				want = append(want, cut(whole, r)...)
++			}
++			for n, run := range []func(string, []byte, []Range) ([]Span, *structure.Map, error){h.HighlightRangesWithStructure, h.HighlightRangesWithStructureNow} {
++				if n == 1 && first > 5 {
++					continue
++				}
++				got, gotMap, err := run(f.name, f.content, ranges)
++				require.NoError(t, err)
++				require.Equal(t, len(want), len(got), "%s %v", f.name, ranges)
++				if len(want) > 0 {
++					require.Equal(t, want, got, "%s %v", f.name, ranges)
++				}
++				require.Equal(t, structMap, gotMap, "%s: the structure is of the whole file", f.name)
++			}
++		}
++		for _, ranges := range [][]Range{{}, {{0, 0}}, {{5, 5}}} {
++			got, gotMap, _ := h.HighlightRangesWithStructure(f.name, f.content, ranges)
++			assert.Empty(t, got, "%s %v", f.name, ranges)
++			assert.Equal(t, structMap, gotMap, f.name)
++		}
++	}
++}

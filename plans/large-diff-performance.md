@@ -273,7 +273,7 @@ On the test case above:
 - r1 — row rebuilds (steps 0-3) — done
 - r2 — folding in the background (step 4) — done
 - r3 — batched git reads and the parser pool (steps 5-6) — done
-- r4 — less highlighting (step 7) — open
+- r4 — less highlighting (step 7) — done, except 7a
 - r5 — untracked files (step 8) — open
 
 ### r1 handover
@@ -305,3 +305,11 @@ On the test case above:
 - DECISION: `MaxStartupConcurrent` is half the cores; tui tests pin it to 4. Every load on the UI thread (Tab, F) runs outside the highlight limit. After `Close`, highlight calls return nothing.
 - Not checked: a real partial clone; Ctrl-C from an editor.
 - For r4 (new RND item): `MergeSpans` can return two spans for one token.
+
+### r4 handover
+
+- Commits: 6918638 (one highlight span per token), ac8b917 (7b, pruned Python structure walk), a65ac41 (7c, line offsets), 1ced4af (tests after sol's review). Review rvw-20261223-0710: 2 findings, 1 fixed, 1 judged wrong (1798010036302: `SpansForLine` requires ordered, non-overlapping spans, and both callers pass merged ones).
+- Real diff, before -> after: full load with hunks 1.40-1.59 -> 1.16-1.40s; Python structure walk 0.80 -> 0.22s CPU; highlights for line 14,990 of a 15,000-line file 53 -> 0.2µs. Live heap unchanged; peak memory 492-519 -> 504-560MB, cause not established.
+- Pruned and full structure walks were identical on 10,687 real Python files. `TestPythonParents_MatchGrammar` fails if a grammar update adds a node that can hold a definition.
+- Visible change: the span fix alters some colours, mostly Python ALL_CAPS names, now coloured as constants. Not looked at in a real terminal.
+- OPEN, for Matt: 7a (1798003425099, highlight only the hunks) was prototyped and left out. It gets the load to 0.92-1.08s and saves 21MB, for about 180 more lines, a second background load after F or context expansion, and lines without colour until that finishes. Colours matched in 6,829 real files. The patch, against a65ac41, is `plans/large-diff-performance-harness/hunk-highlight-prototype.patch.txt`; it still needs TUI tests and a race check.
