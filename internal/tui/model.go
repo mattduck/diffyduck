@@ -2043,7 +2043,8 @@ func (m *Model) RefreshLayout() {
 	m.updateMaxNewContentWidth()
 	m.updateColumnWidths()
 	m.updateStructuralDiffWidth()
-	m.w().rowsCacheValid = false
+	// The widths and the comments are shared by every window.
+	m.invalidateAllRowCaches()
 }
 
 // rebuildRowsCache unconditionally rebuilds the cached rows.
@@ -2056,6 +2057,21 @@ func (m *Model) rebuildRowsCache() {
 	m.w().rowsCacheValid = true
 	m.w().totalLines = len(m.w().cachedRows)
 	m.updateMaxLessWidth()
+}
+
+// refillRowCaches builds the rows of every window whose cache is invalid, and
+// keeps the scroll within the new rows. Update calls it after each message.
+func (m *Model) refillRowCaches() {
+	active := m.activeWindowIdx
+	for i, w := range m.windows {
+		if w.rowsCacheValid {
+			continue
+		}
+		m.activeWindowIdx = i
+		m.rebuildRowsCache()
+		m.clampScroll()
+	}
+	m.activeWindowIdx = active
 }
 
 // invalidateAllRowCaches marks all windows' row caches as invalid.

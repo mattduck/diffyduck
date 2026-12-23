@@ -15,8 +15,22 @@ import (
 	"github.com/mattduck/diffyduck/pkg/sidebyside"
 )
 
-// Update implements tea.Model.
+// Update implements tea.Model. It handles the message (handleMsg), then builds
+// the rows of any window whose cache the message left invalid. View has a
+// value receiver and can't keep the rows it builds, so an invalid cache left
+// behind would be built again for every frame until something else built it.
 func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	nm, cmd := m.handleMsg(msg)
+	next, ok := nm.(Model)
+	if !ok {
+		return nm, cmd
+	}
+	next.refillRowCaches()
+	return next, cmd
+}
+
+// handleMsg applies one message to the model.
+func (m Model) handleMsg(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.FocusMsg:
 		m.focused = true
@@ -867,9 +881,7 @@ func (m Model) dispatchAction(action Action) (tea.Model, tea.Cmd) {
 				m.moveDetectResults[ci] = m.computeMoveDetectForCommit(ci)
 			}
 		}
-		for _, w := range m.windows {
-			w.rowsCacheValid = false
-		}
+		m.invalidateAllRowCaches()
 		if enabled {
 			r := m.moveDetectResults[ci]
 			n := 0
@@ -3067,8 +3079,9 @@ func (m *Model) loadCommitDiff(commitIdx int) {
 		m.matchCommentsForFiles(startIdx, newEndIdx)
 	}
 
-	// Invalidate caches
-	m.w().rowsCacheValid = false
+	// The files are shared, and their indices may have shifted, so every
+	// window's rows are out of date.
+	m.invalidateAllRowCaches()
 }
 
 // persistSnapshot moves the snapshot ref from prevRef to sha, when this
