@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -17,6 +18,7 @@ import (
 
 	"github.com/mattduck/diffyduck/pkg/gitenv"
 	"github.com/mattduck/diffyduck/pkg/gitls"
+	"github.com/mattduck/diffyduck/pkg/untracked"
 )
 
 // DefaultContext is the number of context lines to include around changes.
@@ -875,156 +877,167 @@ func (g *RealGit) ListFiles() ([]string, error) {
 	return gitls.Parse(out), nil
 }
 
-// DiffNewFile generates a diff showing a file as entirely new.
-// Uses git diff --no-index to compare /dev/null against the file.
+// UntrackedFiles lists the untracked files policy keeps, and what it skipped.
 //
-// A relative path is repo-relative, as ListUntrackedFiles returns it: the
-// diff runs from the repository root, so a caller in a subdirectory finds the
-// file and the diff header names it from the root.
-func (g *RealGit) DiffNewFile(path string) (string, error) {
-	cmd := g.command("diff", "--no-index", "--", "/dev/null", path)
-	dir := ""
-	if !filepath.IsAbs(path) {
-		root, err := g.repoRoot()
-		if err != nil {
-			return "", err
-		}
-		cmd.Dir = root
-		dir = root
-	}
-	// git diff --no-index stats through a symlink and reads a FIFO target
-	// as a pipe, which blocks; diff a symlink as its link text instead, as
-	// git diffs a tracked one.
-	if fi, err := os.Lstat(filepath.Join(dir, path)); err == nil && fi.Mode()&os.ModeSymlink != 0 {
-		return g.diffNewSymlink(filepath.Join(dir, path), path)
-	}
-	// git reads a path of "-" as stdin, even after "--", so a file named
-	// "-" is passed on stdin, keeping its name in the diff header.
-	if path == "-" {
-		f, err := os.Open(filepath.Join(dir, path))
-		if err != nil {
-			return "", err
-		}
-		defer f.Close()
-		cmd.Stdin = f
-	}
-
-	out, err := cmd.Output()
-	// git diff --no-index returns exit code 1 when files differ, which is expected
+// baseRef, if not empty, is the revision the files will be compared with: a
+// file it tracks is never skipped, since that would read as a deletion. The
+// pathspec (with its leading "--", relative to the command's directory) limits
+// the listing before the policy applies, so naming part of a collapsed
+// directory shows that part.
+func (g *RealGit) UntrackedFiles(policy untracked.Policy, baseRef string, pathspec ...string) (untracked.Listing, error) {
+	files, err := g.listUntracked(pathspec)
 	if err != nil {
-		if exitErr, ok := err.(*exec.ExitError); ok {
-			// Exit code 1 is normal for diffs with changes
-			if exitErr.ExitCode() == 1 {
-				return string(out), nil
+		return untracked.Listing{}, err
+	}
+	root, err := g.repoRoot()
+	if err != nil {
+		return untracked.Listing{}, err
+	}
+	repo := untracked.Repo{
+		Size: func(file string) int64 {
+			fi, err := os.Lstat(filepath.Join(root, file))
+			if err != nil || fi.IsDir() {
+				return 0
 			}
-			return "", &GitError{
-				Command: "git diff --no-index",
-				Stderr:  strings.TrimSpace(string(exitErr.Stderr)),
-			}
+			return fi.Size()
+		},
+		Tracked: func() ([]string, error) {
+			return g.listPaths("ls-files", "-z", "--cached", "--full-name", "--", ":/")
+		},
+	}
+	if baseRef != "" {
+		repo.Base = func() ([]string, error) {
+			return g.listPaths("ls-tree", "-r", "-z", "--name-only", "--full-tree", baseRef)
 		}
+	}
+	return policy.Apply(files, repo)
+}
+
+// listUntracked is ListUntrackedFiles limited to a pathspec, as git diff
+// would read it.
+func (g *RealGit) listUntracked(pathspec []string) ([]string, error) {
+	if len(pathspec) == 0 {
+		return g.ListUntrackedFiles()
+	}
+	args := append([]string{"ls-files", "-z", "--others", "--exclude-standard", "--full-name"}, pathspec...)
+	if onlyExcludes(pathspec) {
+		// ls-files would start from the current directory; git diff starts
+		// from the root.
+		args = append(args, ":/")
+	}
+	files, err := g.listPaths(args...)
+	if err != nil {
+		// Pathspec magic that git diff takes and ls-files doesn't (attr, in
+		// some versions): list everything, and git diff filters it.
+		return g.ListUntrackedFiles()
+	}
+	return files, nil
+}
+
+// onlyExcludes reports whether every pathspec after "--" is an exclusion.
+func onlyExcludes(pathspec []string) bool {
+	for _, p := range pathspec {
+		if p == "--" {
+			continue
+		}
+		magic, ok := strings.CutPrefix(p, ":")
+		if !ok {
+			return false
+		}
+		if long, ok := strings.CutPrefix(magic, "("); ok {
+			long, _, _ = strings.Cut(long, ")")
+			if !slices.Contains(strings.Split(long, ","), "exclude") {
+				return false
+			}
+			continue
+		}
+		short := magic[:len(magic)-len(strings.TrimLeft(magic, "/!^"))]
+		if !strings.ContainsAny(short, "!^") {
+			return false
+		}
+	}
+	return true
+}
+
+// listPaths runs a git command that prints NUL-terminated paths.
+func (g *RealGit) listPaths(args ...string) ([]string, error) {
+	out, err := g.command(args...).Output()
+	if err != nil {
+		return nil, gitError("git "+args[0], err)
+	}
+	return gitls.Parse(out), nil
+}
+
+// gitError wraps a failed command's stderr in a GitError.
+func gitError(command string, err error) error {
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		return &GitError{Command: command, Stderr: strings.TrimSpace(string(exitErr.Stderr))}
+	}
+	return err
+}
+
+// DiffUntracked returns the diff that adds each of the given untracked files
+// (repo-relative, as UntrackedFiles lists them) in one git call. git reads
+// them through a temporary index holding nothing else, so a symlink is diffed
+// as its link text and never followed. A nested repository (a path ending in
+// "/") has no diff and is left out. The real index and object store are not
+// touched.
+func (g *RealGit) DiffUntracked(files []string) (string, error) {
+	files = slices.DeleteFunc(slices.Clone(files), func(f string) bool { return strings.HasSuffix(f, "/") })
+	if len(files) == 0 {
+		return "", nil
+	}
+	tmpDir, err := os.MkdirTemp("", "dfd-untracked-")
+	if err != nil {
+		return "", fmt.Errorf("temp index dir: %w", err)
+	}
+	defer os.RemoveAll(tmpDir)
+	env := []string{"GIT_INDEX_FILE=" + filepath.Join(tmpDir, "index")}
+	if err := g.addToTempIndex(env, files); err != nil {
 		return "", err
 	}
-
+	// git knows the empty tree without it being stored.
+	emptyTree, err := g.emptyObject("tree")
+	if err != nil {
+		return "", err
+	}
+	out, err := g.commandWithEnv(env, "diff", "--no-relative", emptyTree).Output()
+	if err != nil {
+		return "", gitError("git diff", err)
+	}
 	return string(out), nil
 }
 
-// diffNewSymlink returns the diff git prints for a new symlink at full (named
-// name in the header): mode 120000 and the link text as the file's content.
-// It reads the link, never its target.
-func (g *RealGit) diffNewSymlink(full, name string) (string, error) {
-	target, err := os.Readlink(full)
+// addToTempIndex adds files to the index env names, each as an empty file
+// with no stat data, so that git diff reads the content, mode and type from
+// the working tree. git add --intent-to-add would do the same but writes the
+// empty blob to the object store, and takes longer with many files.
+func (g *RealGit) addToTempIndex(env, files []string) error {
+	emptyBlob, err := g.emptyObject("blob")
 	if err != nil {
-		return "", err
+		return err
 	}
-	cmd := g.command("hash-object", "--stdin")
-	cmd.Stdin = strings.NewReader(target)
-	out, err := cmd.Output()
-	if err != nil {
-		if exitErr, ok := err.(*exec.ExitError); ok {
-			return "", &GitError{Command: "git hash-object", Stderr: strings.TrimSpace(string(exitErr.Stderr))}
-		}
-		return "", err
+	var entries bytes.Buffer
+	for _, f := range files {
+		fmt.Fprintf(&entries, "100644 %s\t%s\x00", emptyBlob, f)
 	}
-	oid := strings.TrimSpace(string(out))
-	zero := strings.Repeat("0", 7)
-	if len(oid) > 7 {
-		oid = oid[:7]
+	// Not split: a split index would write its shared half to the git dir.
+	cmd := g.commandWithEnv(env, "-c", "core.splitIndex=false", "update-index", "-z", "--index-info")
+	cmd.Stdin = &entries
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("git update-index: %s", strings.TrimSpace(string(out)))
 	}
-	name = strings.TrimPrefix(filepath.ToSlash(name), "/")
-	a, b := cQuote("a/"+name), cQuote("b/"+name)
-	tab := "" // git ends a ---/+++ name holding a space with a tab
-	if strings.Contains(name, " ") {
-		tab = "\t"
-	}
-	var sb strings.Builder
-	fmt.Fprintf(&sb, "diff --git %s %s\nnew file mode 120000\nindex %s..%s\n--- /dev/null\n+++ %s%s\n", a, b, zero, oid, b, tab)
-	// The link text is the blob: one line per newline in it, and git's
-	// marker when it does not end in one.
-	lines := strings.SplitAfter(target, "\n")
-	if lines[len(lines)-1] == "" {
-		lines = lines[:len(lines)-1]
-	}
-	if len(lines) == 1 {
-		sb.WriteString("@@ -0,0 +1 @@\n")
-	} else {
-		fmt.Fprintf(&sb, "@@ -0,0 +1,%d @@\n", len(lines))
-	}
-	for _, l := range lines {
-		sb.WriteString("+" + l)
-	}
-	if !strings.HasSuffix(target, "\n") {
-		sb.WriteString("\n\\ No newline at end of file\n")
-	}
-	return sb.String(), nil
+	return nil
 }
 
-// cQuote quotes a path as git does with core.quotePath on (its default):
-// unchanged unless it holds a control character, a double quote, a
-// backslash or a non-ASCII byte, else double-quoted with C escapes.
-func cQuote(s string) string {
-	needs := false
-	for i := 0; i < len(s); i++ {
-		if c := s[i]; c < 0x20 || c == '"' || c == '\\' || c >= 0x7f {
-			needs = true
-			break
-		}
+// emptyObject returns the ID of the empty blob or tree, in the repo's hash.
+func (g *RealGit) emptyObject(kind string) (string, error) {
+	out, err := g.command("hash-object", "-t", kind, "--stdin").Output() // stdin is empty
+	if err != nil {
+		return "", gitError("git hash-object", err)
 	}
-	if !needs {
-		return s
-	}
-	var sb strings.Builder
-	sb.WriteByte('"')
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		switch c {
-		case '\a':
-			sb.WriteString(`\a`)
-		case '\b':
-			sb.WriteString(`\b`)
-		case '\t':
-			sb.WriteString(`\t`)
-		case '\n':
-			sb.WriteString(`\n`)
-		case '\v':
-			sb.WriteString(`\v`)
-		case '\f':
-			sb.WriteString(`\f`)
-		case '\r':
-			sb.WriteString(`\r`)
-		case '"':
-			sb.WriteString(`\"`)
-		case '\\':
-			sb.WriteString(`\\`)
-		default:
-			if c < 0x20 || c >= 0x7f {
-				fmt.Fprintf(&sb, "\\%03o", c)
-			} else {
-				sb.WriteByte(c)
-			}
-		}
-	}
-	sb.WriteByte('"')
-	return sb.String()
+	return strings.TrimSpace(string(out)), nil
 }
 
 // prependContextFlag adds -U<DefaultContext> to args unless the user already specified a -U flag.
@@ -1056,7 +1069,7 @@ func (g *RealGit) CreateSnapshot(parentSHA string, message string) (string, erro
 
 	// Seed the temporary index from the current one, so the snapshot starts
 	// from the staged state.
-	if err := g.seedIndex(tmpIndex); err != nil {
+	if _, err := g.seedIndex(tmpIndex); err != nil {
 		return "", err
 	}
 
@@ -1110,84 +1123,136 @@ func (g *RealGit) indexPath() (string, error) {
 	return path, nil
 }
 
-// seedIndex copies the index git would use to path, if there is one yet.
-func (g *RealGit) seedIndex(path string) error {
+// seedIndex copies the index git would use to path, if there is one yet, and
+// returns when the original was last written.
+func (g *RealGit) seedIndex(path string) (time.Time, error) {
+	var written time.Time
 	realIndex, err := g.indexPath()
 	if err != nil {
-		return err
+		return written, err
+	}
+	if fi, err := os.Stat(realIndex); err == nil {
+		written = fi.ModTime()
 	}
 	data, err := os.ReadFile(realIndex)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
-			return nil
+			return written, nil
 		}
-		return fmt.Errorf("read index: %w", err)
+		return written, fmt.Errorf("read index: %w", err)
 	}
 	if err := os.WriteFile(path, data, 0600); err != nil {
-		return fmt.Errorf("copy index: %w", err)
+		return written, fmt.Errorf("copy index: %w", err)
 	}
-	return nil
+	return written, nil
 }
 
-// DiffWithUntracked returns `git diff <baseRef> [pathspec]` as if every
-// untracked file (ignored files excluded) were tracked: each is marked
-// intent-to-add in a temporary copy of the index, so git itself diffs it
-// against baseRef. An untracked file absent from baseRef shows as a new file;
-// one that baseRef tracks (deleted from the index here, then recreated) shows
-// as one change from baseRef's content, not a deletion plus an addition. The
-// pathspec (with its leading "--") is applied by git to tracked and untracked
-// files alike, relative to the command's directory, and a symlink is diffed
-// as its link text. The real index is not touched.
-func (g *RealGit) DiffWithUntracked(baseRef string, pathspec ...string) (string, error) {
-	untracked, err := g.ListUntrackedFiles()
-	if err != nil {
-		return "", fmt.Errorf("list untracked files: %w", err)
-	}
-
+// DiffWithUntracked returns `git diff <baseRef> [pathspec]` as if the given
+// untracked files (repo-relative, from UntrackedFiles) were tracked: they are
+// added to a temporary copy of the index, so git itself diffs them against
+// baseRef. An untracked file absent from baseRef shows as a new file; one that
+// baseRef tracks (deleted from the index here, then recreated) shows as one
+// change from baseRef's content, not a deletion plus an addition. The pathspec
+// (with its leading "--") is applied by git to tracked and untracked files
+// alike, relative to the command's directory, and a symlink is diffed as its
+// link text. The real index is not touched.
+func (g *RealGit) DiffWithUntracked(baseRef string, files []string, pathspec ...string) (string, error) {
 	tmpDir, err := os.MkdirTemp("", "dfd-diff-all-")
 	if err != nil {
 		return "", fmt.Errorf("temp index dir: %w", err)
 	}
 	defer os.RemoveAll(tmpDir)
 	tmpIndex := filepath.Join(tmpDir, "index")
-	if err := g.seedIndex(tmpIndex); err != nil {
+	written, err := g.seedIndex(tmpIndex)
+	if err != nil {
 		return "", err
+	}
+	if !written.IsZero() {
+		// git compares a file's content, not only its stat data, when the
+		// file is as new as the index. A newer copy would hide a same-size
+		// edit made in the second after git add.
+		if err := os.Chtimes(tmpIndex, written, written); err != nil {
+			return "", fmt.Errorf("temp index time: %w", err)
+		}
 	}
 	env := []string{"GIT_INDEX_FILE=" + tmpIndex}
 
-	if len(untracked) > 0 {
-		var specs bytes.Buffer
-		for _, p := range LiteralPathspecs(untracked) {
-			specs.WriteString(p)
-			specs.WriteByte(0)
+	var plain, repos []string
+	for _, f := range files {
+		if strings.HasSuffix(f, "/") {
+			repos = append(repos, f)
+		} else {
+			plain = append(plain, f)
 		}
-		addArgs := []string{"add", "--intent-to-add", "--pathspec-from-file=-", "--pathspec-file-nul"}
-		// In a sparse checkout, git add refuses an untracked file outside
-		// the cone unless told --sparse (git 2.34+, needed only here).
-		if sparse, _ := g.command("config", "--type=bool", "core.sparseCheckout").Output(); strings.TrimSpace(string(sparse)) == "true" {
-			addArgs = append(addArgs, "--sparse")
+	}
+	if len(plain) > 0 {
+		if err := g.addToTempIndex(env, plain); err != nil {
+			return "", err
 		}
-		// The specs on stdin carry pathspec magic, which an inherited
-		// GIT_LITERAL_PATHSPECS=1 would read as part of the name.
-		cmd := g.commandWithEnv(append(env, "GIT_LITERAL_PATHSPECS=0"), addArgs...)
-		cmd.Stdin = &specs
-		if out, err := cmd.CombinedOutput(); err != nil {
-			return "", fmt.Errorf("git add --intent-to-add: %s", strings.TrimSpace(string(out)))
+	}
+	if len(repos) > 0 {
+		if err := g.intendToAddRepos(env, tmpDir, repos); err != nil {
+			return "", err
 		}
 	}
 
 	args := append([]string{"diff"}, prependContextFlag(append([]string{baseRef}, pathspec...))...)
 	out, err := g.commandWithEnv(env, args...).Output()
 	if err != nil {
-		if exitErr, ok := err.(*exec.ExitError); ok {
-			return "", &GitError{
-				Command: "git diff",
-				Stderr:  strings.TrimSpace(string(exitErr.Stderr)),
-			}
-		}
-		return "", err
+		return "", gitError("git diff", err)
 	}
 	return string(out), nil
+}
+
+// intendToAddRepos marks nested repositories intent-to-add in the index env
+// names, which records each as a submodule at its HEAD.
+func (g *RealGit) intendToAddRepos(env []string, tmpDir string, repos []string) error {
+	// git add stores an empty blob for the entry; it goes to a temporary
+	// object store, with the real one still readable.
+	objects, err := g.command("rev-parse", "--git-path", "objects").Output()
+	if err != nil {
+		return gitError("git rev-parse", err)
+	}
+	store := strings.TrimSuffix(string(objects), "\n")
+	if !filepath.IsAbs(store) {
+		if store, err = filepath.Abs(filepath.Join(g.Dir, store)); err != nil {
+			return err
+		}
+	}
+	tmpStore := filepath.Join(tmpDir, "objects")
+	if err := os.Mkdir(tmpStore, 0o700); err != nil {
+		return err
+	}
+	// Quoted, since a ":" would end the path.
+	alternates := `"` + strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(store) + `"`
+	if g.Dir == "" { // else command strips the variable
+		if inherited := os.Getenv("GIT_ALTERNATE_OBJECT_DIRECTORIES"); inherited != "" {
+			alternates += string(os.PathListSeparator) + inherited
+		}
+	}
+
+	var specs bytes.Buffer
+	for _, p := range LiteralPathspecs(repos) {
+		specs.WriteString(p)
+		specs.WriteByte(0)
+	}
+	args := []string{"-c", "core.splitIndex=false", "add", "--intent-to-add", "--pathspec-from-file=-", "--pathspec-file-nul"}
+	// In a sparse checkout, git add refuses an untracked path outside the
+	// cone unless told --sparse (git 2.34+, needed only here).
+	if sparse, _ := g.command("config", "--type=bool", "core.sparseCheckout").Output(); strings.TrimSpace(string(sparse)) == "true" {
+		args = append(args, "--sparse")
+	}
+	// The specs on stdin carry pathspec magic, which an inherited
+	// GIT_LITERAL_PATHSPECS=1 would read as part of the name.
+	cmd := g.commandWithEnv(append(slices.Clone(env),
+		"GIT_LITERAL_PATHSPECS=0",
+		"GIT_OBJECT_DIRECTORY="+tmpStore,
+		"GIT_ALTERNATE_OBJECT_DIRECTORIES="+alternates), args...)
+	cmd.Stdin = &specs
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("git add --intent-to-add: %s", strings.TrimSpace(string(out)))
+	}
+	return nil
 }
 
 // DiffSnapshots returns the diff between two snapshot commits.

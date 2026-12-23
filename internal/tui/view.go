@@ -724,6 +724,7 @@ const (
 	RowKindCommitInfoBody           // commit info body row (Author, Date, message content)
 	RowKindComment                  // inline comment row (belongs to line above)
 	RowKindStructuralDiff           // structural diff row (added/modified/deleted functions/types)
+	RowKindSkippedNotice            // names a directory of untracked files left out
 	RowKindPaginationIndicator      // ellipsis row indicating more commits can be loaded
 )
 
@@ -1461,6 +1462,17 @@ func (m Model) buildRows() []displayRow {
 			truncateOld:           true,
 			truncateNew:           true,
 		})
+	}
+
+	// Say which untracked directories were left out
+	for i := range m.commits {
+		for _, notice := range m.commits[i].SkippedNotices {
+			rows = append(rows, displayRow{
+				kind:              RowKindSkippedNotice,
+				fileIndex:         -1,
+				truncationMessage: notice,
+			})
+		}
 	}
 
 	// Add pagination indicator if more commits may be available
@@ -2281,6 +2293,8 @@ func (m Model) renderDisplayRow(row displayRow, leftHalfWidth, rightHalfWidth, l
 		return m.renderTruncationIndicator(row.truncationMessage, isCursorRow, row.truncateOld, row.truncateNew)
 	} else if row.isBinaryIndicator {
 		return m.renderBinaryIndicator(row.binaryMessage, isCursorRow, row.binaryOld, row.binaryNew)
+	} else if row.kind == RowKindSkippedNotice {
+		return m.renderSkippedNotice(row.truncationMessage, isCursorRow)
 	} else if row.kind == RowKindPaginationIndicator {
 		return m.renderPaginationIndicator(isCursorRow)
 	} else if row.kind == RowKindComment {

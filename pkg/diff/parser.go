@@ -1,6 +1,7 @@
 package diff
 
 import (
+	"math"
 	"regexp"
 	"strconv"
 	"strings"
@@ -24,8 +25,17 @@ var (
 	binaryFilesRe   = regexp.MustCompile(`^Binary files (.+) and (.+) differ$`)
 )
 
-// Parse parses a unified diff string into a Diff structure.
+// Parse parses a unified diff string into a Diff structure, keeping the first
+// MaxFiles files.
 func Parse(input string) (*Diff, error) {
+	return ParseLimit(input, MaxFiles)
+}
+
+// ParseLimit is Parse with a file limit of the caller's; 0 is no limit.
+func ParseLimit(input string, maxFiles int) (*Diff, error) {
+	if maxFiles <= 0 {
+		maxFiles = math.MaxInt
+	}
 	if input == "" {
 		return &Diff{}, nil
 	}
@@ -41,13 +51,13 @@ func Parse(input string) (*Diff, error) {
 	// an added "++ x" is written "+++ x", a removed "-- x" "--- x".
 	var oldLeft, newLeft int
 
-	// saveFile saves the current file to the diff, respecting MaxFiles limit.
+	// saveFile saves the current file to the diff, respecting the file limit.
 	// Returns true if the file was saved, false if we've hit the limit.
 	saveFile := func() bool {
 		if currentFile == nil {
 			return true
 		}
-		if len(diff.Files) >= MaxFiles {
+		if len(diff.Files) >= maxFiles {
 			diff.TruncatedFileCount++
 			return false
 		}
@@ -71,10 +81,10 @@ func Parse(input string) (*Diff, error) {
 			fileLineCount = 0
 			inTruncatedGitDiff = false
 
-			if !saved || len(diff.Files) >= MaxFiles {
+			if !saved || len(diff.Files) >= maxFiles {
 				// We've hit the file limit, don't create new files
 				// Mark that we're in a truncated git diff block so --- doesn't double-count.
-				if len(diff.Files) >= MaxFiles && saved {
+				if len(diff.Files) >= maxFiles && saved {
 					// saveFile() returned true (nothing to save) but we're at limit
 					// Count this new file as truncated
 					diff.TruncatedFileCount++
@@ -178,7 +188,7 @@ func Parse(input string) (*Diff, error) {
 			} else if currentFile == nil {
 				// Check if we've already hit the limit (this can happen after
 				// we stopped creating files due to truncation)
-				if len(diff.Files) >= MaxFiles {
+				if len(diff.Files) >= maxFiles {
 					diff.TruncatedFileCount++
 					continue
 				}
@@ -192,7 +202,7 @@ func Parse(input string) (*Diff, error) {
 				//
 				// In case 1, the path matches and we just update OldPath.
 				// In case 2, we need to count the current file AND the new file.
-				if len(diff.Files) >= MaxFiles {
+				if len(diff.Files) >= maxFiles {
 					// Count the current file that couldn't get content
 					diff.TruncatedFileCount++
 					// For standard unified diff, also count the new file we can't start
@@ -211,7 +221,7 @@ func Parse(input string) (*Diff, error) {
 		}
 
 		// Skip processing content if we've already hit the file limit
-		if len(diff.Files) >= MaxFiles {
+		if len(diff.Files) >= maxFiles {
 			continue
 		}
 
@@ -342,4 +352,60 @@ func truncateLine(content string) string {
 		cutoff--
 	}
 	return content[:cutoff] + LineTruncationText
+}
+
+// HeaderName returns the real repo-relative name from a path the diff
+// parser took from a header line: git C-quotes a name holding a control
+// character, a quote or (under core.quotePath) a non-ASCII byte, and ends a
+// ---/+++ name containing a space with a tab.
+func HeaderName(p, prefix string) string {
+	if p == "/dev/null" {
+		return p
+	}
+	p = strings.TrimSuffix(p, "\t")
+	// rename/copy metadata names reach here as prefix + the quoted name.
+	if strings.HasPrefix(p, prefix+`"`) {
+		p = strings.TrimPrefix(p, prefix)
+		if u, err := strconv.Unquote(p); err == nil {
+			return u
+		}
+		return p
+	}
+	if len(p) >= 2 && p[0] == '"' {
+		if u, err := strconv.Unquote(p); err == nil {
+			p = u
+		}
+	}
+	return strings.TrimPrefix(p, prefix)
+}
+
+// Cap keeps at most maxFiles files, in their order, and counts the rest as
+// truncated. Files that last reports true for are dropped first.
+func (d *Diff) Cap(maxFiles int, last func(File) bool) {
+	if len(d.Files) <= maxFiles {
+		return
+	}
+	isLast := make([]bool, len(d.Files))
+	lastCount := 0
+	for i, f := range d.Files {
+		if last(f) {
+			isLast[i] = true
+			lastCount++
+		}
+	}
+	keepFirst := min(len(d.Files)-lastCount, maxFiles)
+	keepLast := maxFiles - keepFirst
+	kept := make([]File, 0, maxFiles)
+	for i, f := range d.Files {
+		left := &keepFirst
+		if isLast[i] {
+			left = &keepLast
+		}
+		if *left > 0 {
+			*left--
+			kept = append(kept, f)
+		}
+	}
+	d.TruncatedFileCount += len(d.Files) - len(kept)
+	d.Files = kept
 }

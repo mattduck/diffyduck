@@ -194,7 +194,7 @@ func flagsForCmd(cmd string) []string {
 	case "diff", "":
 		return append(global,
 			"--cached", "--staged", "--unstaged",
-			"--all", "--snapshots", "--no-snapshots",
+			"--all", "--include-skipped", "--snapshots", "--no-snapshots",
 			"--branch", "--exclude")
 	case "show":
 		return append(global, "--branch")
@@ -205,7 +205,7 @@ func flagsForCmd(cmd string) []string {
 	case "branch":
 		return append(global, "--verbose", "--since")
 	case "status":
-		return append(global, "--symbols", "--untracked-files", "--branches")
+		return append(global, "--symbols", "--untracked-files", "--include-skipped", "--branches")
 	case "list":
 		return append(global, "--store", "--kind", "--prefix", "--exclude-prefix", "--type", "--scope", "--ticket", "--file", "--grep", "--status", "--since", "--author", "-v", "--verbose", "--raw", "-n", "--random", "--stats", "--stats-group", "--json", "--exit-code", "-b", "--branch", "--all-branches")
 	case "add":

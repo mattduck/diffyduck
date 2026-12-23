@@ -3,6 +3,8 @@ package config
 import (
 	"fmt"
 	"strings"
+
+	"github.com/mattduck/diffyduck/pkg/untracked"
 )
 
 // Default theme colors (matching the hardcoded values in internal/tui/view.go).
@@ -244,6 +246,16 @@ func GenerateExample(defaultKeys KeysConfig) string {
 	b.WriteString(fmt.Sprintf("# chord_timeout_ms   = %d  # milliseconds before a prefix key fires its solo binding\n", DefaultChordTimeoutMs))
 	b.WriteString(fmt.Sprintf("# auto_unfold_limit  = %d  # max rows to auto-unfold diff on startup (0 = always fold)\n", DefaultAutoUnfoldLimit))
 	b.WriteString(fmt.Sprintf("# move_detect_min    = %d    # min consecutive lines for move detection (1-10)\n", DefaultMoveDetectMin))
+	b.WriteString("#\n")
+	b.WriteString("# Untracked files left out of dfd status and dfd diff --all. A line says what was\n")
+	b.WriteString("# skipped; --include-skipped shows it all. Always skipped, at any depth:\n")
+	b.WriteString(fmt.Sprintf("#   %s\n", strings.Join(untracked.DefaultDirs, ", ")))
+	b.WriteString("# untracked_skip_dirs adds to these: \"fixtures\" matches at any depth, \"data/raw\" from the\n")
+	b.WriteString("# repo root, and * matches within one name. The limits collapse a directory with no\n")
+	b.WriteString("# tracked files in it.\n")
+	b.WriteString("# untracked_skip_dirs = []\n")
+	b.WriteString(fmt.Sprintf("# untracked_max_files = %d  # files (0 = no limit)\n", untracked.DefaultMaxFiles))
+	b.WriteString(fmt.Sprintf("# untracked_max_mb    = %d   # megabytes (0 = no limit)\n", untracked.DefaultMaxMB))
 
 	return b.String()
 }

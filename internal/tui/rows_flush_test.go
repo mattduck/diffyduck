@@ -347,6 +347,7 @@ func TestRowIdentityRoundTrip(t *testing.T) {
 	commits[0].Files = append(commits[0].Files,
 		sidebyside.FilePair{OldPath: "a/x.png", NewPath: "b/x.png", IsBinary: true, FoldLevel: sidebyside.FoldHunks})
 	commits[0].Files[1].Truncated = true
+	commits[0].SkippedNotices = []string{"node_modules/ (2 untracked files skipped)", "tmp/ (600 untracked files skipped)"}
 	m := NewWithCommits(commits, WithGit(&git.MockGit{}), WithPagination(2, 10))
 	m, _ = sendMsg(m, tea.WindowSizeMsg{Width: 160, Height: 24})
 	m.setCommitsToLevel(0, len(m.commits), sidebyside.CommitFileHunks)
@@ -359,7 +360,7 @@ func TestRowIdentityRoundTrip(t *testing.T) {
 		assert.Equalf(t, i, m.findRowOrNearestAbove(m.rowIdentityAt(i)), "row kind %d", row.kind)
 	}
 	for _, k := range []RowKind{
-		RowKindBinaryIndicator, RowKindTruncationIndicator, RowKindPaginationIndicator,
+		RowKindBinaryIndicator, RowKindTruncationIndicator, RowKindSkippedNotice, RowKindPaginationIndicator,
 		RowKindCommitInfoBottomBorder, RowKindCommitInfoBody, RowKindBlank, RowKindSeparator,
 	} {
 		assert.Truef(t, kinds[k], "row kind %d is covered", k)

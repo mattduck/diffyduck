@@ -53,6 +53,23 @@ made there are tagged with the PR's branch and number.
 Press `C-h` inside dfd to see keybindings. Use `dfd config --init` to generate a
 config file with theme and keybinding customisation.
 
+### Untracked files
+
+`dfd status` and `dfd diff --all` skip untracked files in `node_modules`,
+`.venv`, `venv`, `__pycache__`, `.tox`, `.mypy_cache`, `.pytest_cache` and
+`.ruff_cache`, and collapse any other directory that has no tracked files and
+holds over 500 files or 20 MB. A line names each one, such as
+`node_modules/ (6,000 untracked files skipped)`. Tracked files are never
+skipped. `--include-skipped` shows everything. To skip more directories or
+change the limits:
+
+```toml
+[features]
+untracked_skip_dirs = ["fixtures", "data/raw"]  # a name at any depth, or a path from the repo root
+untracked_max_files = 500                       # 0 = no limit
+untracked_max_mb    = 20                        # 0 = no limit
+```
+
 ## tdb
 
 CLI over the git-backed ticket store. Tickets are stored in `refs/dfd/comments`

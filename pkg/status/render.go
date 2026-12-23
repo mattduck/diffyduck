@@ -6,11 +6,11 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"syscall"
 
 	"github.com/mattduck/diffyduck/pkg/diff"
+	"github.com/mattduck/diffyduck/pkg/gitls"
 	"github.com/mattduck/diffyduck/pkg/highlight"
 	"github.com/mattduck/diffyduck/pkg/structure"
 )
@@ -111,8 +111,8 @@ func BuildFileChanges(
 
 // fileChangeFromDiff creates a FileChange from a diff.File.
 func fileChangeFromDiff(f diff.File) FileChange {
-	oldPath := diffHeaderPath(f.OldPath, "a/")
-	newPath := diffHeaderPath(f.NewPath, "b/")
+	oldPath := diff.HeaderName(f.OldPath, "a/")
+	newPath := diff.HeaderName(f.NewPath, "b/")
 
 	fc := FileChange{
 		Path:     newPath,
@@ -147,8 +147,8 @@ func computeSymbols(
 	isStaged bool,
 	maxSymbols int,
 ) []SymbolLine {
-	newPath := diffHeaderPath(f.NewPath, "b/")
-	oldPath := diffHeaderPath(f.OldPath, "a/")
+	newPath := diff.HeaderName(f.NewPath, "b/")
+	oldPath := diff.HeaderName(f.OldPath, "a/")
 
 	// Determine which path to use for language detection
 	langPath := newPath
@@ -270,8 +270,10 @@ func formatEntrySignature(entry *structure.Entry) string {
 // repoOp/repoDetail come from git.RepoState() — when non-empty, a header is
 // shown after the branch tree (e.g. "Rebasing: 3/5").
 // untrackedExpanded, when non-nil, replaces the plain untracked listing with
-// full file change details (used by --all mode).
-func Render(branchTree string, repoOp, repoDetail string, staged, unstaged []FileChange, untracked []string, untrackedExpanded []FileChange) string {
+// full file change details (used by --all mode). skipped holds a notice for
+// each directory of untracked files left out, shown at the end of the
+// untracked section.
+func Render(branchTree string, repoOp, repoDetail string, staged, unstaged []FileChange, untracked []string, untrackedExpanded []FileChange, skipped []string) string {
 	var b strings.Builder
 
 	// Branch tree
@@ -324,20 +326,23 @@ func Render(branchTree string, repoOp, repoDetail string, staged, unstaged []Fil
 	}
 
 	// Untracked section — expanded (--all) or plain listing
-	if len(untrackedExpanded) > 0 {
+	if len(untrackedExpanded) > 0 || len(untracked) > 0 || len(skipped) > 0 {
 		if needsGap {
 			b.WriteByte('\n')
 		}
 		b.WriteString(untrackedBar + bold + "Untracked:" + reset + "\n")
-		renderFileChanges(&b, untrackedExpanded, untrackedBar)
-		needsGap = true
-	} else if len(untracked) > 0 {
-		if needsGap {
-			b.WriteByte('\n')
+		if len(untrackedExpanded) > 0 {
+			renderFileChanges(&b, untrackedExpanded, untrackedBar)
+		} else {
+			for _, path := range untracked {
+				b.WriteString(untrackedBar + "  " + fgGray + gitls.Printable(path) + reset + "\n")
+			}
 		}
-		b.WriteString(untrackedBar + bold + "Untracked:" + reset + "\n")
-		for _, path := range untracked {
-			b.WriteString(untrackedBar + "  " + fgGray + displayPath(path) + reset + "\n")
+		for _, notice := range skipped {
+			b.WriteString(untrackedBar + "  " + fgWhite + notice + reset + "\n")
+		}
+		if len(skipped) > 0 {
+			b.WriteString(untrackedBar + "  " + fgGray + "(--include-skipped shows skipped files)" + reset + "\n")
 		}
 		needsGap = true
 	}
@@ -361,7 +366,7 @@ func Render(branchTree string, repoOp, repoDetail string, staged, unstaged []Fil
 			b.WriteString(" " + fgBrightRed + fmt.Sprintf("-%d", totalRemoved) + reset)
 		}
 		b.WriteByte('\n')
-	} else if len(staged) == 0 && len(unstaged) == 0 && len(untracked) == 0 && len(untrackedExpanded) == 0 {
+	} else if len(staged) == 0 && len(unstaged) == 0 && len(untracked) == 0 && len(untrackedExpanded) == 0 && len(skipped) == 0 {
 		if needsGap {
 			b.WriteByte('\n')
 		}
@@ -423,7 +428,7 @@ func renderFileLine(b *strings.Builder, fc FileChange, prefix string) {
 func styleFilePath(path, status string) string {
 	// A name holding a control character prints quoted, whole, so a newline
 	// can't split it into what looks like two entries.
-	if q := displayPath(path); q != path {
+	if q := gitls.Printable(path); q != path {
 		path = q
 	}
 	dir := filepath.Dir(path)
@@ -694,41 +699,4 @@ func ReadWorkingFile(workDir string) func(path string) (string, error) {
 		}
 		return string(data), nil
 	}
-}
-
-// diffHeaderPath returns the real repo-relative name from a path the diff
-// parser took from a header line: git C-quotes a name holding a control
-// character, a quote or (under core.quotePath) a non-ASCII byte, and ends a
-// ---/+++ name containing a space with a tab.
-func diffHeaderPath(p, prefix string) string {
-	if p == "/dev/null" {
-		return p
-	}
-	p = strings.TrimSuffix(p, "\t")
-	// rename/copy metadata names reach here as prefix + the quoted name.
-	if strings.HasPrefix(p, prefix+`"`) {
-		p = strings.TrimPrefix(p, prefix)
-		if u, err := strconv.Unquote(p); err == nil {
-			return u
-		}
-		return p
-	}
-	if len(p) >= 2 && p[0] == '"' {
-		if u, err := strconv.Unquote(p); err == nil {
-			p = u
-		}
-	}
-	return strings.TrimPrefix(p, prefix)
-}
-
-// displayPath returns path as it can be printed to a terminal: unchanged,
-// or Go-quoted when it holds a control character (an escape sequence in a
-// filename would otherwise reach the terminal), as git C-quotes such names.
-func displayPath(path string) string {
-	for _, r := range path {
-		if r < 0x20 || r == 0x7f || (r >= 0x80 && r < 0xa0) {
-			return strconv.Quote(path)
-		}
-	}
-	return path
 }

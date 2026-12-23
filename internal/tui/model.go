@@ -979,6 +979,14 @@ func WithStatusError(msg string) Option {
 	}
 }
 
+// WithStatusMessage opens the TUI with msg shown in the status bar.
+func WithStatusMessage(msg string) Option {
+	return func(m *Model) {
+		m.statusMessage = msg
+		m.statusMessageTime = time.Now()
+	}
+}
+
 // WithPersistedSnapshots sets the initial snapshots loaded from persistence.
 // This is used with continue mode to resume from a previous session.
 func WithPersistedSnapshots(snapshots []string) Option {

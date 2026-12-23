@@ -4,6 +4,7 @@ import (
 	"strings"
 
 	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
 	"github.com/mattduck/diffyduck/pkg/sidebyside"
 	"github.com/mattduck/diffyduck/pkg/structure"
 	"github.com/mattn/go-runewidth"
@@ -322,6 +323,27 @@ func (m Model) renderHunkSeparatorTop(row displayRow, leftHalfWidth, rightHalfWi
 	}
 
 	return treeContinuation + leftArrow + leftContent + faintShadeStyle.Render("░░░") + rightArrow + rightContent
+}
+
+// renderSkippedNotice renders the line that names an untracked directory left
+// out of the diff, across the full width. The start of a long line is kept,
+// with the end of it, which has the count.
+func (m Model) renderSkippedNotice(notice string, isCursorRow bool) string {
+	style := lipgloss.NewStyle().Foreground(lipgloss.Color("13")) // as the truncation indicator
+	arrow := "  "
+	if isCursorRow && m.focused {
+		arrow = cursorArrowStyle.Render("▌") + " "
+	}
+	return arrow + " " + style.Render(shortenMiddle(notice, m.width-3))
+}
+
+// shortenMiddle cuts s to width cells by replacing its middle with "…".
+func shortenMiddle(s string, width int) string {
+	if width <= 0 || lipgloss.Width(s) <= width {
+		return s
+	}
+	tail := ansi.TruncateLeft(s, lipgloss.Width(s)-(width-1)*2/3, "")
+	return ansi.Truncate(s, width-1-lipgloss.Width(tail), "") + "…" + tail
 }
 
 // renderPaginationIndicator renders an ellipsis line indicating more commits can be loaded.

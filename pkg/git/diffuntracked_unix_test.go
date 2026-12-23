@@ -17,7 +17,7 @@ import (
 
 // An untracked symlink to a FIFO is diffed as its link text: git diff
 // --no-index would follow it and block reading the pipe.
-func TestRealGit_DiffNewFile_SymlinkToFIFO(t *testing.T) {
+func TestRealGit_DiffUntracked_SymlinkToFIFO(t *testing.T) {
 	dir := initRepo(t)
 	commitFile(t, dir, "a.txt", "a\n", "A")
 	fifo := filepath.Join(t.TempDir(), "p")
@@ -30,7 +30,7 @@ func TestRealGit_DiffNewFile_SymlinkToFIFO(t *testing.T) {
 	}
 	done := make(chan result, 1)
 	go func() {
-		out, err := NewWithDir(dir).DiffNewFile("link")
+		out, err := NewWithDir(dir).DiffUntracked([]string{"link"})
 		done <- result{out, err}
 	}()
 	select {
@@ -43,15 +43,15 @@ func TestRealGit_DiffNewFile_SymlinkToFIFO(t *testing.T) {
 		if f, err := os.OpenFile(fifo, os.O_WRONLY|syscall.O_NONBLOCK, 0); err == nil {
 			f.Close()
 		}
-		t.Fatal("DiffNewFile blocked on a symlink to a FIFO")
+		t.Fatal("DiffUntracked blocked on a symlink to a FIFO")
 	}
 }
 
 // The symlink diff matches git's own for a symlink git can read safely, from
 // a subdirectory and with a name git quotes.
-func TestRealGit_DiffNewFile_SymlinkMatchesGit(t *testing.T) {
+func TestRealGit_DiffUntracked_SymlinkMatchesGit(t *testing.T) {
 	dir := initRepo(t)
-	// git's own output is compared byte for byte, and cQuote escapes every
+	// git's own output is compared byte for byte, and git diff quotes every
 	// non-ASCII byte as core.quotePath=true (git's default) does.
 	runGit(t, dir, "config", "core.quotePath", "true")
 	commitFile(t, dir, "a.txt", "a\n", "A")
@@ -65,7 +65,7 @@ func TestRealGit_DiffNewFile_SymlinkMatchesGit(t *testing.T) {
 		want, _ := cmd.Output() // exit 1: the files differ
 		require.Contains(t, string(want), "120000", name)
 
-		got, err := NewWithDir(sub).DiffNewFile(name)
+		got, err := NewWithDir(sub).DiffUntracked([]string{name})
 		require.NoError(t, err)
 		assert.Equal(t, string(want), got, name)
 	}
@@ -74,18 +74,18 @@ func TestRealGit_DiffNewFile_SymlinkMatchesGit(t *testing.T) {
 // A link text holding newlines is diffed as that many lines, as git diffs a
 // blob: a two-line hunk, and the no-newline marker only when the text does
 // not end in one.
-func TestRealGit_DiffNewFile_SymlinkMultiLineTarget(t *testing.T) {
+func TestRealGit_DiffUntracked_SymlinkMultiLineTarget(t *testing.T) {
 	dir := initRepo(t)
 	commitFile(t, dir, "a.txt", "a\n", "A")
 	require.NoError(t, os.Symlink("x\ny", filepath.Join(dir, "two")))
 	require.NoError(t, os.Symlink("x\n", filepath.Join(dir, "one")))
 	g := NewWithDir(dir)
 
-	got, err := g.DiffNewFile("two")
+	got, err := g.DiffUntracked([]string{"two"})
 	require.NoError(t, err)
 	assert.Contains(t, got, "@@ -0,0 +1,2 @@\n+x\n+y\n\\ No newline at end of file\n")
 
-	got, err = g.DiffNewFile("one")
+	got, err = g.DiffUntracked([]string{"one"})
 	require.NoError(t, err)
 	assert.Contains(t, got, "@@ -0,0 +1 @@\n+x\n")
 	assert.NotContains(t, got, "No newline")

@@ -94,10 +94,6 @@ type Git interface {
 	// Uses git ls-files --others --exclude-standard.
 	ListUntrackedFiles() ([]string, error)
 
-	// DiffNewFile generates a diff showing a file as entirely new.
-	// This is used for untracked files that have no previous version.
-	DiffNewFile(path string) (string, error)
-
 	// CreateSnapshot creates a commit representing the current working tree state.
 	// Always includes all files (tracked + untracked) via git add -A.
 	// If parentSHA is non-empty, the commit will have that as its parent, forming a chain.

@@ -160,7 +160,7 @@ func (m *Model) rowFileAndCommit(row *displayRow) (file, commit int) {
 	switch {
 	case row.fileIndex >= 0:
 		return row.fileIndex, m.commitForFile(row.fileIndex)
-	case row.kind == RowKindTruncationIndicator, row.kind == RowKindPaginationIndicator:
+	case row.kind == RowKindTruncationIndicator, row.kind == RowKindSkippedNotice, row.kind == RowKindPaginationIndicator:
 		return -1, -1
 	}
 	return -1, row.commitIndex

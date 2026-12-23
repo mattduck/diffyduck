@@ -12,6 +12,7 @@ import (
 	"errors"
 	"io/fs"
 	"os"
+	"strconv"
 	"syscall"
 )
 
@@ -58,4 +59,16 @@ func Present(path string) bool {
 // replaced by a file).
 func Absent(err error) bool {
 	return errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR)
+}
+
+// Printable returns path as it can be printed to a terminal: unchanged, or
+// Go-quoted when it holds a control character (an escape sequence in a
+// filename would otherwise reach the terminal), as git C-quotes such names.
+func Printable(path string) string {
+	for _, r := range path {
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r < 0xa0) {
+			return strconv.Quote(path)
+		}
+	}
+	return path
 }

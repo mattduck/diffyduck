@@ -83,7 +83,7 @@ func TestRealGit_DefaultBranch_KeepsSlashes(t *testing.T) {
 }
 
 // From a subdirectory, a repo-relative untracked path is found from the root.
-func TestRealGit_DiffNewFile_FromSubdirectory(t *testing.T) {
+func TestRealGit_DiffUntracked_FromSubdirectory(t *testing.T) {
 	dir := initRepo(t)
 	commitFile(t, dir, "a.txt", "a\n", "A")
 	require.NoError(t, os.MkdirAll(filepath.Join(dir, "sub"), 0o755))
@@ -95,9 +95,9 @@ func TestRealGit_DiffNewFile_FromSubdirectory(t *testing.T) {
 	require.NoError(t, err)
 	assert.ElementsMatch(t, []string{"x.txt", "sub/y.txt"}, untracked)
 
+	out, err := g.DiffUntracked(untracked)
+	require.NoError(t, err)
 	for _, p := range untracked {
-		out, err := g.DiffNewFile(p)
-		require.NoError(t, err, p)
 		assert.Contains(t, out, "+++ b/"+p)
 	}
 }
@@ -223,7 +223,7 @@ func TestRealGit_DiffWithUntracked_RefTrackedFileIsOneChange(t *testing.T) {
 	dir := diffAllRepo(t)
 	before := runGit(t, dir, "ls-files", "--stage")
 
-	out, err := NewWithDir(dir).DiffWithUntracked("main")
+	out, err := diffAll(NewWithDir(dir), "main")
 	require.NoError(t, err)
 	assert.Equal(t, 1, strings.Count(out, "diff --git a/config.go b/config.go"), out)
 	assert.NotContains(t, out, "deleted file mode")
@@ -242,13 +242,13 @@ func TestRealGit_DiffWithUntracked_PathspecFromSubdirectory(t *testing.T) {
 	dir := diffAllRepo(t)
 	g := NewWithDir(filepath.Join(dir, "sub"))
 
-	out, err := g.DiffWithUntracked("main", "--", ".")
+	out, err := diffAll(g, "main", "--", ".")
 	require.NoError(t, err)
 	assert.Contains(t, out, "diff --git a/sub/u.go b/sub/u.go")
 	assert.NotContains(t, out, "new.go")
 	assert.NotContains(t, out, "keep.go")
 
-	out, err = NewWithDir(dir).DiffWithUntracked("main", "--", ":!sub/**", ":!config.go")
+	out, err = diffAll(NewWithDir(dir), "main", "--", ":!sub/**", ":!config.go")
 	require.NoError(t, err)
 	assert.Contains(t, out, "a/new.go")
 	assert.Contains(t, out, "a/keep.go")

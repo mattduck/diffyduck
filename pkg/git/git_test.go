@@ -216,13 +216,6 @@ func TestMockGit_ListUntrackedFiles(t *testing.T) {
 	assert.Nil(t, files)
 }
 
-func TestMockGit_DiffNewFile(t *testing.T) {
-	mock := &MockGit{}
-	diff, err := mock.DiffNewFile("test.txt")
-	require.NoError(t, err)
-	assert.Equal(t, "", diff)
-}
-
 // TestRealGit_ListFiles_Integration verifies ListFiles returns tracked and
 // untracked files while excluding gitignored paths.
 func TestRealGit_ListFiles_Integration(t *testing.T) {

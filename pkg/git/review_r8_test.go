@@ -36,7 +36,7 @@ func TestRealGit_DiffWithUntracked_SparseCheckout(t *testing.T) {
 	writeFile(t, dir, "scratch/new.go", "n\n")
 	writeFile(t, dir, "src/a.go", "a\nb\n")
 
-	out, err := NewWithDir(dir).DiffWithUntracked("HEAD", "--", "src/")
+	out, err := diffAll(NewWithDir(dir), "HEAD", "--", "src/")
 	require.NoError(t, err)
 	assert.Contains(t, out, "src/a.go")
 	assert.NotContains(t, out, "scratch/new.go")
@@ -55,7 +55,8 @@ func TestRealGit_SeedIndexKeepsTrailingSpace(t *testing.T) {
 	t.Setenv("GIT_INDEX_FILE", idx)
 
 	dst := filepath.Join(t.TempDir(), "index")
-	require.NoError(t, (&RealGit{}).seedIndex(dst))
+	_, err = (&RealGit{}).seedIndex(dst)
+	require.NoError(t, err)
 	got, err := os.ReadFile(dst)
 	require.NoError(t, err)
 	assert.Equal(t, want, got)

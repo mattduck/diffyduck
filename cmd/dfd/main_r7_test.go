@@ -7,6 +7,7 @@ import (
 
 	"github.com/mattduck/diffyduck/pkg/git"
 	"github.com/mattduck/diffyduck/pkg/gitenv"
+	"github.com/mattduck/diffyduck/pkg/untracked"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -65,7 +66,7 @@ func TestRunStatus_GitErrorIsAnError(t *testing.T) {
 	chdirClean(t, dir)
 
 	var err error
-	out := captureStdout(func() { err = runStatus("all", 0, false) })
+	out := captureStdout(func() { err = runStatus("all", 0, false, untracked.Policy{}) })
 	assert.Error(t, err)
 	assert.NotContains(t, out, "No changes")
 }
@@ -80,7 +81,7 @@ func TestRunStatus_FromSubdirectoryShowsUntracked(t *testing.T) {
 	chdirClean(t, filepath.Join(dir, "sub"))
 
 	var err error
-	out := captureStdout(func() { err = runStatus("all", 0, false) })
+	out := captureStdout(func() { err = runStatus("all", 0, false, untracked.Policy{}) })
 	require.NoError(t, err)
 	assert.Contains(t, out, "root-new.txt")
 	assert.Contains(t, out, "nested-new.txt")
@@ -117,7 +118,7 @@ func TestRunStatus_DiffRelativeFromSubdirectory(t *testing.T) {
 	chdirClean(t, filepath.Join(dir, "sub"))
 
 	var err error
-	out := captureStdout(func() { err = runStatus("all", 10, false) })
+	out := captureStdout(func() { err = runStatus("all", 10, false, untracked.Policy{}) })
 	require.NoError(t, err)
 	assert.Contains(t, out, "AddedHere")
 }

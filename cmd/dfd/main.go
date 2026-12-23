@@ -25,6 +25,7 @@ import (
 	"github.com/mattduck/diffyduck/pkg/status"
 	"github.com/mattduck/diffyduck/pkg/ticketcli"
 	"github.com/mattduck/diffyduck/pkg/ticketdb"
+	"github.com/mattduck/diffyduck/pkg/untracked"
 )
 
 // version is set at build time via -ldflags "-X main.version=...".
@@ -98,6 +99,10 @@ type parsedArgs struct {
 	allMode   bool  // --all/-a
 	unstaged  bool  // --unstaged
 	snapshots *bool // nil=default, true=--snapshots, false=--no-snapshots
+
+	// diff --all and status
+	includeSkipped bool             // --include-skipped: show untracked files the policy skips
+	untracked      untracked.Policy // from the config and includeSkipped, set in run
 
 	// log-specific
 	count int // -n <count>, 0 = unlimited
@@ -261,6 +266,8 @@ func (p *parsedArgs) parseFlag(arg string, args []string, i int) (int, error) {
 		p.cached = true
 	case arg == "--all" || arg == "-a":
 		p.allMode = true
+	case arg == "--include-skipped":
+		p.includeSkipped = true
 	case arg == "--unstaged":
 		p.unstaged = true
 	case arg == "--snapshots":
@@ -409,6 +416,9 @@ func (p *parsedArgs) parseFlag(arg string, args []string, i int) (int, error) {
 
 // validate checks for invalid flag combinations and ref count limits.
 func (p *parsedArgs) validate() error {
+	if p.includeSkipped && p.cmd != "status" && !(p.cmd == "diff" && p.allMode) {
+		return fmt.Errorf("--include-skipped is only valid for status and diff --all")
+	}
 	switch p.cmd {
 	case "diff":
 		if len(p.refs) > 2 {
@@ -500,7 +510,7 @@ func (p *parsedArgs) validate() error {
 			return fmt.Errorf("status does not accept arguments")
 		}
 		if p.cached || p.unstaged || p.count > 0 || p.verbose || p.allMode {
-			return fmt.Errorf("status only accepts -S/--symbols, -u/--untracked-files, and -b/--branches")
+			return fmt.Errorf("status only accepts -S/--symbols, -u/--untracked-files, --include-skipped, and -b/--branches")
 		}
 	case "config":
 		if len(p.refs) > 0 || len(p.paths) > 0 || len(p.excludes) > 0 {
@@ -700,6 +710,8 @@ Diff flags:
       --cached     Diff staged changes (alias: --staged)
       --unstaged   Diff unstaged changes only
   -a, --all        Include untracked files
+      --include-skipped
+                   With --all, include untracked files skipped by default
       --snapshots  Take snapshots and show the snapshot history view
       --no-snapshots
                    Disable taking snapshots (the default)
@@ -730,6 +742,8 @@ Flags:
       --cached     Diff staged changes (alias: --staged)
       --unstaged   Diff unstaged changes only
   -a, --all        Include untracked files
+      --include-skipped
+                   With --all, include untracked files skipped by default
       --snapshots  Take snapshots and show the snapshot history view
       --no-snapshots
                    Disable taking snapshots (the default)
@@ -737,6 +751,10 @@ Flags:
                    Filter comments to a specific branch
   -e, --exclude <glob>
                    Exclude files matching glob (repeatable)
+
+With --all, untracked dependency and cache directories (node_modules, .venv,
+...) and large new directories are skipped, and a line at the end names each
+one. See 'dfd help status'.
 
 Examples:
   dfd                        Diff HEAD vs working tree
@@ -836,7 +854,7 @@ Examples:
 const usageStatus = `dfd status - show rich working tree status
 
 Usage:
-  dfd status [-S [N]] [-u<mode>] [-b]
+  dfd status [-S [N]] [-u<mode>] [--include-skipped] [-b]
 
 Flags:
   -S, --symbols [N]              Show structural diffs (functions, types) per file
@@ -845,11 +863,17 @@ Flags:
                                  no     = hide untracked files
                                  normal = list paths only
                                  all    = expand with diffs (default)
+      --include-skipped          Show untracked files skipped by default
   -b, --branches                 Include branch tree
 
 Displays staged/unstaged changes and untracked files.
 Untracked files are expanded with diffs by default; use -uno or
 -unormal to just list paths or hide them entirely.
+Untracked files in dependency and cache directories (node_modules, .venv,
+venv, __pycache__, .tox, .mypy_cache, .pytest_cache, .ruff_cache) are skipped,
+and so is any directory with no tracked files that is over 500 files or 20 MB.
+A line names each directory skipped. --include-skipped shows them; config can
+add directories and change the limits (see 'dfd config').
 With -S, each changed file shows affected functions, methods, and types
 with per-element line counts.
 With -b, the branch tree is shown above the changes.
@@ -861,6 +885,8 @@ Examples:
   dfd status -S 10         Include structural diffs (10 per file)
   dfd status -uno          Hide untracked files
   dfd status -unormal      List untracked paths only
+  dfd status --include-skipped
+                           Show node_modules and the like too
   dfd s                    Same (short alias)
 `
 
@@ -930,6 +956,11 @@ func run() error {
 		return fmt.Errorf("load config: %w", err)
 	}
 
+	args.untracked, err = untrackedPolicy(cfg.Features, args.includeSkipped)
+	if err != nil {
+		return fmt.Errorf("load config: %w", err)
+	}
+
 	// Start CPU profiling if requested
 	if args.cpuProfile != "" {
 		f, err := os.Create(args.cpuProfile)
@@ -959,7 +990,7 @@ func run() error {
 		if args.symbols >= 0 {
 			maxSymbols = args.symbols
 		}
-		return runStatus(args.untrackedFiles, maxSymbols, args.showBranches)
+		return runStatus(args.untrackedFiles, maxSymbols, args.showBranches, args.untracked)
 	}
 
 	// Handle config command
@@ -1091,6 +1122,15 @@ func run() error {
 		fmt.Println("No changes")
 		return nil
 	}
+	if len(commits) == 1 && len(commits[0].Files) == 0 && len(snapshotViewCommits) == 0 {
+		// Nothing to open the TUI on but the notices.
+		for _, notice := range commits[0].SkippedNotices {
+			fmt.Fprintln(os.Stderr, notice)
+		}
+		fmt.Fprintln(os.Stderr, "--include-skipped shows skipped files")
+		fmt.Println("No other changes")
+		return nil
+	}
 
 	// Create content fetcher for lazy file loading
 	fetcher := content.NewFetcher(g, fetchMode, fetchRef1, fetchRef2)
@@ -1120,6 +1160,10 @@ func run() error {
 	}
 	if showSnapshots {
 		opts = append(opts, tui.WithShowSnapshots(true))
+	}
+	// The notices are the last lines of the view, so say so at the start too.
+	if msg := skippedSummary(commits); msg != "" {
+		opts = append(opts, tui.WithStatusMessage(msg))
 	}
 	if snapshotWarning != "" {
 		opts = append(opts, tui.WithStatusError(snapshotWarning))
@@ -1207,6 +1251,8 @@ func run() error {
 // This is used both for initial load and for the reload closure.
 func fetchDiffCommits(g *git.RealGit, args parsedArgs, pathspec []string, hasConflicts bool) ([]sidebyside.CommitSet, content.Mode, string, string, error) {
 	var output string
+	var allDiff *diff.Diff // the parsed diff, for --all
+	var skipped []string
 	var commitInfo sidebyside.CommitInfo
 	var err error
 
@@ -1229,7 +1275,7 @@ func fetchDiffCommits(g *git.RealGit, args parsedArgs, pathspec []string, hasCon
 			default: // an A..B range, split into two refs
 				return nil, 0, "", "", fmt.Errorf("--all compares one ref with the working tree, not a range")
 			}
-			output, err = getDiffAll(g, baseRef, args.paths, args.excludes)
+			allDiff, skipped, err = getDiffAll(g, baseRef, args.paths, args.excludes, args.untracked)
 			if err != nil {
 				return nil, 0, "", "", err
 			}
@@ -1322,13 +1368,16 @@ func fetchDiffCommits(g *git.RealGit, args parsedArgs, pathspec []string, hasCon
 		}
 	}
 
-	d, err := diff.Parse(output)
-	if err != nil {
-		return nil, 0, "", "", fmt.Errorf("parse diff: %w", err)
+	d := allDiff
+	if d == nil {
+		d, err = diff.Parse(output)
+		if err != nil {
+			return nil, 0, "", "", fmt.Errorf("parse diff: %w", err)
+		}
 	}
 
 	var commits []sidebyside.CommitSet
-	if len(d.Files) > 0 {
+	if len(d.Files) > 0 || len(skipped) > 0 {
 		files, truncatedFileCount := sidebyside.TransformDiff(d)
 		commit := sidebyside.CommitSet{
 			Info:               commitInfo,
@@ -1336,6 +1385,7 @@ func fetchDiffCommits(g *git.RealGit, args parsedArgs, pathspec []string, hasCon
 			FoldLevel:          sidebyside.CommitFolded,
 			FilesLoaded:        true,
 			TruncatedFileCount: truncatedFileCount,
+			SkippedNotices:     skipped,
 		}
 		commits = append(commits, commit)
 	}
@@ -1462,7 +1512,8 @@ func runBranches(verbose bool, sinceStr string) error {
 // runStatus prints a rich working tree status: branch tree, staged/unstaged
 // changes with structural diffs, and untracked files.
 // untrackedMode is "all" (expand with diffs), "normal" (list paths), or "no" (hide).
-func runStatus(untrackedMode string, maxSymbols int, showBranches bool) error {
+// policy says which untracked files are left out, with a notice.
+func runStatus(untrackedMode string, maxSymbols int, showBranches bool, policy untracked.Policy) error {
 	g := git.New()
 	defer g.Close()
 	hl := highlight.New()
@@ -1527,28 +1578,26 @@ func runStatus(untrackedMode string, maxSymbols int, showBranches bool) error {
 	}
 
 	// 4. Untracked files
-	var untracked []string
+	var untrackedPaths, skipped []string
 	var untrackedChanges []status.FileChange
 	if untrackedMode != "no" {
-		untracked, err = g.ListUntrackedFiles()
+		listing, err := g.UntrackedFiles(policy, "")
 		if err != nil {
 			return fmt.Errorf("list untracked files: %w", err)
 		}
-
-		if untrackedMode == "all" && len(untracked) > 0 {
-			for _, path := range untracked {
-				newDiff, err := g.DiffNewFile(path)
-				if err != nil {
-					return fmt.Errorf("diff untracked file %s: %w", path, err)
-				}
-				if newDiff == "" {
-					continue
-				}
-				parsed, _ := diff.Parse(newDiff)
-				fcs := status.BuildFileChanges(parsed, hl, fetchContent, readFile, false, maxSymbols)
-				untrackedChanges = append(untrackedChanges, fcs...)
+		skipped = skippedNotices(listing)
+		if untrackedMode == "all" {
+			out, err := g.DiffUntracked(listing.Files)
+			if err != nil {
+				return fmt.Errorf("diff untracked files: %w", err)
 			}
-			untracked = nil // expanded changes replace the plain list
+			parsed, err := diff.ParseLimit(out, 0) // every file is listed
+			if err != nil {
+				return fmt.Errorf("parse untracked diff: %w", err)
+			}
+			untrackedChanges = status.BuildFileChanges(parsed, hl, fetchContent, readFile, false, maxSymbols)
+		} else {
+			untrackedPaths = listing.Files
 		}
 	}
 
@@ -1556,7 +1605,7 @@ func runStatus(untrackedMode string, maxSymbols int, showBranches bool) error {
 	repoOp, repoDetail := g.RepoState()
 
 	// Render and print
-	fmt.Print(status.Render(branchTree, repoOp, repoDetail, stagedChanges, unstagedChanges, untracked, untrackedChanges))
+	fmt.Print(status.Render(branchTree, repoOp, repoDetail, stagedChanges, unstagedChanges, untrackedPaths, untrackedChanges, skipped))
 	return nil
 }
 
@@ -1874,18 +1923,84 @@ func snapshotChainOptions(g git.Git, eligible bool, branch, baseSHA string) ([]t
 	return []tui.Option{tui.WithAutoSnapshots(true), tui.WithPersistedSnapshots(chain)}, true
 }
 
-// getDiffAll generates a diff that includes all changes: staged, unstaged, and
-// untracked files, against baseRef. git diffs the untracked files itself
-// (DiffWithUntracked marks them intent-to-add in a temporary index), so the
-// paths and excludes filter them exactly as they filter tracked files, and a
-// file baseRef tracks that is untracked here is one change, not a deletion
-// plus an addition.
-func getDiffAll(g *git.RealGit, baseRef string, paths, excludes []string) (string, error) {
-	output, err := g.DiffWithUntracked(baseRef, buildPathspec(paths, excludes)...)
-	if err != nil {
-		return "", fmt.Errorf("git diff %s: %w", baseRef, err)
+// untrackedPolicy returns the policy for untracked files that the config asks
+// for, or one that keeps everything.
+func untrackedPolicy(features config.FeaturesConfig, includeSkipped bool) (untracked.Policy, error) {
+	if includeSkipped {
+		return untracked.Policy{}, nil
 	}
-	return output, nil
+	maxFiles, maxMB := untracked.DefaultMaxFiles, untracked.DefaultMaxMB
+	if features.UntrackedMaxFiles != nil {
+		maxFiles = *features.UntrackedMaxFiles
+	}
+	if features.UntrackedMaxMB != nil {
+		maxMB = *features.UntrackedMaxMB
+	}
+	policy, err := untracked.New(features.UntrackedSkipDirs, maxFiles, maxMB)
+	if err != nil {
+		return untracked.Policy{}, fmt.Errorf("untracked_skip_dirs: %w", err)
+	}
+	return policy, nil
+}
+
+func skippedNotices(l untracked.Listing) []string {
+	notices := make([]string, len(l.Skipped))
+	for i, s := range l.Skipped {
+		notices[i] = s.Notice()
+	}
+	return notices
+}
+
+// skippedSummary returns one line about the untracked directories left out of
+// commits, or "" if there are none.
+func skippedSummary(commits []sidebyside.CommitSet) string {
+	var notices []string
+	for _, c := range commits {
+		notices = append(notices, c.SkippedNotices...)
+	}
+	switch len(notices) {
+	case 0:
+		return ""
+	case 1:
+		return notices[0]
+	}
+	return fmt.Sprintf("%d untracked directories skipped, listed at the end", len(notices))
+}
+
+// getDiffAll returns a diff of all changes against baseRef: staged, unstaged,
+// and untracked files, with a notice for each directory of untracked files
+// that policy left out. git diffs the untracked files itself
+// (DiffWithUntracked), so the paths and excludes filter them exactly as they
+// filter tracked files, and a file baseRef tracks that is untracked here is
+// one change, not a deletion plus an addition. Over diff.MaxFiles, new
+// untracked files are dropped before any other change.
+func getDiffAll(g *git.RealGit, baseRef string, paths, excludes []string, policy untracked.Policy) (*diff.Diff, []string, error) {
+	pathspec := buildPathspec(paths, excludes)
+	listing, err := g.UntrackedFiles(policy, baseRef, pathspec...)
+	if err != nil {
+		return nil, nil, fmt.Errorf("list untracked files: %w", err)
+	}
+	output, err := g.DiffWithUntracked(baseRef, listing.Files, pathspec...)
+	if err != nil {
+		return nil, nil, fmt.Errorf("git diff %s: %w", baseRef, err)
+	}
+	d, err := diff.Parse(output)
+	if err == nil && d.TruncatedFileCount > 0 && len(listing.Files) > 0 {
+		isUntracked := make(map[string]bool, len(listing.Files))
+		for _, f := range listing.Files {
+			isUntracked[strings.TrimSuffix(f, "/")] = true
+		}
+		d, err = diff.ParseLimit(output, 0)
+		if err == nil {
+			d.Cap(diff.MaxFiles, func(f diff.File) bool {
+				return (f.OldPath == "/dev/null" || f.IsCopy) && isUntracked[diff.HeaderName(f.NewPath, "b/")]
+			})
+		}
+	}
+	if err != nil {
+		return nil, nil, fmt.Errorf("parse diff: %w", err)
+	}
+	return d, skippedNotices(listing), nil
 }
 
 // printExitComments prints all comments as a unified diff patch to stdout

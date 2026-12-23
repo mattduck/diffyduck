@@ -189,11 +189,6 @@ func (m *MockGit) ListUntrackedFiles() ([]string, error) {
 	return nil, nil
 }
 
-// DiffNewFile returns an empty diff (mock doesn't generate diffs for new files).
-func (m *MockGit) DiffNewFile(path string) (string, error) {
-	return "", nil
-}
-
 // CreateSnapshot returns a fake SHA for testing (mock doesn't actually create commits).
 func (m *MockGit) CreateSnapshot(parentSHA string, message string) (string, error) {
 	return "mock-snapshot-sha", nil

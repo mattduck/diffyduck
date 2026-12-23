@@ -20,7 +20,7 @@ func TestRealGit_UntrackedUnderLiteralEnv(t *testing.T) {
 	untracked, err := g.ListUntrackedFiles()
 	require.NoError(t, err)
 	assert.Equal(t, []string{"new.go"}, untracked)
-	out, err := g.DiffWithUntracked("HEAD")
+	out, err := g.DiffWithUntracked("HEAD", untracked)
 	require.NoError(t, err)
 	assert.Contains(t, out, "+n")
 }

@@ -64,6 +64,7 @@ User → rpt CLI → pkg/rpconfig (rules) + pkg/scanner (RPT annotations)
 - **`internal/tui/`** — Bubble Tea TUI (model, update, view, search, keys)
 - **`pkg/diff/`** — Unified diff parsing (`Diff` → `File` → `Hunk` → `Line`)
 - **`pkg/sidebyside/`** — Transform diffs to side-by-side pairs (`FilePair`, `LinePair`)
+- **`pkg/untracked/`** — which untracked files `dfd status` and `dfd diff --all` show; every directory it leaves out must be shown as a notice
 - **`pkg/content/`** — Lazy content fetching with caching
 - **`pkg/highlight/`** — Tree-sitter syntax highlighting engine (a pool of parsers; at most half the cores work at once, except for a file the user is waiting for)
 - **`pkg/inlinediff/`** — Word-level diff highlighting within lines

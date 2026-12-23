@@ -1051,6 +1051,8 @@ type cursorRowIdentity struct {
 	separatorOld   int
 	separatorNew   int
 	separatorIndex int
+	// For skipped notice rows, the notice
+	skippedNotice string
 }
 
 // getCursorRowIdentity returns the identity of the row at the cursor position.
@@ -1141,6 +1143,11 @@ func (m Model) rowIdentityAt(cursorPos int) cursorRowIdentity {
 		}
 	}
 
+	skippedNotice := ""
+	if row.kind == RowKindSkippedNotice {
+		skippedNotice = row.truncationMessage
+	}
+
 	return cursorRowIdentity{
 		kind:                row.kind,
 		fileIndex:           row.fileIndex,
@@ -1152,6 +1159,7 @@ func (m Model) rowIdentityAt(cursorPos int) cursorRowIdentity {
 		separatorIndex:      separatorIndex,
 		separatorOld:        separatorOld,
 		separatorNew:        separatorNew,
+		skippedNotice:       skippedNotice,
 		commentLineNum:      row.commentLineNum,
 		commentID:           row.commentID,
 		commentRowIndex:     row.commentRowIndex,
@@ -1422,6 +1430,8 @@ func (m Model) rowMatchesIdentity(row *displayRow, identity cursorRowIdentity, b
 	case RowKindTruncationIndicator, RowKindBinaryIndicator, RowKindPaginationIndicator:
 		// One of each at most in a file, or for pagination in the view
 		return row.kind == identity.kind
+	case RowKindSkippedNotice:
+		return row.kind == RowKindSkippedNotice && row.truncationMessage == identity.skippedNotice
 	case RowKindCommitHeader:
 		return row.kind == RowKindCommitHeader && row.commitIndex == identity.commitIndex
 	case RowKindCommitHeaderTopBorder:

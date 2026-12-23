@@ -172,6 +172,11 @@ type FeaturesConfig struct {
 	ChordTimeoutMs  *int  `toml:"chord_timeout_ms"`  // dual-use prefix timeout in milliseconds (default: 250)
 	AutoUnfoldLimit *int  `toml:"auto_unfold_limit"` // max rows to auto-unfold on startup (default: 800)
 	MoveDetectMin   *int  `toml:"move_detect_min"`   // min consecutive lines for move detection (default: 2)
+
+	// Untracked files dfd status and dfd diff --all leave out, with a notice.
+	UntrackedSkipDirs []string `toml:"untracked_skip_dirs"` // directories to skip as well as the built-in ones
+	UntrackedMaxFiles *int     `toml:"untracked_max_files"` // collapse a new directory over this many files (default: 500, 0 = no limit)
+	UntrackedMaxMB    *int     `toml:"untracked_max_mb"`    // collapse a new directory over this size (default: 20, 0 = no limit)
 }
 
 // Load reads the config file from the XDG-conventional path.

@@ -431,6 +431,10 @@ type CommitSet struct {
 	// Truncation
 	TruncatedFileCount int // number of files omitted due to limit
 
+	// SkippedNotices has a line for each directory of untracked files left
+	// out of the diff.
+	SkippedNotices []string
+
 	// Cached stats (sum of all files, avoids recomputing in render loop)
 	TotalAdded   int
 	TotalRemoved int
